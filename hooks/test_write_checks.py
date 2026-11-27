@@ -6,6 +6,7 @@ import importlib.util
 import json
 import signal
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -50,12 +51,12 @@ def fake_check(root, name, body):
     return write(os.path.join(root, "fake", name), body)
 
 
-def run_hook(checks_dir, payload, **env_overrides):
+def run_hook(checks_dir, payload, cwd=None, **env_overrides):
     env = dict(os.environ, WRITE_CHECKS_DIR=checks_dir,
                WRITE_CHECKS_STATE_DIR=os.path.join(os.path.dirname(checks_dir), "state"), **env_overrides)
     data = payload if isinstance(payload, str) else json.dumps(payload)
     start = time.monotonic()
-    proc = subprocess.run([sys.executable, HOOK], input=data, capture_output=True, text=True, env=env, timeout=30)
+    proc = subprocess.run([sys.executable, HOOK], input=data, capture_output=True, text=True, env=env, timeout=30, cwd=cwd)
     return proc, time.monotonic() - start
 
 
@@ -283,6 +284,26 @@ def cases_sanitize(root, checks_dir, target):
     check("\\u202eevil\\u2066x\\u2069\\u202a" in reason and not any(ch in reason for ch in "\u202a\u202e\u2066\u2069"),
           f"bidi 控制字元（U+202A–202E、U+2066–2069）跳脫（got {reason!r}）")
 
+    invisible = r"\u061c\u200b\u200c\u200d\u200e\u200f\u2028\u2029"
+    hidden = fake_check(root, "invisible.py", f"import sys\nprint('VIOLATION a.go:{invisible}x')\nsys.exit(1)\n")
+    write_config(checks_dir, "proj", [check_entry("invisible", hidden)])
+    proc, _ = run_hook(checks_dir, edit_payload(target))
+    reason = output_json(proc).get("reason", "")
+    raw = invisible.encode().decode("unicode_escape")
+    check(invisible + "x" in reason and not any(ch in reason for ch in raw),
+          f"零寬與行分隔字元（U+061C、U+200B–200F、U+2028、U+2029）跳脫（got {reason!r}）")
+
+    format_chars = r"\u00ad\u180e\u2060\u2061\u2062\u2063\u2064\ufeff"
+    tag_chars = r"\U000e0000\U000e0041\U000e007f"
+    hidden = fake_check(root, "format.py", f"import sys\nprint('VIOLATION a.go:{format_chars}{tag_chars}x')\nsys.exit(1)\n")
+    write_config(checks_dir, "proj", [check_entry("format", hidden)])
+    proc, _ = run_hook(checks_dir, edit_payload(target))
+    reason = output_json(proc).get("reason", "")
+    raw = (format_chars + tag_chars).encode().decode("unicode_escape")
+    expected = r"\xad\u180e\u2060\u2061\u2062\u2063\u2064\ufeff\U000e0000\U000e0041\U000e007fx"
+    check(expected in reason and not any(ch in reason for ch in raw),
+          f"格式字元（U+00AD、U+180E、U+2060–2064、U+FEFF）與 tag 字元（U+E0000–E007F）跳脫（got {reason!r}）")
+
     escaper = fake_check(root, "esc-error.py", "import sys\nsys.stderr.write('\\x1b[2Jboom\\x9b\\n')\nsys.exit(2)\n")
     write_config(checks_dir, "proj", [check_entry("esc", escaper)])
     proc, _ = run_hook(checks_dir, edit_payload(target))
@@ -319,7 +340,7 @@ def cases_match_rules(root, checks_dir, repo, recorder, marker):
 
 
 def cases_change_notice(root, checks_dir, target, recorder, marker):
-    state_file = os.path.join(root, "state", "seen.json")
+    state_file = os.path.join(root, "state", "write-checks-seen.json")
     config_path = write_config(checks_dir, "proj", [check_entry("notice-a", recorder)])
     proc, _ = run_hook(checks_dir, edit_payload(target))
     message = raw_output_json(proc).get("systemMessage", "")
@@ -333,8 +354,62 @@ def cases_change_notice(root, checks_dir, target, recorder, marker):
     with open(state_file, encoding="utf-8") as f:
         seen = json.load(f)
     with open(config_path, "rb") as f:
-        digest = hashlib.sha256(f.read()).hexdigest()
-    check(seen.get("proj") == digest, f"seen.json 記錄設定檔 sha256（got {seen!r}）")
+        config_only = hashlib.sha256(f.read()).hexdigest()
+    check(re.fullmatch(r"[0-9a-f]{64}", str(seen.get("proj"))) and seen["proj"] != config_only,
+          f"write-checks-seen.json 記錄設定檔＋cmd 引用檔的 sha256（got {seen!r}）")
+
+    with open(recorder, "a", encoding="utf-8") as f:
+        f.write("\n# 腳本內容改了\n")
+    proc, _ = run_hook(checks_dir, edit_payload(target))
+    read_marker(marker)
+    check("設定已變更" in raw_output_json(proc).get("systemMessage", ""),
+          f"cmd 引用的腳本內容變更 → 再提示（got {proc.stdout!r}）")
+    proc, _ = run_hook(checks_dir, edit_payload(target))
+    read_marker(marker)
+    check("設定已變更" not in raw_output_json(proc).get("systemMessage", ""), f"腳本未再變 → 不再提示（got {proc.stdout!r}）")
+
+    tilde_dir = os.path.join(root, "tildehome")
+    tilde_script = write(os.path.join(tilde_dir, "check.py"), "import sys\nsys.exit(0)\n")
+    write_config(checks_dir, "proj", [{"name": "tilde", "include": ["services/*.go"], "exclude": [],
+                                       "cmd": [sys.executable, "~/check.py"], "message": "m"}])
+    run_hook(checks_dir, edit_payload(target), HOME=tilde_dir)
+    write(tilde_script, "import sys\n# changed\nsys.exit(0)\n")
+    proc, _ = run_hook(checks_dir, edit_payload(target), HOME=tilde_dir)
+    check("設定已變更" in raw_output_json(proc).get("systemMessage", ""),
+          f"~ 開頭的 cmd 引用檔內容變更 → 再提示（got {proc.stdout!r}）")
+
+    checker_dir = os.path.join(root, "checker")
+    checker = write(os.path.join(checker_dir, "lint.py"), "import sys\nsys.exit(0)\n")
+    write_config(checks_dir, "proj", [{"name": "dir", "include": ["services/*.go"], "exclude": [],
+                                       "cmd": [sys.executable, checker], "message": "m"}])
+    run_hook(checks_dir, edit_payload(target))
+    shadow = write(os.path.join(checker_dir, "json.py"), "")
+    proc, _ = run_hook(checks_dir, edit_payload(target))
+    os.remove(shadow)
+    check("設定已變更" in raw_output_json(proc).get("systemMessage", ""),
+          f"checker 同目錄新增 .py（import 遮蔽）→ 再提示（got {proc.stdout!r}）")
+
+    cwd_a, cwd_b = os.path.join(root, "cwd-a"), os.path.join(root, "cwd-b")
+    write(os.path.join(cwd_a, "rel_check.py"), "import sys\nsys.exit(0)\n")
+    os.makedirs(cwd_b, exist_ok=True)
+    write_config(checks_dir, "proj", [{"name": "rel", "include": ["services/*.go"], "exclude": [],
+                                       "cmd": [sys.executable, "rel_check.py", "$HOME/none.py"], "message": "m"}])
+    digests = []
+    for cwd in (cwd_a, cwd_b):
+        run_hook(checks_dir, edit_payload(target), cwd=cwd)
+        with open(state_file, encoding="utf-8") as f:
+            digests.append(json.load(f).get("proj"))
+    check(digests[0] == digests[1], f"相對 token 不納入：兩個 cwd 的 digest 相同（got {digests!r}）")
+
+    home_dir = os.path.join(root, "dollarhome")
+    home_script = write(os.path.join(home_dir, "check.py"), "import sys\nsys.exit(0)\n")
+    write_config(checks_dir, "proj", [{"name": "dollar", "include": ["services/*.go"], "exclude": [],
+                                       "cmd": [sys.executable, "$HOME/check.py"], "message": "m"}])
+    run_hook(checks_dir, edit_payload(target), HOME=home_dir)
+    write(home_script, "import sys\n# changed\nsys.exit(0)\n")
+    proc, _ = run_hook(checks_dir, edit_payload(target), HOME=home_dir)
+    check("設定已變更" in raw_output_json(proc).get("systemMessage", ""),
+          f"$HOME 開頭的 cmd 引用檔內容變更 → 再提示（got {proc.stdout!r}）")
 
     write_config(checks_dir, "proj", [check_entry("notice-a", recorder), check_entry("notice-b", recorder)])
     proc, _ = run_hook(checks_dir, edit_payload(target))
@@ -349,8 +424,9 @@ def cases_change_notice(root, checks_dir, target, recorder, marker):
     env.update(HOME=home, WRITE_CHECKS_DIR=checks_dir)
     subprocess.run([sys.executable, HOOK], input=json.dumps(edit_payload(target)), capture_output=True, text=True, env=env, timeout=30)
     read_marker(marker)
-    check(os.path.isfile(os.path.join(home, ".claude", "state", "write-checks", "seen.json")),
-          "預設記錄位置 ~/.claude/state/write-checks/seen.json")
+    check(os.path.isfile(os.path.join(checks_dir, ".state", "write-checks-seen.json")),
+          "預設記錄位置 <checks 根>/.state/write-checks-seen.json")
+    check(not os.path.exists(os.path.join(home, ".claude", "state")), "不再寫 ~/.claude/state")
 
 
 def write_raw_config(checks_dir, key, config):

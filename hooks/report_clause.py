@@ -10,10 +10,10 @@ import sys
 EXCLUDE_TYPES = {"claude-code-guide", "statusline-setup"}
 
 CLAUSE = (
-    "【回報條款（全域 hook 注入）】完成時必須用 SendMessage 把完整報告主動送給 main，"
-    "idle 通知不算回報；送出後未獲回應就重送並標明重送。"
-    "報告附實際執行輸出與證據（引用程式碼一律附 檔案:行號，行號以 Read/sed 讀出為準），"
-    "只送摘要或把報告寫在最終輸出而不 SendMessage，一律視同未回報。"
+    "【回報條款（全域 hook 注入）】完成時："
+    "有 SendMessage 工具（具名 teammate）就用它把完整報告送給 main，idle 通知不算回報，未獲回應就重送並標明重送；"
+    "沒有（subagent）則最終回覆就是完整報告，回覆前確認自足。"
+    "報告附實際執行輸出與證據（引用程式碼一律附 檔案:行號，行號以 Read/sed 讀出為準），只交摘要不算完成。"
 )
 
 

@@ -1,42 +1,50 @@
 #!/bin/bash
 # lint-rules — 規則檔靜態檢查：skill frontmatter、name/目錄一致、agent 檔必填欄位、memory 索引死連結。
 # 靜默失效（frontmatter 壞掉的 skill 不報錯只是消失）是本檢查的主要獵物。
-cd "$HOME/.claude" || exit 1
-fail=0
+# 檢查根＝腳本所在 repo 的 toplevel（在 worktree 跑就檢查該 worktree）；memory 索引不進 repo，固定讀 $HOME/.claude。
+if ! root=$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel 2>/dev/null); then
+  echo "[FAIL] 找不到 repo toplevel：$(dirname "${BASH_SOURCE[0]}") 不在 git repo 內"
+  exit 1
+fi
+cd "$root" || exit 1
+failed=0
+fail() { echo "[FAIL] $1"; failed=1; }
+ignored() { git check-ignore -q "$1"; }
 
-# skills：frontmatter 存在、name 與目錄一致
 for d in skills/*/; do
+  ignored "$d" && continue
   n=$(basename "$d"); f="${d}SKILL.md"
-  if [ ! -f "$f" ]; then echo "FAIL: skills/$n 缺 SKILL.md"; fail=1; continue; fi
-  if ! head -1 "$f" | grep -q '^---$'; then echo "FAIL: $n frontmatter 開頭缺 ---"; fail=1; fi
+  if [ ! -f "$f" ]; then fail "skills/$n 缺 SKILL.md"; continue; fi
+  head -1 "$f" | grep -q '^---$' || fail "$n frontmatter 開頭缺 ---"
   fm_name=$(awk '/^---$/{c++;next} c==1 && /^name:/{sub(/^name: */,"");print;exit}' "$f")
-  if [ "$fm_name" != "$n" ]; then echo "FAIL: $n frontmatter name=「$fm_name」與目錄名不符"; fail=1; fi
+  [ "$fm_name" = "$n" ] || fail "$n frontmatter name=「$fm_name」與目錄名不符"
 done
 
-# agents：model 與 description 必填；effort 值域檢查
 for f in agents/*.md; do
   [ -f "$f" ] || continue
+  ignored "$f" && continue
   n=$(basename "$f" .md)
-  grep -q '^model:' "$f" || { echo "FAIL: agent $n 缺 model"; fail=1; }
-  grep -q '^description:' "$f" || { echo "FAIL: agent $n 缺 description"; fail=1; }
+  grep -q '^model:' "$f" || fail "agent $n 缺 model"
+  grep -q '^description:' "$f" || fail "agent $n 缺 description"
   eff=$(awk '/^effort:/{print $2;exit}' "$f")
   if [ -n "$eff" ] && ! echo "low medium high xhigh max" | grep -qw "$eff"; then
-    echo "FAIL: agent $n effort=「$eff」不在值域"; fail=1
+    fail "agent $n effort=「$eff」不在值域"
   fi
 done
 
-# memory 索引死連結
-idx="projects/-Users-mike/memory/MEMORY.md"
-if [ -f "$idx" ]; then
-  for m in $(grep -oE '\(([a-z0-9-]+\.md)\)' "$idx" | tr -d '()'); do
-    if [ ! -f "projects/-Users-mike/memory/$m" ]; then echo "FAIL: MEMORY.md 指向不存在的 $m"; fail=1; fi
+memory_dir="$HOME/.claude/projects/-Users-mike/memory"
+if [ -f "$memory_dir/MEMORY.md" ]; then
+  for m in $(grep -oE '\(([a-z0-9-]+\.md)\)' "$memory_dir/MEMORY.md" | tr -d '()'); do
+    [ -f "$memory_dir/$m" ] || fail "MEMORY.md 指向不存在的 $m"
   done
+else
+  echo "[SKIP] memory 索引不存在：$memory_dir/MEMORY.md"
 fi
 
-# hooks：python 語法可載入
 for f in hooks/*.py; do
-  python3 -m py_compile "$f" 2>/dev/null || { echo "FAIL: $f 語法錯誤"; fail=1; }
+  [ -f "$f" ] || continue
+  python3 -m py_compile "$f" 2>/dev/null || fail "$f 語法錯誤"
 done
 
-if [ "$fail" -eq 0 ]; then echo "lint-rules: PASS"; fi
-exit "$fail"
+if [ "$failed" -eq 0 ]; then echo "lint-rules: PASS"; fi
+exit "$failed"

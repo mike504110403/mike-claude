@@ -6,7 +6,7 @@
   設定檔 ${WRITE_CHECKS_DIR:-~/.claude/checks}/<key>/write-checks.json
   key＝主 checkout 目錄名去前導「.」（由 `git rev-parse --path-format=absolute --git-common-dir` 求得，
   所以同一 repo 的所有 worktree 共用一份設定）。設定檔不存在 → 直接 exit 0，不跑任何東西。
-  規則與設定刻意放在本機、不進公司 repo；寫入 ~/.claude/checks/ 由 file_guard／bash_guard 轉 ask
+  規則與設定刻意放在本機、不進公司 repo；寫入 checks 根（含下述狀態檔）由 file_guard／bash_guard 轉 ask
   （新增自動執行入口需 Mike 確認）。
 
 設定的信任條件（不符 → 不跑任何 check，systemMessage「write_checks：<key> 設定檔權限不安全，已略過（<細節>）」）：
@@ -15,8 +15,11 @@
   可選欄位 "repo_path"（主 checkout 絕對路徑）存在時，realpath 後必須等於求得的主 checkout realpath，
   否則略過並以 systemMessage 說明（防同 basename 的別的目錄套用這份設定）。
 
-設定變更可見：每次讀到受信任的設定，把設定檔 sha256 記到
-  ${WRITE_CHECKS_STATE_DIR:-~/.claude/state/write-checks}/seen.json（{"<key>": "<sha256>"}）；
+設定變更可見：每次讀到受信任的設定，把「設定檔內容＋各 check cmd 中絕對路徑或 `~`／`$HOME/` 開頭的 token 所指一般檔
+  （realpath 後）及其所在目錄的 *.py 一般檔（防同目錄 import 遮蔽）的路徑與內容」的 sha256 記到
+  （相對路徑 token 與含 {file}／{repo} 的 token 不納入，digest 與 hook 的 cwd 無關）
+  ${WRITE_CHECKS_STATE_DIR:-<checks 根>/.state}/write-checks-seen.json（{"<key>": "<sha256>"}）；key 去前導「.」，
+  不會與 .state 撞名。WRITE_CHECKS_STATE_DIR 只供測試覆寫。
   與上次不同（含首次）→ 照常執行，另輸出 systemMessage「write_checks：<key> 設定已變更，將執行：<各 check 的 cmd>」。
 
 設定格式：
@@ -28,7 +31,7 @@
   大小寫與磁碟不同也求得對；仍求不出則 systemMessage 說明、不靜默略過）。include／exclude 以它做 fnmatchcase
   （darwin 的檔案系統不分大小寫，兩邊先 casefold；符合任一 include 且不符合任何 exclude 才跑）；
   cmd 以 argv 執行、不經 shell，cwd＝repo toplevel；token 內 {file}（toplevel＋相對路徑）、{repo}（toplevel）
-  單次代換（代換進來的值不再被代換），`~` 開頭的 token 做 expanduser。
+  單次代換（代換進來的值不再被代換），`~` 開頭的 token 做 expanduser、`$HOME/` 開頭換成家目錄。
 
 執行：符合的 check 依序各跑一次，單條 timeout 預設 5 秒、整體預算預設 6 秒，可由環境變數
   WRITE_CHECKS_TIMEOUT／WRITE_CHECKS_BUDGET（秒，正數）覆寫。逾時時對 check 的 process group 送 SIGKILL，
@@ -38,7 +41,9 @@
   - check exit 0：通過。
   - check exit 1 且 stdout 有 `VIOLATION ` 開頭的行：違規。所有違規合併為一個 reason，
     stdout 印 {"decision": "block", "reason": "<name>：<message>\\n<VIOLATION 行>"}；進 reason 的只有 VIOLATION 行，
-    C0／C1 控制字元與 bidi 控制字元（U+202A–202E、U+2066–2069）跳脫成 `\\xNN`／`\\uNNNN`，每條 check 至多 20 行、2000 字。
+    C0／C1 控制字元、bidi 控制字元（U+061C、U+200E–200F、U+202A–202E、U+2066–2069）、零寬與格式字元
+    （U+00AD、U+180E、U+200B–200D、U+2060–2064、U+FEFF）、行／段分隔字元（U+2028、U+2029）與 tag 字元
+    （U+E0000–E007F）跳脫成 `\\xNN`／`\\uNNNN`／`\\UNNNNNNNN`，每條 check 至多 20 行、2000 字。
   - 其他情況（exit 1 但沒有 VIOLATION 行、其他 exit、逾時、啟動失敗、預算用完）視為 check 本身失敗：不 block，
     stderr 一行說明，並在 stdout JSON 帶 {"systemMessage": "write_checks：<check> 檢查本身失敗：<一行原因>"}
     讓 Mike 看得到規則失效（同樣跳脫）。設定檔壞、不受信任與 hook 內部錯誤同樣走 systemMessage。
@@ -68,14 +73,17 @@ MAX_REASON_CHARS = 2000
 GIT_HARDENING = ("-c", "core.fsmonitor=false", "-c", "protocol.allow=never")
 PREFIX = "write_checks："
 VIOLATION_PREFIX = "VIOLATION "
-CONTROL_CHARS = re.compile("[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
+CONTROL_CHARS = re.compile("[\x00-\x1f\x7f-\x9f\xad\u061c\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff"
+                           "\U000e0000-\U000e007f]")
 PLACEHOLDER = re.compile(r"\{(file|repo)\}")
 CASE_INSENSITIVE_FS = sys.platform == "darwin"
 
 
 def escape_char(match):
     code = ord(match.group(0))
-    return f"\\x{code:02x}" if code <= 0xFF else f"\\u{code:04x}"
+    if code <= 0xFF:
+        return f"\\x{code:02x}"
+    return f"\\u{code:04x}" if code <= 0xFFFF else f"\\U{code:08x}"
 
 
 def visible(text):
@@ -195,8 +203,8 @@ def stat_problem(info, kind, path, uid, is_kind):
     return None
 
 
-def read_trusted_config(config_path, checks_root, uid):
-    for path, kind in ((checks_root, "checks 根目錄"), (os.path.dirname(config_path), "設定目錄")):
+def read_trusted_config(config_path, root, uid):
+    for path, kind in ((root, "checks 根目錄"), (os.path.dirname(config_path), "設定目錄")):
         problem = stat_problem(os.lstat(path), kind, path, uid, stat.S_ISDIR)
         if problem:
             return None, problem
@@ -213,9 +221,13 @@ def read_trusted_config(config_path, checks_root, uid):
         return f.read(), None
 
 
-def state_path():
-    state_dir = os.environ.get("WRITE_CHECKS_STATE_DIR") or os.path.expanduser("~/.claude/state/write-checks")
-    return os.path.join(state_dir, "seen.json")
+def checks_root():
+    return os.path.abspath(os.environ.get("WRITE_CHECKS_DIR") or os.path.expanduser("~/.claude/checks"))
+
+
+def state_path(root):
+    state_dir = os.environ.get("WRITE_CHECKS_STATE_DIR") or os.path.join(root, ".state")
+    return os.path.join(state_dir, "write-checks-seen.json")
 
 
 def load_seen(path):
@@ -241,9 +253,43 @@ def save_seen(path, seen):
         warn(f"{path} 寫入失敗：{exc}")
 
 
-def note_config_change(key, data, checks, report):
-    digest = hashlib.sha256(data).hexdigest()
-    path = state_path()
+def referenced_files(checks):
+    files = set()
+    for entry in checks:
+        for token in entry["cmd"]:
+            expanded = expand_home(token)
+            path = os.path.realpath(expanded)
+            if not os.path.isabs(expanded) or not os.path.isfile(path):
+                continue
+            files.add(path)
+            files.update(sibling_modules(os.path.dirname(path)))
+    return sorted(files)
+
+
+def sibling_modules(directory):
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return []
+    return [os.path.join(directory, name) for name in names
+            if name.endswith(".py") and os.path.isfile(os.path.join(directory, name))]
+
+
+def config_digest(data, checks):
+    digest = hashlib.sha256(data)
+    for path in referenced_files(checks):
+        digest.update(b"\0" + os.fsencode(path) + b"\0")
+        try:
+            with open(path, "rb") as f:
+                digest.update(f.read())
+        except OSError as exc:
+            digest.update(f"unreadable:{exc.errno}".encode())
+    return digest.hexdigest()
+
+
+def note_config_change(key, data, checks, root, report):
+    digest = config_digest(data, checks)
+    path = state_path(root)
     seen = load_seen(path)
     if seen.get(key) == digest:
         return
@@ -254,12 +300,12 @@ def note_config_change(key, data, checks, report):
 
 
 def load_checks(key, main_checkout, report):
-    checks_root = os.path.abspath(os.environ.get("WRITE_CHECKS_DIR") or os.path.expanduser("~/.claude/checks"))
-    config_path = os.path.join(checks_root, key, "write-checks.json")
+    root = checks_root()
+    config_path = os.path.join(root, key, "write-checks.json")
     if not os.path.lexists(config_path):
         return []
     try:
-        data, problem = read_trusted_config(config_path, checks_root, os.getuid())
+        data, problem = read_trusted_config(config_path, root, os.getuid())
         if problem:
             report.failure(f"{key} 設定檔權限不安全，已略過（{problem}）")
             return []
@@ -281,7 +327,7 @@ def load_checks(key, main_checkout, report):
             valid.append(entry)
         else:
             report.failure(f"設定檔 {config_path} 有格式不符的 check，略過：{json.dumps(entry, ensure_ascii=False)[:200]}")
-    note_config_change(key, data, valid, report)
+    note_config_change(key, data, valid, root, report)
     return valid
 
 
@@ -310,13 +356,17 @@ def applies(entry, rel):
     return included and not excluded
 
 
+def expand_home(token):
+    if token.startswith("~"):
+        return os.path.expanduser(token)
+    if token.startswith("$HOME/"):
+        return os.path.join(os.path.expanduser("~"), token[len("$HOME/"):])
+    return token
+
+
 def build_argv(cmd, path, repo):
     values = {"file": path, "repo": repo}
-    argv = []
-    for token in cmd:
-        token = PLACEHOLDER.sub(lambda m: values[m.group(1)], token)
-        argv.append(os.path.expanduser(token) if token.startswith("~") else token)
-    return argv
+    return [expand_home(PLACEHOLDER.sub(lambda m: values[m.group(1)], token)) for token in cmd]
 
 
 def stop_after_timeout(proc):

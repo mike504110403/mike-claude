@@ -263,9 +263,62 @@ CASES = [
     ("supabase db " + "push", "ask"),
     ("supabase --project-ref x db " + "push", "ask"),
     ("pnpm exec supabase db " + "push --linked", "ask"),
-    ("supabase db pull", "allow"),
+    ("supabase db pull", "ask"),
+    ("supabase db pull --declarative", "allow"),
+    ("SUPABASE DB PUSH", "ask"),
+    ("Supabase Migration Up", "ask"),
+    ("supabase db --linked push", "ask"),
+    ("supabase --debug migration --local up", "ask"),
+    ("supabase migration squash", "ask"),
+    ("./node_modules/.bin/supabase db push", "ask"),
+    ("bash -c 'supabase db push'", "ask"),
+    ("pnpm dlx supabase@2.1.0 db push", "ask"),
+    ("bunx supabase@latest migration up", "ask"),
+    ("yarn dlx supabase@1 db push", "ask"),
+    ("supabase.exe db push", "ask"),
+    ("C:/tools/Supabase.EXE migration up", "ask"),
+    ("$(which supabase) db push", "ask"),
+    ("$(which supabase) migration up", "ask"),
+    ('"$(command -v supabase)" db push --linked', "ask"),
+    ("`echo supabase` db push", "ask"),
+    ("supabase db --profile x push", "ask"),
+    ("supabase db -o json push", "ask"),
+    ("supa''base db push", "ask"),
+    ("supa''base migration up", "ask"),
+    ("bash -c \"sh -c 'bash -c \\\"sh -c supabase\\\"'\" db push", "ask"),
+    ("supabase status", "allow"),
+    ("supabase functions deploy push", "allow"),
+    ("cat <<'EOF'\nit's fine\nEOF", "allow"),
+    ("sh -c \"cd x && supabase migration up\"", "ask"),
     ("supabase status; db " + "push", "allow"),
     ("grep 'supabase db " + "push' a", "allow"),
+    ("supabase migration up", "ask"),
+    ("supabase migration down --last 1", "ask"),
+    ("supabase migration repair --status reverted 20240101", "ask"),
+    ("supabase db reset", "ask"),
+    ("supabase --project-ref x db reset --linked", "ask"),
+    ("pnpm exec supabase migration up --local", "ask"),
+    ("supabase --workdir x migration up", "ask"),
+    ("supabase migration new add_x", "allow"),
+    ("supabase migration list", "allow"),
+    ("cat supabase/migrations/1.sql", "allow"),
+
+    # psql 執行 migration 檔
+    ("psql -f db/migrations/1.sql", "ask"),
+    ("psql -h localhost -U u -d db -f supabase/migrations/2024_init.sql", "ask"),
+    ("psql --file=db/migration/1.sql", "ask"),
+    ("psql -v ON_ERROR_STOP=1 -f ./migrations/1.sql postgres://u@h/db", "ask"),
+    ("psql db < db/migrations/1.sql", "ask"),
+    ("psql -f db/migration_001.sql", "ask"),
+    ("psql -f db/001_migration.sql", "ask"),
+    ("psql -f db/20240101Migrations.sql", "ask"),
+    ("mysql -u root db < db/migrations/1.sql", "ask"),
+    ("mariadb db < sql/002_migration.sql", "ask"),
+    ("PSQL -f db/migrations/1.sql", "ask"),
+    ("mysql -e 'select 1'", "allow"),
+    ("psql -f db/seed.sql", "allow"),
+    ("psql -c 'select 1'", "allow"),
+    ("grep -rn psql db/migrations", "allow"),
 
     # waive
     ("gate-evidence waive --repo . --reason r", "ask"),
@@ -277,12 +330,50 @@ CASES = [
     ("mkdir -p ~/.Claude/Checks/x", "ask"),
     ("python3 -c 'open(\"/Users/mike/.claude/checkſ/x\", \"w\")'", "ask"),
     ("tee ~/.claude/checks/x/write-checks.json", "ask"),
+    ("echo '{}' > ~/.claude/checks/.state/write-checks-seen.json", "ask"),
     ("cat ~/.claude/checks/lottery-platform/write-checks.json", "allow"),
     ("ls ~/.claude/checks", "allow"),
     ("grep -n checks ~/.claude/checks/x/write-checks.json", "allow"),
     ("mkdir -p ~/.claude/checksum", "allow"),
+    ("cp a ~/.claude//checks/x/write-checks.json", "ask"),
+    ("cp a ~/.claude/./checks/x/write-checks.json", "ask"),
+    ("cp a ~/.claude/.//./checks/x/write-checks.json", "ask"),
+    ("cp a /Users/mike//.claude///checks", "ask"),
+    ("cd ~/.claude && cp /tmp/w.json checks/x/write-checks.json", "ask"),
+    ("cd ~/.claude && tee checks/x/write-checks.json < /tmp/w.json", "ask"),
+    ("cd ~/.claude/hooks && cp /tmp/w.json ../checks/x/w.json", "ask"),
+    ("cd ~/.claude && mkdir checks", "ask"),
+    ("cd ~/.claude && cat checks/x/write-checks.json", "allow"),
+    ("cd ~/.claude && ls checks/", "allow"),
+    ("cd ~/.claude && python3 hooks/test_write_checks.py", "allow"),
+    ("cp /tmp/w.json checks/x.json", "allow"),
+    ("cd ~/.claude && python3 bin/checks/go_call_allowlist.py a.go", "ask"),
+    ("python3 ~/.claude/bin/checks/go_call_allowlist.py --file a.go --repo /x", "allow"),
+    ("python3 $HOME/.claude/bin/checks/go_call_allowlist.py --file a.go", "allow"),
+    ("python3 /Users/mike/.claude/bin/checks/go_call_allowlist.py --file a.go", "allow"),
+    ("ln -s ~/.claude /tmp/bin && cp /tmp/w.json /tmp/bin/checks/x/write-checks.json", "ask"),
+    ("cd /tmp/p && ln -s ~/.claude/checks bin/checks && cp /tmp/w.json bin/checks/x/write-checks.json", "ask"),
+    ("cd ~/.claude && cp /tmp/w.json bin/checks/../../.claude/checks/x/write-checks.json", "ask"),
+    ("cp /tmp/w.json /tmp/f/.claude/bin/checks/write-checks.json", "ask"),
+    ("ln -s ~/.claude/checks /tmp/f/.claude/bin/checks", "ask"),
+    ("python3 /opt/x/.claude/bin/checks/go_call_allowlist.py --file a.go", "ask"),
+    ("cd ~/.claude && cp /tmp/x.py bin/checks/y.py && cp /tmp/w.json checks/w.json", "ask"),
 ]
 
+CLAUDE_HOME = os.path.expanduser("~") + "/.claude"
+CWD_CASES = [
+    ("cp /tmp/w.json checks/x/write-checks.json", CLAUDE_HOME, "ask"),
+    ("cp /tmp/w.json write-checks.json", CLAUDE_HOME + "/checks/x", "ask"),
+    ("cp /tmp/w.json write-checks.json", CLAUDE_HOME + "//checks/x", "ask"),
+    ("cat checks/x/write-checks.json", CLAUDE_HOME, "allow"),
+    ("cp /tmp/w.json checks/x.json", "/tmp/proj", "allow"),
+    ("python3 bin/checks/go_call_allowlist.py a.go", CLAUDE_HOME, "allow"),
+    ("python3 bin/checks/go_call_allowlist.py a.go", CLAUDE_HOME + "/hooks/..", "allow"),
+    ("cd /tmp/x && cp /tmp/w.json bin/checks/write-checks.json", CLAUDE_HOME, "ask"),
+    ("cd checks/.. && cp /tmp/w.json bin/checks/x.json", CLAUDE_HOME, "ask"),
+    ("cp /tmp/w.json bin/checks/x.json && ls ~/.claude", "/tmp/p", "ask"),
+    ("cp /tmp/w.json /tmp/bin/checks/x.json", CLAUDE_HOME, "ask"),
+]
 
 # 超長命令：不跑 FORCE_RE／PUSH_RE／push_target；git、push 字串都在就問，既有 regex 照跑
 PAD = " # " + "x" * 9000
@@ -321,8 +412,9 @@ def run_hook(hook, payload):
     return subprocess.run([sys.executable, hook], input=payload, capture_output=True, text=True).stdout.strip()
 
 
-def decide(cmd):
-    out = run_hook(GUARD, json.dumps({"tool_input": {"command": cmd}}))
+def decide(cmd, cwd=None):
+    payload = {"tool_input": {"command": cmd}} if cwd is None else {"tool_input": {"command": cmd}, "cwd": cwd}
+    out = run_hook(GUARD, json.dumps(payload))
     return json.loads(out)["hookSpecificOutput"]["permissionDecision"] if out else "allow"
 
 
@@ -354,6 +446,10 @@ def main():
         if actual != expected:
             fails += 1
         print(f"{ok} {cmd[:120]!r} => {actual} (expected {expected})")
+
+    for cmd, cwd, expected in CWD_CASES:
+        actual = decide(cmd, cwd)
+        fails += check(actual == expected, f"cwd={cwd!r} {cmd!r} => {actual} (expected {expected})")
 
     decision, reason = decide_with_reason("cp a ~/.claude/checks/x/write-checks.json")
     fails += check(decision == "ask" and "寫入 checks 設定＝新增自動執行入口" in reason, f"寫 checks 的 ask reason（got {decision}, {reason!r}）")

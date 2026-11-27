@@ -27,7 +27,8 @@ reviewer 段是下限，不是完整清單；JSON 的 reviewer_floor_note 欄位
 
 已知限制：
   - 路徑關鍵字是子字串比對（payload 會中 pay、author 會中 auth），偏保守。
-  - 內容關鍵字（password 等）只掃非測試檔；測試檔仍照路徑關鍵字判定。
+  - 內容關鍵字（password 等）只掃非測試檔；.md、.rst、.adoc 只報高訊號形狀（api_key／secret／password／private_key／token
+    類鍵名接 `:`、`=` 或表格 `|` 再接 6 字以上的值、`-----BEGIN`、`AKIA…`、`sk-…`／`sk_…`），裸字不報；測試檔仍照路徑關鍵字判定。
   - 對本 repo 跑必報認證：原始碼含關鍵字清單，屬預期。
   - 不偵測不可逆操作與 /mvp 專案。
   - 路徑含 " 或控制字元時，該檔的新增行不掃描（內容關鍵字與註解都不報）；路徑本身仍判定。
@@ -66,7 +67,10 @@ AUTH_CONTENT_KEYWORDS = ("password", "secret", "private_key", "api_key")
 TEST_DIR_MARKERS = ("/tests/", "/test/")
 TEST_NAME_PATTERNS = ("*_test.*", "test_*", "*.test.*", "*.spec.*")
 DB_PATH_KEYWORD = "schema"
-DB_PATH_EXCLUDED_EXT = {".md", ".txt"}
+MARKUP_EXT = {".md", ".rst", ".adoc"}
+DOC_EXT = MARKUP_EXT | {".txt"}
+CREDENTIAL_SHAPE = re.compile(r"(?i:(?:api_?key|secret|passw(?:or)?d|private_?key|token)\w*[\"']?\s*[:=|]\s*[\"']?\S{6,})"
+                              r"|-----BEGIN|AKIA[0-9A-Z]{8,}|sk[-_][A-Za-z0-9_]{8,}")
 DEFAULT_STATE_DIR = os.path.join("~", ".claude", "state", "diff-surface")
 REVIEWER_FLOOR_NOTE = "下限：大腦可依觸發表加派；不偵測：不可逆操作、/mvp 專案"
 GLOBAL_CONFIG_NAMES = ("settings.json", "claude.md", "agents.md", "dockerfile*", "*.dockerfile",
@@ -230,7 +234,7 @@ def is_auth_path(path):
 
 
 def is_db_path(path):
-    return extension(path) == ".sql" or (DB_PATH_KEYWORD in path.lower() and extension(path) not in DB_PATH_EXCLUDED_EXT)
+    return extension(path) == ".sql" or (DB_PATH_KEYWORD in path.lower() and extension(path) not in DOC_EXT)
 
 
 def is_test_path(path):
@@ -238,6 +242,14 @@ def is_test_path(path):
     name = os.path.basename(low)
     return any(m in low for m in TEST_DIR_MARKERS) or \
         any(fnmatch.fnmatchcase(name, pattern) for pattern in TEST_NAME_PATTERNS)
+
+
+def has_credential_content(path, text):
+    if is_test_path(path):
+        return False
+    if extension(path) in MARKUP_EXT:
+        return bool(CREDENTIAL_SHAPE.search(text))
+    return any(k in text.lower() for k in AUTH_CONTENT_KEYWORDS)
 
 
 def add_hit(hits, category, path, lineno=None):
@@ -260,7 +272,7 @@ def find_categories(paths, content_added, sensitive_classes):
         if is_global_config(path):
             add_hit(hits, "全域配置", path)
     for line in content_added:
-        if not is_test_path(line.path) and any(k in line.text.lower() for k in AUTH_CONTENT_KEYWORDS):
+        if has_credential_content(line.path, line.text):
             add_hit(hits, "認證", line.path, line.lineno)
     return {
         category: [{"file": path, "lines": sorted(lines)} for path, lines in hits[category].items()]

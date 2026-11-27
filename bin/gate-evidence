@@ -6,6 +6,13 @@
   waive   Mike 裁示略過：補齊全部種類並標記 waived（hook 一律 ask）
 
 record、waive 範圍內沒有敏感檔 exit 3。未預期例外一律 exit 2，不得落到 exit 1——hook 只把 exit 1 當缺證據。
+
+已知限制：
+  只由 merge commit 帶入、且內容等於該 remote 追蹤分支同路徑的檔不要求證據；本地 commit 寫下的內容（含 squash、
+  cherry-pick、回滾成舊內容）與刪除項一律要證據。Mike 裁示接受的殘留：`--no-ff` 合遠端未審分支、merge commit 內
+  改成過時分支的舊內容，這兩種不會被擋。證據與遠端追蹤 ref 都不防偽造。`--remotes` 範圍不分目的分支，commit 已在
+  同 remote 任一分支時不再驗（dev 合到 online 依賴 dev 當時的把關）。比對成本約「merge 帶入的敏感檔數 × 該 remote
+  追蹤 ref 數」，實測約 2.5 萬組（400 檔 × 62 refs，5.1 秒）逼近 6 秒預算，超過時退回「無法判定」的 ask。
 """
 import argparse
 import datetime

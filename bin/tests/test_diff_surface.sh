@@ -237,6 +237,31 @@ done
 hit_case "測試檔路徑關鍵字照舊：tests/auth_helper_test.go" "tests/auth_helper_test.go" 'package t' 認證
 hit_case "名稱含 test 的非測試檔仍掃內容：svc/contest.go" "svc/contest.go" 'password := "x"' 認證
 
+echo "--- 標記文件（.md .rst .adoc）只報高訊號形狀 ---"
+for f in docs/guide.md README.MD skills/x/SKILL.md docs/a.rst docs/a.adoc; do
+  miss_case "標記文件裸字不報：$f" "$f" '先確認 password、secret、private_key、api_key 的處理' 認證
+done
+miss_case "標記文件短值不報" docs/a.md 'password: xxx' 認證
+hit_case "標記文件 api_key: 長值 → 認證" docs/deploy.md 'api_key: sk-live-xxxxxxxx' 認證
+hit_case "標記文件 password= 長值 → 認證" docs/a.rst 'PASSWORD=hunter22' 認證
+hit_case "標記文件 PEM 標頭 → 認證" docs/a.adoc '-----BEGIN RSA PRIVATE KEY-----' 認證
+hit_case "標記文件 AWS key → 認證" docs/a.md 'key AKIAABCDEFGH1234' 認證
+hit_case "標記文件 sk- token → 認證" docs/a.md 'token sk-abcdefgh12' 認證
+hit_case "標記文件 JSON 引號鍵值 → 認證" docs/a.md '{"password": "hunter22xyz"}' 認證
+hit_case "標記文件 前綴變數名＋sk_ → 認證" docs/a.md 'STRIPE_SECRET_KEY=sk_live_51Hxxxx' 認證
+hit_case "標記文件 SECRET_KEY 帶空白與引號 → 認證" docs/a.rst "SECRET_KEY = 'django-insecure-xxxx'" 認證
+hit_case "標記文件 表格欄 → 認證" docs/a.md '| password | hunter2xyz |' 認證
+hit_case "標記文件 apikey／passwd／token 變體 → 認證" docs/a.adoc 'APIKEY: abcdef123456' 認證
+miss_case "標記文件 表格只提欄名不報" docs/a.md '| token | 說明 |' 認證
+miss_case "標記文件 敘述裡的 token 不報" docs/a.md '每個 token 都要驗簽，password 不落地' 認證
+for f in notes/todo.txt config/dev.yaml config/app.toml web/app.json bin/deploy svc/a.go; do
+  hit_case "非標記文件內容關鍵字照報：$f" "$f" 'api_key' 認證
+done
+hit_case "文件檔路徑關鍵字照舊：docs/auth.md" "docs/auth.md" '無關鍵字' 認證
+for f in docs/schema.rst docs/schema.adoc docs/schema.md docs/schema.txt; do
+  miss_case "文件檔路徑含 schema 不判 DB：$f" "$f" 'x' "DB schema"
+done
+
 echo "--- 內容行號精確性 ---"
 new_repo
 put svc/a.go "$(printf 'password := "old"\nx2\nx3\nx4\nx5\nx6\nx7\nx8\nx9\nprivate_key := "gone"')"

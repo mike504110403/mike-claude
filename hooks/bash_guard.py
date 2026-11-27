@@ -29,7 +29,27 @@ push 閘門判定順序：gate-evidence 先、push-plan 後，任一階段 deny 
    （子行程載入 bin/gate-evidence 呼叫其 is_mvp）→ 跳過；目的端沒有本地分支、或 src 不是本地目的分支
    （改名推送）→ 該分支沒有快照就 deny 要求先 snapshot，有快照則 ask 並列出本次會推的 commit；其餘跑 `push-plan check --no-fetch --remote --src`：0 → 不擋，待推清單併入 reason；
    1 → deny（先把差異回報 Mike）；2 且「找不到快照」→ deny 要求先 snapshot；其他 → ask。
-3. 沒被 deny → ask，兩階段的說明（含 push-plan 的待推清單與 ask 理由）併入 reason。"""
+3. 沒被 deny → ask，兩階段的說明（含 push-plan 的待推清單與 ask 理由）併入 reason。
+push 已知漏抓（字串比對，判定等於放行，靠 /push 紀律守）：全域選項超過 8 個、`git -C /a\\ b push` 這類反斜線
+跳脫空白、`push*`／`push(N)`／`push{,}` 這類 glob 與大括號展開、`pu''sh` 這類引號拆字、`git commit --trailer -m nginx`
+這類把 `-m` 當前一選項值的形狀（只影響 nginx／migration 免問，不影響 push）、包一層（script、alias）。超過 8192
+字元的命令不跑閘門，含 `git`、`push` 字樣就 ask。
+
+checks 寫入判定：指令或 payload cwd 含 `.claude`，且出現路徑元件 `checks`（後接 `/` 或詞尾）→ ask。本 repo 追蹤的
+`bin/checks` 只在兩種形狀豁免：錨定家目錄的絕對形 `~／$HOME／/Users/<名>` 接 `/.claude/bin/checks`，以及 payload cwd
+的 realpath 等於 ~/.claude 且指令不含 `cd` 時的相對形 `bin/checks`。已知漏抓：glob（`chec*`）、引號拆字（`chec''ks`）、變數拼接（`$d/checks` 中
+`.claude` 只在變數值裡）、symlink 間接（含名為 bin 的 symlink 指向 checks 根）。
+
+migration 判定：migrate／alembic／flyway／goose 字樣；`supabase … db push`（不分大小寫的字串比對，與 token 判定取聯集）；
+supabase 指令 token 判定：shlex 切完（引號拆字 `supa''base` 隨之還原）後，含空白的 token（`sh -c '…'`）再切，
+至多 3 層、超過或切不開而去引號後含 supabase → ask；`$(…)`、反引號包住的 token 剝掉外殼後，basename 符合
+`supabase(@版本)?(.exe)?` 即為起點，到 `;`／`&`／`|` 為止去掉 `-` 開頭的 token，依序出現（不必相鄰）
+`db push|reset|pull`（`db pull` 帶 `--declarative` 除外）或 `migration up|down|repair|squash` → ask。
+已知漏抓：子命令藏在變數裡（`supabase db $CMD`）。psql／mysql／mariadb 與前面不接英文字母的
+`migration`／`migrations` 出現在同一指令（含 `-f`、`--file=`、`<` 重導向、`001_migration.sql`）→ ask；
+`select … from schema_migrations` 這類唯讀查詢也會問，屬保守取捨。
+未涵蓋（照舊放行）：`prisma db push`、`typeorm migration:run`、`diesel migration run`、`dbmate up` 等以自身 CLI 執行、
+指令不含上列字樣的工具（`prisma migrate …`、`knex migrate:latest` 因含 migrate 字樣會問）。"""
 import json
 import os
 import re
@@ -62,6 +82,13 @@ MERGE_REF_RE = re.compile(r"[A-Za-z0-9._/+@-]+")
 MERGE_UNDECIDED = "合併閘門無法判定，請人工確認"
 ERROR_LIMIT = 200
 LIST_LIMIT = 50
+CLAUDE_HOME = os.path.expanduser("~/.claude")
+TRACKED_CHECKS_ABS = r"(?:~|\$HOME|/Users/[^/]+)/\.claude/bin/checks(?![\w.-])"
+TRACKED_CHECKS_REL = r"(?<![\w./~$-])bin/checks(?![\w.-])"
+SUPABASE_BIN = re.compile(r"supabase(@\S*)?(\.exe)?", re.IGNORECASE)
+SUPABASE_DB_PUSH = re.compile(r"\bsupabase\b[^\n;&|]{0,200}\bdb\s+push\b", re.IGNORECASE)
+SUPABASE_MUTATING = {("db", "push"), ("db", "reset"), ("db", "pull"),
+                     ("migration", "up"), ("migration", "down"), ("migration", "repair"), ("migration", "squash")}
 
 READONLY_CMDS = {"grep", "rg", "ls", "cat", "head", "tail", "wc", "pwd", "which", "stat"}
 READONLY_GIT = {"status", "log", "diff", "show", "blame", "ls-files", "rev-parse", "add", "commit"}
@@ -86,16 +113,22 @@ def is_punct(token):
     return bool(token) and set(token) <= set("();<>|&")
 
 
-def plain_tokens(cmd):
-    """回傳 (開頭 cd 的路徑或 None, 其餘 token)；含 $、反引號、換行或 shlex 切不開回 None。"""
-    if re.search(r"[$`\n]", cmd):
-        return None
+def shell_tokens(cmd):
     lexer = shlex.shlex(cmd, posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
     lexer.commenters = ""
     try:
-        tokens = list(lexer)
+        return list(lexer)
     except ValueError:
+        return None
+
+
+def plain_tokens(cmd):
+    """回傳 (開頭 cd 的路徑或 None, 其餘 token)；含 $、反引號、換行或 shlex 切不開回 None。"""
+    if re.search(r"[$`\n]", cmd):
+        return None
+    tokens = shell_tokens(cmd)
+    if tokens is None:
         return None
     if len(tokens) >= 3 and tokens[0] == "cd" and tokens[2] == "&&" and not is_punct(tokens[1]):
         return tokens[1], tokens[3:]
@@ -506,6 +539,68 @@ def simple_readonly(cmd):
         return False
 
 
+def is_claude_home(cwd):
+    return bool(cwd) and os.path.realpath(cwd) == os.path.realpath(CLAUDE_HOME)
+
+
+def touches_checks(cmd, cwd):
+    text = f"{cwd or ''}\n{cmd}"
+    if ".claude" not in text.lower():
+        return False
+    relative_exempt = is_claude_home(cwd) and not re.search(r"\bcd\b", cmd)
+    exempt = TRACKED_CHECKS_ABS + (f"|{TRACKED_CHECKS_REL}" if relative_exempt else "")
+    rest = re.sub(exempt, "", text, flags=re.IGNORECASE)
+    return bool(re.search(r"\bchecks(?![\w.-])", rest, re.IGNORECASE))
+
+
+def nested_tokens(cmd, depth=3):
+    tokens = shell_tokens(cmd)
+    if tokens is None:
+        return None
+    expanded = []
+    for token in tokens:
+        if not re.search(r"\s", token):
+            expanded.append(token)
+            continue
+        inner = nested_tokens(token, depth - 1) if depth else None
+        if inner is None:
+            return None
+        expanded += inner
+    return expanded
+
+
+def unwrap_substitution(token):
+    return re.sub(r"^[$(`\"']+|[)`\"']+$", "", token)
+
+
+def runs_in_order(args, first, second):
+    return any(arg == first and second in args[i + 1:] for i, arg in enumerate(args))
+
+
+def supabase_mutates(cmd):
+    tokens = nested_tokens(cmd)
+    if tokens is None:
+        return "supabase" in re.sub(r"[\"'\\]", "", cmd).lower()
+    words = [unwrap_substitution(t).lower() for t in tokens]
+    for start, word in enumerate(words):
+        if not SUPABASE_BIN.fullmatch(os.path.basename(word)):
+            continue
+        end = next((i for i in range(start + 1, len(words)) if words[i] and set(words[i]) <= set(";&|")), len(words))
+        segment = words[start + 1:end]
+        args = [w for w in segment if w and not w.startswith("-") and not is_punct(w)]
+        mutating = SUPABASE_MUTATING - ({("db", "pull")} if "--declarative" in segment else set())
+        if any(runs_in_order(args, first, second) for first, second in mutating):
+            return True
+    return False
+
+
+def runs_migration(cmd):
+    return bool(re.search(r"\b(migrate|alembic|flyway|goose)\b", cmd, re.IGNORECASE) or
+                SUPABASE_DB_PUSH.search(cmd) or supabase_mutates(cmd) or
+                (re.search(r"\b(psql|mysql|mariadb)\b", cmd, re.IGNORECASE) and
+                 re.search(r"(?<![A-Za-z])migrations?", cmd, re.IGNORECASE)))
+
+
 def main():
     data = json.load(sys.stdin)  # 壞 payload 一路 raise，由 __main__ 轉 ask
     cmd = data["tool_input"]["command"]
@@ -581,15 +676,13 @@ def main():
        re.search(r"\bmake\s+(deploy|release|publish|push)\b", cmd):
         respond("ask", "警示：此 script 名稱疑似含 commit/push/部署動作，hook 看不進內容。先讀 script 確認實際做什麼。")
 
-    # 強制詢問：nginx / 執行 migration（單純唯讀免問）
     if simple_readonly(cmd):
         sys.exit(0)
-    if re.search(r"\.claude/checks(?![\w.-])", cmd, re.IGNORECASE):
+    if touches_checks(cmd, data.get("cwd")):
         respond("ask", "寫入 checks 設定＝新增自動執行入口，需 Mike 確認。")
     if re.search(r"\bnginx\b", cmd, re.IGNORECASE):
         respond("ask", "全域規則：nginx 相關操作需 Mike 確認。")
-    if re.search(r"\b(migrate|alembic|flyway|goose)\b", cmd, re.IGNORECASE) or \
-       re.search(r"\bsupabase\b[^\n;&|]{0,200}\bdb\s+push\b", cmd):
+    if runs_migration(cmd):
         respond("ask", "全域規則：DB migration 相關操作需 Mike 確認。")
 
     sys.exit(0)

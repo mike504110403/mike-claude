@@ -45,6 +45,7 @@ def main():
         for tool in ("Edit", "Write"):
             for path, label in ((os.path.join(checks, "lottery-platform", "write-checks.json"), "設定檔"),
                                 (os.path.join(checks, "new"), "checks 下任一檔"),
+                                (os.path.join(checks, ".state", "write-checks-seen.json"), "write_checks 狀態檔"),
                                 (os.path.join(home, ".claude", "hooks", "..", "checks", "x.json"), "經 .. 繞進 checks"),
                                 (os.path.join(home, ".claude", "CHECKS", "x.json"), "大小寫變形")):
                 proc = run_guard(home, payload(tool, path))

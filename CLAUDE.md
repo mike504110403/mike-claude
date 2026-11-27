@@ -101,6 +101,7 @@
 - Hook 擋**直接形式**：`rm -rf`、force push、`git add .`、`git branch -D`、`git clean -f` 硬擋；push、`reset --hard`、遞迴刪除強制詢問。**包一層（npm script、make、sh）hook 看不進**——間接執行前先讀 script。刪除用精確路徑、加檔逐一指定。
 - push 閘門：單純形式（`[cd <path> &&] git [-C <path>] push [<remote>] [<ref>...]`，選項只接受 `-u`）缺敏感檔證據硬擋，證據齊才詢問；hook 抓得到的其他形式詢問並標「無法判定」，不驗證據（已知漏抓見 /push）。`gate-evidence waive` 直接形式一律詢問。
 - nginx 與 DB migration：repo 內檔案的 Edit／Write 不問（系統 nginx 路徑與含 `sites-enabled`／`sites-available` 的路徑才問）；實際執行（含 `supabase db push`）**一律詢問 Mike**；push 時驗證據。
+- 遠端連線守衛（`remote_access_guard.py`，只回 deny）：DB 客戶端（psql、mysql、pg_dump 等，含 docker 內）連非本機主機、ssh／scp／rsync 等連 `~/.config/cmux/connections.json` 的 kind=vm 主機，以及主機是變數或無法判定者一律硬擋；唯讀查詢改用 `cmux db query`（只有 cmux fork 的 DEV build 有），其餘由 Mike 在提示列打 `! <指令>` 自行執行。壞 payload 不擋；已知漏抓見該檔 docstring。
 - 免問只限單純唯讀指令：`grep`、`cat`、`git log`、`git add <檔>`、帶訊息的 `git commit`、完全等於 `nginx -t`、`gate-evidence record`／`check` 等，可接 `|`，開頭可帶一段 `cd <path> &&`；含 glob、brace、反斜線、重導向就照問。
 - 執行期例外與壞 payload 走 ask，不放行（hook 語法錯誤、被 timeout 殺掉接不住，改 hook 後必跑測試）。
 

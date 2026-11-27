@@ -80,6 +80,12 @@
             "command": "python3 ~/.claude/hooks/bash_guard.py",
             "timeout": 10,
             "statusMessage": "檢查危險命令…"
+          },
+          {
+            "type": "command",
+            "command": "python3 ~/.claude/hooks/remote_access_guard.py",
+            "timeout": 5,
+            "statusMessage": "檢查遠端連線…"
           }
         ]
       },

@@ -7,7 +7,7 @@ description: 工程的分支與 worktree 生命週期：主 checkout 恆 dev，�
 
 ## 拓撲不變式（2026-08-12 起）
 
-- **主 checkout 永遠站 dev**：只做 /sync-dev 與階段四合併，HEAD 不切換、不直接改 code。
+- **主 checkout 永遠站 dev**：只做 /sync-dev 與階段四合併，HEAD 不切換、不直接改 code。主 checkout 為 `~/.claude` 時，這兩步的 merge／pull／checkout 由 Mike `!` 執行（hook 對主 checkout 白名單外的 git 子命令一律 deny）。
 - **每個需求一個 feature worktree**（quick/solo 直改也在裡面做）；**同一波有 ≥2 個 implementer 時，每個工人一個 wt/ worktree** 從 feature 掛出；**一波只有一個 implementer → 直接在 feature worktree 工作，不開 wt/**（2026-09-07 起，省一層 worktree add／trust／裝依賴／合併／清理；與 dev 的隔離不變）。任何 checkout 的 HEAD 從開到收都不變——`git -C` 打錯路徑時，HEAD 也不會是意料外的分支。
 - 同 repo 多需求並行＝多個 feature worktree 並存；**合併回 dev 一律由大腦串行執行**；每 repo 同時至多一個大腦 session（全域不變式）。
 - 派 Agent 不帶 `isolation: "worktree"`——worktree 由本 skill 手動開、手動收，生命週期才可控。
@@ -54,8 +54,9 @@ git worktree add ../<repo名>-wt-<task-slug> -b wt/<需求slug>/<task-slug> feat
 2. dev 自本需求切出以來**前進過**（比對看板「切自 dev hash」）→ `git -C <feature worktree> rebase dev`（衝突依 /resolving-merge-conflicts；feature 未推 remote，rebase 安全）；沒前進 → 跳過。
 3. **合併閘門證據**（repo 有 `~/.claude/checks/<key>/verify.json` 時）：在 feature worktree（已壓成一顆、rebase 完、工作區乾淨）跑 `~/.claude/bin/verify-run --repo <feature worktree> --record`，要 `RESULT PASS` 且印 `RECORDED`。bash_guard 的合併閘門會在 `git merge` 進受保護分支（預設 main／master／dev）時查這筆紀錄，沒有就 deny。
 4. 在主 checkout：`git -C <主checkout> branch --show-current` 確認是 dev → `git merge --ff-only feature/<需求slug>`（必為 fast-forward；不能 ff 代表前兩步沒做對，停下查）。
+   - 主 checkout 為 `~/.claude` 時：大腦貼出 `git -C /Users/mike/.claude merge --ff-only feature/<需求slug>`，由 Mike `!` 執行（貼之前大腦先跑 `~/.claude/bin/verify-run --check-record --repo /Users/mike/.claude --ref refs/heads/feature/<需求slug>` 確認第 3 步的紀錄在，沒有就先補第 3 步）；Mike 執行後大腦照常做第 5 步，push 另走 /push。其他 repo 不變。
 5. **合併後重驗**（merge queue 的後半）：dev 前進過的需求 → 在主 checkout 就地重跑本需求改動面的驗收證據（指令同 /verify 第 4 步）。
-   - 失敗 → **不刪 feature 分支**，`git revert <該顆 commit>` 或掛待修回報；dev 未 push，可安全回退。
+   - 失敗 → **不刪 feature 分支**，`git revert <該顆 commit>`（主 checkout 為 `~/.claude` 時由 Mike `!` 執行）或掛待修回報；dev 未 push，可安全回退。
    - dev 沒前進過（單需求串行）→ 本步零成本跳過。
    - **graft 圖重建**（2026-09-08 起，主 checkout 有 `graft/` 才做）：合併後主 checkout 的圖已過期，重驗前先 `graft build --lsp --no-gitignore --no-ignore .`；大腦 session 的 hook 不會碰主 checkout，這裡是唯一更新點。
 6. 通過 → `git branch -d feature/<需求slug>` ＋ 清 feature worktree（三步同上）。
@@ -86,6 +87,7 @@ git worktree add ../<repo名>-wt-<task-slug> -b wt/<需求slug>/<task-slug> feat
 
 - 大腦所有 git 操作一律 `git -C <絕對路徑>` 顯式指路徑；破壞性指令（reset/merge/branch）前先 `git branch --show-current` 確認該 checkout 的 HEAD 是預期分支。
 - 主 checkout 不切分支、不直接改 code；一切改動發生在 worktree。
+- 改 `~/.claude/settings.json`：大腦把新版寫到 scratchpad、貼 diff，由 Mike `! cp <scratchpad 檔> ~/.claude/settings.json`（hook 對主 checkout 的 hooks／bin／settings 寫入一律 deny）。
 - **清 worktree 前先 `git status`**：工人回報「乾淨」不一定準（實測遇過工人改完更好的版本沒 commit 就回報）。
 - 不 push 任何分支（push 只發生在 /push）。清理只用 `-d` / `remove`，絕不 `-D` / `--force`（hook 硬擋）。
 

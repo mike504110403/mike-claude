@@ -4,7 +4,6 @@ GATE_EVIDENCE_DIR 與 HOME 都指向臨時目錄，絕不寫真實 ~/.claude/evi
 import importlib.util
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -17,12 +16,14 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CLI = os.path.join(ROOT, "bin", "gate-evidence")
 GUARD = os.path.join(ROOT, "hooks", "bash_guard.py")
 PUSH_PLAN = os.path.join(ROOT, "bin", "push-plan")
-PUSH_PLAN_LIST = re.compile(r"\n快照一致（[^）\n]+），待推 commit：(?:\n[0-9a-f]{7,40} [^\n]*)*")
 PUSH = "git pu" + "sh"
 FORCE = "-" + "f"
-PLAIN_ASK = "Push 閘門：git push 需要 Mike 明確確認才能執行。"
+GUARD_DIR = os.path.dirname(GUARD)
+COMPLETE = "Push 閘門：git push 一律由 Mike 執行（證據齊）"
+MISSING = "Push 閘門：git push 一律由 Mike 執行（證據缺）"
+UNDECIDED = "Push 閘門：git push 一律由 Mike 執行（無法判定）"
+MENTION = "push 閘門無法判定，請人工確認證據"
 MVP_NOTE = "push 閘門已略過：stage: mvp"
-UNDECIDED = "push 閘門無法判定，請人工確認證據"
 
 
 def git(repo, *args):
@@ -746,34 +747,40 @@ class HookCase(Base):
         spec = json.loads(p.stdout)["hookSpecificOutput"]
         return spec["permissionDecision"], spec["permissionDecisionReason"]
 
-    def assertDenied(self, cmd, cwd=None):
+    def assertPushDenied(self, cmd, headline, cwd=None):
         decision, reason = self.hook(cmd, cwd)
-        self.assertEqual(decision, "deny", (cmd, reason))
+        self.assertEqual((decision, reason.split("\n")[0]), ("deny", headline), (cmd, reason))
+        return reason
+
+    def assertDenied(self, cmd, cwd=None):
+        reason = self.assertPushDenied(cmd, MISSING, cwd)
         self.assertIn("db/migrations/1.sql", reason, cmd)
         self.assertIn("db-review", reason, cmd)
 
-    def assertPlainAsk(self, cmd, cwd=None):
-        decision, reason = self.hook(cmd, cwd)
-        self.assertEqual((decision, PUSH_PLAN_LIST.sub("", reason)), ("ask", PLAIN_ASK), cmd)
+    def assertComplete(self, cmd, cwd=None):
+        return self.assertPushDenied(cmd, COMPLETE, cwd)
 
     def assertUndecided(self, cmd, cwd=None):
-        decision, reason = self.hook(cmd, cwd)
+        return self.assertPushDenied(cmd, UNDECIDED, cwd)
+
+    def assertMentionAsks(self, cmd):
+        decision, reason = self.hook(cmd)
         self.assertEqual(decision, "ask", (cmd, reason))
-        self.assertIn(UNDECIDED, reason, cmd)
+        self.assertIn(MENTION, reason, cmd)
 
 
 class PushGate(HookCase):
-    def test_full_chain_deny_record_ask_edit_deny(self):
+    def test_full_chain_missing_record_complete_edit_missing(self):
         self.commit({"db/migrations/1.sql": "a\n"})
         self.assertDenied(f"{PUSH} origin dev")
         self.record("db-review", "local-stack")
-        self.assertPlainAsk(f"{PUSH} origin dev")
+        self.assertComplete(f"{PUSH} origin dev")
         self.commit({"db/migrations/1.sql": "b\n"})
         self.assertDenied(f"{PUSH} origin dev")
 
-    def test_clean_push_keeps_plain_ask(self):
+    def test_clean_push_has_complete_evidence(self):
         self.commit({"src/a.py": "a\n"})
-        self.assertPlainAsk(f"{PUSH} origin dev")
+        self.assertComplete(f"{PUSH} origin dev")
 
     def test_feature_worktree_evidence_survives_squash_to_dev(self):
         wt = os.path.join(self.tmp, "app-feature-x")
@@ -782,13 +789,11 @@ class PushGate(HookCase):
         self.record("code-review", "nginx-test", repo=wt)
         git(self.repo, "merge", "-q", "--squash", "feature/x")
         git(self.repo, "commit", "-qm", "squash merge")
-        self.assertPlainAsk(f"{PUSH} origin dev")
+        self.assertComplete(f"{PUSH} origin dev")
 
     def test_mvp_project_is_not_gated_and_reason_says_so(self):
         self.commit({"db/migrations/1.sql": "a\n", "CLAUDE.md": "stage: mvp\n"})
-        decision, reason = self.hook(f"{PUSH} origin dev")
-        self.assertEqual(decision, "ask")
-        self.assertIn(PLAIN_ASK, reason)
+        reason = self.assertComplete(f"{PUSH} origin dev")
         self.assertIn(MVP_NOTE, reason)
 
     def test_uncommitted_mvp_cannot_open_the_gate(self):
@@ -834,13 +839,15 @@ class PushRepoResolution(HookCase):
     def test_relative_cd_before_push(self):
         self.assertDenied(f"cd app && {PUSH} origin dev", cwd=self.tmp)
 
-    def test_global_options_before_push_are_undecided(self):
-        self.assertUndecided(PUSH.replace("git ", "git --no-pager ") + " origin dev")
+    def test_harmless_global_option_before_push_is_decided(self):
+        self.assertDenied(PUSH.replace("git ", "git --no-pager ") + " origin dev")
+
+    def test_config_option_before_push_is_undecided(self):
         self.assertUndecided(PUSH.replace("git ", "git -c a.b=c ") + " origin dev")
 
-    def test_tilde_path_is_undecided(self):
-        self.assertUndecided(f"cd ~/app && {PUSH} origin dev")
-        self.assertUndecided(PUSH.replace("git ", "git -C ~/app ") + " origin dev")
+    def test_tilde_path_resolves(self):
+        self.assertDenied(f"cd ~/app && {PUSH} origin dev")
+        self.assertDenied(PUSH.replace("git ", "git -C ~/app ") + " origin dev")
 
     def test_payload_cwd_is_the_default(self):
         self.assertUndecided(f"{PUSH} origin dev", cwd=self.elsewhere)
@@ -856,9 +863,9 @@ class PushRepoResolution(HookCase):
         self.assertEqual(decision, "deny")
         self.assertIn("force push", reason)
 
-    def test_plain_git_c_push_after_evidence_asks(self):
+    def test_plain_git_c_push_after_evidence_is_complete(self):
         self.record("db-review", "local-stack")
-        self.assertPlainAsk(f"{self.git_c} origin dev", cwd=self.elsewhere)
+        self.assertComplete(f"{self.git_c} origin dev", cwd=self.elsewhere)
 
 
 class PushBeforeOtherAsks(HookCase):
@@ -870,11 +877,9 @@ class PushBeforeOtherAsks(HookCase):
         self.commit({"db/migrations/1.sql": "a\n"})
         self.git_c = PUSH.replace("git ", f"git -C {self.repo} ")
 
-    def test_restore_or_checkout_chained_with_push_asks_with_its_own_reason(self):
-        for pre, word in ((self.RESTORE, "git restore"), (self.CHECKOUT, "git checkout")):
-            decision, reason = self.hook(f"{pre} && {self.git_c} origin dev")
-            self.assertEqual(decision, "ask", pre)
-            self.assertIn(word, reason)
+    def test_restore_chained_with_push_is_decided_but_checkout_moves_head(self):
+        self.assertDenied(f"{self.RESTORE} && {self.git_c} origin dev")
+        self.assertUndecided(f"{self.CHECKOUT} && {self.git_c} origin dev")
 
     def test_checkout_of_branch_still_counts_as_moving_head(self):
         self.assertUndecided(f"git check" + f"out side && {PUSH} origin dev")
@@ -948,7 +953,7 @@ class PushScopeConfig(HookCase):
         git(self.repo, "config", "push.default", "matching")
         git(self.repo, "config", "remote.origin.push", "refs/heads/rel:refs/heads/rel")
         self.assertDenied(f"{PUSH} origin rel")
-        self.assertPlainAsk(f"{PUSH} origin dev")
+        self.assertComplete(f"{PUSH} origin dev")
 
     def test_config_on_command_line_is_undecided(self):
         for opt in ("-c remote.origin.push=+refs/heads/rel:refs/heads/rel", "-c push.default=matching",
@@ -972,7 +977,7 @@ class PushArguments(HookCase):
 
     def test_src_of_refspec_is_checked(self):
         self.assertDenied(f"{PUSH} origin HEAD:refs/heads/prod")
-        self.assertPlainAsk(f"{PUSH} origin clean:dev")
+        self.assertComplete(f"{PUSH} origin clean:dev")
 
     def test_every_refspec_is_checked(self):
         self.assertDenied(f"{PUSH} origin clean dev")
@@ -983,23 +988,17 @@ class PushArguments(HookCase):
         self.assertDenied(f"{PUSH} origin nosuchref dev")
 
     def test_undeterminable_ref_is_undecided_with_gate_reason(self):
-        decision, reason = self.hook(f"{PUSH} origin nosuchref")
-        self.assertEqual(decision, "ask")
-        self.assertIn(UNDECIDED, reason)
-        self.assertIn("nosuchref", reason)
+        self.assertIn("nosuchref", self.assertUndecided(f"{PUSH} origin nosuchref"))
 
     def test_undeterminable_ref_is_not_overridden_by_a_later_clean_ref(self):
         self.record("db-review", "local-stack")
-        decision, reason = self.hook(f"{PUSH} origin nosuch HEAD")
-        self.assertEqual(decision, "ask")
-        self.assertIn(UNDECIDED, reason)
-        self.assertIn("nosuch", reason)
+        self.assertIn("nosuch", self.assertUndecided(f"{PUSH} origin nosuch HEAD"))
 
     def test_negated_ref_is_undecided(self):
         self.assertUndecided(f"{PUSH} origin ^dev")
 
-    def test_force_in_another_segment_keeps_gate_and_asks(self):
-        self.assertUndecided(f"git -C {self.repo} pu" + f"sh origin dev && curl {FORCE} x")
+    def test_force_in_another_segment_keeps_gate(self):
+        self.assertDenied(f"git -C {self.repo} pu" + f"sh origin dev && curl {FORCE} x")
 
     def test_delete_forms_are_undecided(self):
         for args in ("origin :old", "origin :old HEAD", "origin :old clean", "--delete origin old", "-d origin old",
@@ -1040,15 +1039,14 @@ class PushArguments(HookCase):
                     f"{PUSH} \"$REMOTE\" dev", f"{PUSH} origin HEAD:$BRANCH",
                     f"{PUSH} origin dev && {PUSH} other dev", f"{PUSH} origin : ",
                     f"(cd x && {PUSH} origin dev)", f"echo dev | xargs {PUSH} origin",
-                    f"ssh host {PUSH} origin dev", f"docker exec api {PUSH} origin dev",
-                    f"{PUSH} --recurse-submodules=on-demand origin dev"):
+                    f"ssh host {PUSH} origin dev", f"{PUSH} --recurse-submodules=on-demand origin dev"):
             self.assertUndecided(cmd)
+        self.assertMentionAsks(f"docker exec api {PUSH} origin dev")
 
     def test_text_form_with_global_options_is_undecided(self):
-        for cmd in (PUSH.replace("git ", "echo 'git -C r ") + " o d' | sh",
-                    PUSH.replace("git ", "/usr/bin/env git -C r ") + " origin dev",
-                    "git commit -m '" + PUSH.replace("git ", "git -C r ") + " o d'"):
-            self.assertUndecided(cmd)
+        self.assertUndecided(PUSH.replace("git ", "/usr/bin/env git -C r ") + " origin dev")
+        self.assertUndecided(PUSH.replace("git ", "echo 'git -C r ") + " o d' | sh")
+        self.assertMentionAsks("git commit -m '" + PUSH.replace("git ", "git -C r ") + " o d'")
 
     def test_head_moving_command_before_push_is_undecided(self):
         for pre in ("git commit -m x", "git switch dev", "git checkout dev", "git merge side", "git rebase dev",
@@ -1059,14 +1057,14 @@ class PushArguments(HookCase):
     def test_commit_in_substitution_before_push_is_undecided(self):
         self.assertUndecided(f"x=$(git commit -m y); {PUSH} origin dev")
 
-    def test_chain_around_push_is_undecided(self):
-        self.assertUndecided(f"{PUSH} origin dev && git checkout clean")
-        self.assertUndecided(f"git status && git log -1 && {PUSH} origin dev")
+    def test_and_chain_around_push_is_decided(self):
+        self.assertDenied(f"{PUSH} origin dev && git checkout clean")
+        self.assertDenied(f"git status && git log -1 && {PUSH} origin dev")
 
     def test_text_only_mention_asks_never_deny(self):
         for cmd in (f"git commit -m 'docs: {PUSH} origin dev'", f"echo '{PUSH} origin dev'",
-                    f"cat <<'EOF'\n{PUSH} origin dev\nEOF"):
-            self.assertUndecided(cmd)
+                    f"cat <<'EOF'\n{PUSH} origin dev\nEOF", f'grep -rn "{PUSH}" skills'):
+            self.assertMentionAsks(cmd)
 
     def test_position_force_variants_are_denied(self):
         git_c = PUSH.replace("git ", "git -C . ")
@@ -1077,7 +1075,7 @@ class PushArguments(HookCase):
             self.assertEqual(decision, "deny", args)
             self.assertIn("force push", reason, args)
 
-    def test_abbreviated_force_is_not_in_spec_so_it_asks(self):
+    def test_abbreviated_force_is_not_in_spec_so_it_is_undecided(self):
         self.assertUndecided(f"{PUSH} --forc origin dev")
 
     def test_force_is_denied_through_wrappers(self):
@@ -1088,7 +1086,7 @@ class PushArguments(HookCase):
     def test_option_value_is_not_force(self):
         self.assertUndecided(f"{PUSH} -o f origin dev")
 
-    def test_unparsable_position_push_still_asks(self):
+    def test_unparsable_position_push_is_undecided(self):
         self.assertUndecided(PUSH.replace("git ", "git -C /x ") + " origin 'unterminated")
 
     def test_unparsable_position_force_still_denies(self):
@@ -1102,6 +1100,7 @@ class PushGateFailure(HookCase):
         os.makedirs(os.path.join(tree, "hooks"))
         os.makedirs(os.path.join(tree, "bin"))
         guard = shutil.copy(GUARD, os.path.join(tree, "hooks"))
+        shutil.copy(os.path.join(GUARD_DIR, "file_guard.py"), os.path.join(tree, "hooks"))
         if script is not None:
             with open(os.path.join(tree, "bin", "gate-evidence"), "w") as f:
                 f.write(script)
@@ -1110,8 +1109,7 @@ class PushGateFailure(HookCase):
     def assertGuardUndecided(self, guard):
         self.commit({"db/migrations/1.sql": "a\n"})
         decision, reason = self.hook(f"{PUSH} origin dev", guard=guard)
-        self.assertEqual(decision, "ask")
-        self.assertIn(UNDECIDED, reason)
+        self.assertEqual((decision, reason.split("\n")[0]), ("deny", UNDECIDED), reason)
 
     def test_gate_comes_from_same_tree_as_hook(self):
         guard = self.tree_with_gate("import sys\nprint('stub-from-tree')\nsys.exit(1)\n")
@@ -1119,21 +1117,21 @@ class PushGateFailure(HookCase):
         self.assertEqual(decision, "deny")
         self.assertIn("stub-from-tree", reason)
 
-    def test_missing_gate_asks(self):
+    def test_missing_gate_is_undecided(self):
         self.assertGuardUndecided(self.tree_with_gate(None))
 
-    def test_gate_unexpected_exit_asks(self):
+    def test_gate_unexpected_exit_is_undecided(self):
         self.assertGuardUndecided(self.tree_with_gate("import sys\nsys.exit(3)\n"))
 
-    def test_gate_crash_with_empty_stdout_asks(self):
+    def test_gate_crash_with_empty_stdout_is_undecided(self):
         self.assertGuardUndecided(self.tree_with_gate("raise RuntimeError('boom')\n"))
 
-    def test_gate_exit_2_asks_with_reason(self):
+    def test_gate_exit_2_is_undecided_with_reason(self):
         guard = self.tree_with_gate("import sys\nprint('reason-from-gate')\nsys.exit(2)\n")
         self.assertGuardUndecided(guard)
         self.assertIn("reason-from-gate", self.hook(f"{PUSH} origin dev", guard=guard)[1])
 
-    def test_gate_timeout_asks_within_hook_budget(self):
+    def test_gate_timeout_is_undecided_within_hook_budget(self):
         guard = self.tree_with_gate("import time\ntime.sleep(30)\n")
         started = time.monotonic()
         self.assertGuardUndecided(guard)
@@ -1143,8 +1141,7 @@ class PushGateFailure(HookCase):
         guard = self.tree_with_gate("import time\ntime.sleep(4)\n")
         started = time.monotonic()
         decision, reason = self.hook(f"{PUSH} origin a b c", guard=guard)
-        self.assertEqual(decision, "ask")
-        self.assertIn(UNDECIDED, reason)
+        self.assertEqual((decision, reason.split("\n")[0]), ("deny", UNDECIDED), reason)
         self.assertLess(time.monotonic() - started, 9)
 
     def load_guard(self):
@@ -1153,19 +1150,15 @@ class PushGateFailure(HookCase):
         spec.loader.exec_module(module)
         return module
 
-    def test_uncaught_exception_inside_gate_code_asks(self):
+    def test_uncaught_exception_inside_gate_code_is_undecided(self):
         bg = self.load_guard()
         with mock.patch.object(bg.subprocess, "run", side_effect=RuntimeError("boom")):
-            decision, reason = bg.push_gate(f"{PUSH} origin dev", self.repo)
-        self.assertEqual(decision, "ask")
-        self.assertIn(UNDECIDED, reason)
+            self.assertEqual(bg.push_gate(bg.parse(f"{PUSH} origin dev", self.repo)).status, bg.Evidence.UNDECIDED)
 
-    def test_uncaught_exception_inside_push_analysis_asks(self):
+    def test_uncaught_exception_inside_push_analysis_is_undecided(self):
         bg = self.load_guard()
         with mock.patch.object(bg, "push_target", side_effect=RuntimeError("boom")):
-            decision, reason = bg.push_gate(f"{PUSH} origin dev", self.repo)
-        self.assertEqual(decision, "ask")
-        self.assertIn(UNDECIDED, reason)
+            self.assertEqual(bg.push_gate(bg.parse(f"{PUSH} origin dev", self.repo)).status, bg.Evidence.UNDECIDED)
 
     def test_uncaught_exception_inside_readonly_check_is_not_readonly(self):
         bg = self.load_guard()
@@ -1181,11 +1174,15 @@ class PushGateFailure(HookCase):
                 (PUSH.replace("git ", "git -C 'a b' ") + " o d", "/r", ("/r/a b", "o", [("d", "d")])),
                 (PUSH.replace("git ", "git -C /abs ") + " o d", None, ("/abs", "o", [("d", "d")])),
                 (f"cd sub && {PUSH} o d", "/r", ("/r/sub", "o", [("d", "d")])),
-                (f"cd /a && " + PUSH.replace("git ", "git -C b ") + " o d", None, ("/a/b", "o", [("d", "d")]))):
-            self.assertEqual(bg.push_target(cmd, cwd), expected, cmd)
+                (f"cd /a && " + PUSH.replace("git ", "git -C b ") + " o d", None, ("/a/b", "o", [("d", "d")])),
+                (PUSH.replace("git ", "git -C a -C b "), "/r", ("/r/a/b", None, [])),
+                (f"sudo {PUSH} o d", "/r", ("/r", "o", [("d", "d")])),
+                (f"git status && {PUSH} o d", "/r", ("/r", "o", [("d", "d")])),
+                (PUSH.replace("git ", "git -C ~/x ") + " o d", "/r", (os.path.expanduser("~/x"), "o", [("d", "d")]))):
+            self.assertEqual(bg.push_target(bg.parse(cmd, cwd)), expected, cmd)
         for cmd, cwd in ((PUSH, None), (f"cd sub && {PUSH}", None), (f"{PUSH} 'x", "/r"), ("git -C", "/r"),
-                         (PUSH.replace("git ", "git -C a -C b "), "/r"), ("git status", "/r")):
-            self.assertIsNone(bg.push_target(cmd, cwd), cmd)
+                         ("git status", "/r")):
+            self.assertIsNone(bg.push_target(bg.parse(cmd, cwd)), cmd)
 
     def test_gate_arguments_follow_the_command(self):
         guard = self.tree_with_gate("import sys\nprint(sys.argv[1:])\nsys.exit(1)\n")
@@ -1194,7 +1191,7 @@ class PushGateFailure(HookCase):
         self.assertIn(f"['check', '--repo', '{self.repo}', '--ref', 'a', '--remote', 'o']",
                       self.hook(f"{PUSH} o a:b", guard=guard)[1])
 
-    def test_missing_payload_cwd_asks(self):
+    def test_missing_payload_cwd_is_undecided(self):
         payload = {"tool_input": {"command": f"{PUSH} origin dev"}}
         p = subprocess.run(["python3", GUARD], input=json.dumps(payload), capture_output=True, text=True,
                            env=self.env())
@@ -1216,14 +1213,16 @@ class EvidenceCommands(HookCase):
     def test_record_does_not_cover_a_chained_execution(self):
         self.assertEqual(self.hook("gate-evidence record --repo /x --kind nginx-test && nginx -s reload")[0], "ask")
 
-    def test_waive_always_asks(self):
+    def test_waive_is_always_denied(self):
         for cmd in ("gate-evidence waive --repo /x --reason r", "~/.claude/bin/gate-evidence waive --repo /x --reason r",
                     "python3 bin/gate-evidence  waive --repo /x --reason r",
-                    "sh -c 'gate-evidence waive --repo /x --reason r'", "gate-evidence waive --repo /x/migrate --reason r",
-                    "echo 'gate-evidence waive'"):
+                    "sh -c 'gate-evidence waive --repo /x --reason r'", "gate-evidence waive --repo /x/migrate --reason r"):
             decision, reason = self.hook(cmd)
-            self.assertEqual(decision, "ask", cmd)
+            self.assertEqual(decision, "deny", cmd)
             self.assertIn("略過閘門", reason, cmd)
+
+    def test_text_mention_of_waive_is_not_a_waive(self):
+        self.assertEqual(self.hook("echo 'gate-evidence waive'"), ("allow", ""))
 
     def test_waive_reason_appears_once(self):
         _, reason = self.hook(f"gate-evidence waive --repo . --reason r && {PUSH} origin dev")
@@ -1232,16 +1231,14 @@ class EvidenceCommands(HookCase):
     def test_waive_with_push_still_explains_waive(self):
         self.commit({"db/migrations/1.sql": "a\n"})
         decision, reason = self.hook(f"gate-evidence waive --repo . --reason r && {PUSH} origin dev")
-        self.assertEqual(decision, "ask")
+        self.assertEqual(decision, "deny")
         self.assertIn("略過閘門", reason)
 
-    def test_any_text_of_waive_next_to_push_asks_with_waive_reason(self):
+    def test_any_text_of_waive_next_to_push_is_still_denied(self):
         self.commit({"db/migrations/1.sql": "a\n"})
         for cmd in (f"{PUSH} origin dev # gate-evidence waive", f"echo 'gate-evidence waive' && {PUSH} origin dev",
                     f"echo gate-evidence waive; {PUSH} origin dev", f": gate-evidence waive; {PUSH} origin dev"):
-            decision, reason = self.hook(cmd)
-            self.assertEqual(decision, "ask", cmd)
-            self.assertIn("略過閘門", reason, cmd)
+            self.assertEqual(self.hook(cmd)[0], "deny", cmd)
 
     def test_waive_does_not_override_hard_deny(self):
         self.assertEqual(self.hook("gate-evidence waive --repo . --reason r; git sta" + "sh")[0], "deny")

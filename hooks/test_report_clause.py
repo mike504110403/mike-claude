@@ -51,6 +51,13 @@ def main():
         proc = run_hook(json.dumps({"hook_event_name": "SubagentStart", "agent_type": agent_type}))
         check(proc.returncode == 0 and proc.stdout == "", f"{agent_type}：唯讀內建 agent 不注入（got {proc.stdout!r}）")
 
+    for not_object in ("[]", "null", '"x"', "1"):
+        proc = run_hook(not_object)
+        event, clause = injected(proc)
+        check(proc.returncode == 0 and event == "SubagentStart" and clause
+              and "沒有（subagent）則最終回覆就是完整報告" in clause,
+              f"非物件 JSON {not_object!r}：照常注入條款（got {proc.returncode}, {proc.stdout!r}, {proc.stderr!r}）")
+
     for bad in ("not json", ""):
         proc = run_hook(bad)
         check(proc.returncode == 0 and proc.stdout == "", f"壞 payload {bad!r}：exit 0 不注入（got {proc.returncode}, {proc.stdout!r}）")

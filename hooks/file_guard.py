@@ -1,49 +1,89 @@
 #!/usr/bin/env python3
-"""PreToolUse hook（Edit|Write）：改到系統 nginx 設定路徑、或寫入 ~/.claude/checks/ 才強制詢問。
-repo 內的 migration、nginx 設定編輯不問——這類改動的把關在實際執行（bash_guard）與 push 閘門（bin/gate-evidence）。
-~/.claude/checks/ 是 write_checks hook 的設定目錄，寫進去等於新增一個每次 Edit／Write 都會自動執行的指令。"""
+"""PreToolUse hook（Edit|Write）：寫入 ~/.claude 的受保護路徑（GUARDED_NAMES 與 checks/）→ deny，由大腦把新內容寫到
+scratchpad、貼 diff，再請 Mike 以 `! cp` 落地；改到系統 nginx 設定路徑 → ask。
+bypassPermissions 下 ask 會被自動放行，只有 deny 擋得住；Mike 在輸入框以 `!` 執行的指令不經 hook。
+repo 內的 migration、nginx 設定編輯不問——這類改動的把關在實際執行（bash_guard）與 push 前的證據檢查（bin/gate-evidence）。
+~/.claude/checks/ 是 write_checks hook 的設定目錄，寫進去等於新增一個每次 Edit／Write 都會自動執行的指令。
+本檔也是 bash_guard 的共用件：受保護名稱的唯一清單（GUARDED_NAMES、CHECKS_NAME）、deny reason 格式（deny_reason、
+mike_runs）、救援提示（RESCUE）與受保護路徑判定（protected_kind、protected_roots）。"""
 import json
 import os
 import re
 import sys
+from typing import NamedTuple
 
-# 系統 nginx 路徑清單：編輯這些路徑才問，repo 內的 nginx 設定不問
 SYSTEM_NGINX_PREFIXES = ("/etc/nginx/", "/etc/nginx.conf", "/etc/nginx-", "/usr/local/etc/nginx/",
                          "/opt/homebrew/etc/nginx/", "/private/etc/nginx/", "/System/Volumes/Data/private/etc/nginx/",
                          "/usr/local/nginx/", "/usr/local/openresty/", "/www/server/nginx/")
+CLAUDE_HOME = os.path.expanduser("~/.claude")
+GUARDED_NAMES = ("hooks", "bin", "settings.json", "settings.local.json", "evidence", "state", ".git/hooks", ".git/config")
+CHECKS_NAME = "checks"
+PROTECTED_NAMES = GUARDED_NAMES + (CHECKS_NAME,)
+RESCUE = "hook 壞了：請 Mike 執行 `! git -C ~/.claude log -3` 檢視後以 `! git -C ~/.claude revert <hash>` 回退"
+RESCUE_COMMAND = "git -C ~/.claude log -3"
+CHECKS_DENIAL = "寫入 checks 設定＝新增自動執行入口"
+PROTECTED_DENIAL = f"寫入受保護路徑（~/.claude 的 {'／'.join(GUARDED_NAMES)}）"
+HANDOFF = "請大腦先把新內容寫到 scratchpad 並貼 diff，再請 Mike 執行 `! cp <scratchpad 檔> {}`；Mike 不必執行本次 Edit／Write"
 
 
-def ask(reason):
+def respond(decision, reason):
     print(json.dumps({
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
-            "permissionDecision": "ask",
+            "permissionDecision": decision,
             "permissionDecisionReason": reason,
         }
     }))
     sys.exit(0)
 
 
+def printable(text):
+    """控制字元一律跳脫（同 gate-evidence 的 clean）：commit 主旨、檔名不能在 reason 裡偽造一行。"""
+    return "\n".join("".join(c if c.isprintable() else c.encode("unicode_escape").decode("ascii") for c in line)
+                     for line in re.split(r"\r?\n", text))
+
+
+def one_line(text):
+    return printable(text).replace("\n", "\\n")
+
+
+def mike_runs(command):
+    return f"請 Mike 在輸入框執行：! {command}"
+
+
+def deny_reason(headline, next_step, *details):
+    """reason 的唯一出口：標題與下一步壓成單行，細節保留換行，三者都跳脫控制字元。"""
+    return "\n".join([one_line(headline), one_line(next_step), *map(printable, details)])
+
+
 def main():
-    data = json.load(sys.stdin)  # 壞 payload 一路 raise，由 __main__ 轉 ask
-    path = os.path.normpath(data["tool_input"]["file_path"])
+    data = json.load(sys.stdin)
+    raw_path = data["tool_input"]["file_path"]
+    path = os.path.normpath(raw_path)
     path = re.sub(r"^/+", "/", path).lower()  # normpath 保留開頭的 //
     prefixes = tuple(p.lower() for p in SYSTEM_NGINX_PREFIXES)
 
-    if path.startswith(prefixes) or "sites-enabled" in path or "sites-available" in path:
-        ask("全域規則：系統 nginx 設定的修改需 Mike 確認。")
+    kind = protected_kind(raw_path)
+    if kind:
+        respond("deny", deny_reason(kind, HANDOFF.format(raw_path)))
 
-    if under_checks_dir(data["tool_input"]["file_path"]):
-        ask("寫入 checks 設定＝新增自動執行入口，需 Mike 確認")
+    if path.startswith(prefixes) or "sites-enabled" in path or "sites-available" in path:
+        respond("ask", "全域規則：系統 nginx 設定的修改需 Mike 確認。")
 
     sys.exit(0)
 
 
-def checks_roots():
-    roots = [os.path.expanduser("~/.claude/checks")]
+class ProtectedRoot(NamedTuple):
+    path: str
+    denial: str
+
+
+def protected_roots():
+    checks = [os.path.join(CLAUDE_HOME, CHECKS_NAME)]
     if os.environ.get("WRITE_CHECKS_DIR"):
-        roots.append(os.path.expanduser(os.environ["WRITE_CHECKS_DIR"]))
-    return [os.path.abspath(root) for root in roots]
+        checks.append(os.path.expanduser(os.environ["WRITE_CHECKS_DIR"]))
+    return [ProtectedRoot(os.path.abspath(root), CHECKS_DENIAL) for root in checks] + \
+        [ProtectedRoot(os.path.join(CLAUDE_HOME, name), PROTECTED_DENIAL) for name in GUARDED_NAMES]
 
 
 def existing_ancestors(path):
@@ -69,21 +109,27 @@ def textually_under(path, root):
     return any(c == b or c.startswith(b + os.sep) for c in candidates for b in bases)
 
 
-def under_checks_dir(raw_path):
+def under_root(raw_path, root):
     target = os.path.abspath(os.path.expanduser(raw_path))
-    roots = checks_roots()
-    if any(textually_under(target, root) for root in roots):
-        return True
     resolved = os.path.realpath(target)
-    if any(textually_under(resolved, root) for root in roots):
+    if textually_under(target, root) or textually_under(resolved, root):
         return True
-    existing_roots = [root for root in roots if os.path.exists(root)]
-    return any(same_location(ancestor, root) for path in (target, resolved)
-               for ancestor in existing_ancestors(path) for root in existing_roots)
+    return os.path.exists(root) and any(same_location(ancestor, root) for path in (target, resolved)
+                                        for ancestor in existing_ancestors(path))
+
+
+def protected_kind(raw_path, tree=False):
+    """寫入 raw_path 會改到受保護路徑時回傳 deny 標題；tree（整棵目錄的寫入）時，raw_path 是受保護根的上層也算。"""
+    roots = protected_roots()
+    kind = next((root.denial for root in roots if under_root(raw_path, root.path)), None)
+    if kind or not tree:
+        return kind
+    target = os.path.abspath(os.path.expanduser(raw_path))
+    return PROTECTED_DENIAL if any(textually_under(root.path, target) for root in roots) else None
 
 
 if __name__ == "__main__":
     try:
         main()
-    except Exception as e:  # hook 崩潰等於放行，一律轉 ask
-        ask(f"file_guard 無法判定（{type(e).__name__}），請人工確認。")
+    except Exception as e:
+        respond("deny", deny_reason(f"file_guard 無法判定（{type(e).__name__}）", mike_runs(RESCUE_COMMAND), RESCUE))

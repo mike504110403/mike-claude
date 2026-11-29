@@ -59,7 +59,7 @@
 | 條目 | 硬規則 |
 | --- | --- |
 | 截圖不進主 session | 截圖一律存檔，**大腦不 Read 圖片**，判讀交 subagent；Mike 點名要親看 → `sips -Z 800` 縮圖後才 Read |
-| Bash 合併呼叫 | 同一目的的連續 shell 動作併成一次呼叫。**邊界**：hook 守備動作（刪除、push、`reset --hard`、migration、nginx）一律單獨呼叫、保持直接形式 |
+| Bash 合併呼叫 | 同一目的的連續 shell 動作併成一次呼叫。**邊界**：hook 守備動作（刪除、`reset --hard`、nginx）一律單獨呼叫、保持直接形式；push、migration 由 Mike `!` 執行，不進大腦的 Bash |
 | 階段轉換點自主收斂 | 波次或驗收收工時大腦主動判斷（限 Mike 未明示）：無未竟事項 → 只提示切新 session、不落檔；有 → 落 /wip 再提示。判準唯一依據 /wip「自主收斂觸發」。新 session 比 compact 乾淨 |
 | PDF 不直開 | 原生 Read 會把每頁轉圖片——一律 `~/.claude/bin/pdf2md` 落磁碟再讀片段（/pdf） |
 | 重複讀檔 | 同 session 同路徑**第二次 Read 一律改 `sed -n` 片段**，例外只有該檔期間被改過（`git status`／mtime 為準）。不確定大小先 `wc -c`；>50KB 且必須通讀才交 subagent。「大腦直讀」一律片段形式；有 graft 圖先查圖 |
@@ -89,7 +89,7 @@
 ### Commit / Push 紀律
 
 - 驗收／review 通過後 commit，然後**停下**；push 走 /push。一個 /feature 落 dev 恆一顆 commit（規則在 /feature-flow 階段四）。
-- **未經 Mike 明確授權絕不 `git push`**（hook 硬攔）。Mike 說「推」之後：push → `git ls-remote` 比對 hash。`dev` 推 remote 前務必問；feature 分支不推。
+- **push 一律由 Mike 以 `!` 執行**（hook 對所有 `git push` deny）。Mike 說「推」→ 大腦親跑 `gate-evidence check` 與 `push-plan check`，兩者通過才貼 push-plan 快照的 `git -C <主checkout> push <remote> <hash>:<分支>` → Mike `!` 執行 → 大腦 `git ls-remote` 比對 hash。缺證據不貼指令。`dev` 推 remote 前務必問；feature 分支不推。
 
 ### API collection
 
@@ -98,12 +98,19 @@
 ### Hooks 全程防護（自動生效）
 
 - 存檔自動 format（`.go` gofmt、前端 prettier）。
-- Hook 擋**直接形式**：`rm -rf`、force push、`git add .`、`git branch -D`、`git clean -f` 硬擋；push、`reset --hard`、遞迴刪除強制詢問。**包一層（npm script、make、sh）hook 看不進**——間接執行前先讀 script。刪除用精確路徑、加檔逐一指定。
-- push 閘門：單純形式（`[cd <path> &&] git [-C <path>] push [<remote>] [<ref>...]`，選項只接受 `-u`）缺敏感檔證據硬擋，證據齊才詢問；hook 抓得到的其他形式詢問並標「無法判定」，不驗證據（已知漏抓見 /push）。`gate-evidence waive` 直接形式一律詢問。
-- nginx 與 DB migration：repo 內檔案的 Edit／Write 不問（系統 nginx 路徑與含 `sites-enabled`／`sites-available` 的路徑才問）；實際執行（含 `supabase db push`）**一律詢問 Mike**；push 時驗證據。
+- **bypass 下只有 deny 擋得住**：hook 回 `ask` 在 bypassPermissions 下自動放行，只是提示。高風險動作一律 deny，reason 第二行是下一步：可直接複製的 `請 Mike 在輸入框執行：! <指令>`（多段指令只附違規那一段；heredoc、超長、切不開不附），或 `請大腦先…`；Mike 以 `!` 執行的指令不經 hook。
+- 硬擋（直接形式）：`rm -rf`、force push、`git add .`、`git branch -D`、`git clean -f`、`git stash` 變更、裸 `npx`。**包一層（npm script、make、sh）hook 看不進**——間接執行前先讀 script。刪除用精確路徑、加檔逐一指定。
+- deny 後由 Mike `!` 執行：
+  - `git push`（含 `git subtree push`、`gh repo create --push`）：任何 repo、任何形式；reason 附 gate-evidence／push-plan 判定「證據齊／證據缺／無法判定」；證據齊且快照一致才附快照的 hash 指令給 Mike，快照後分支前進請大腦先回報差異，其餘請大腦先跑 `push-plan snapshot` 或先補證據。只是字面提到（commit 訊息、grep 引數）不擋。
+  - DB migration 執行（含 `supabase db push`／`reset`、`migrate`、psql 跑 migration 檔；/mvp 專案同樣）與 `gate-evidence waive`。
+  - 寫入 `~/.claude` 的 `hooks/`、`bin/`、`settings.json`、`settings.local.json`、`evidence/`、`state/`、`.git/hooks/`、`.git/config` 與 `checks/`（整棵目錄的寫入以 `~/.claude` 或其上層為目標也算）：Bash 的寫入形狀與 Edit／Write 都擋，執行與讀檔放行。bin 程式自己寫 evidence／state 不受影響。Edit／Write 改由大腦把新內容寫到 scratchpad、貼 diff，Mike `! cp <scratchpad 檔> <目標>`。
+  - 主 checkout 的 git：只放行 `commit`、`add`、`update-index`、`hash-object`、`worktree`、`branch`、`fetch`、`log`、`status`、`diff`、`show`、`blame`、`ls-files`、`rev-parse`、`ls-remote`、`merge-base`、`cat-file`、`for-each-ref`、`config --get*`、`rev-list`、`ls-tree`、`grep`、`reflog`、`show-ref`、`describe`、`shortlog`、`check-ignore`，且不得帶 `--output`、`-c`／`--config-env`、`GIT_CONFIG_*`／`GIT_EDITOR` 等環境變數、`--upload-pack`／`--exec`／`--ext-diff`、`grep -O`；其餘（`merge`、`pull`、`checkout`、`reset`、`restore`、`rebase`、`tag`、`stash` 等）一律 deny，merge 的 reason 附 verify-run 紀錄判定。
+  - 超長指令命中上列任一類。
+- 其他 repo 合併到受保護分支而 verify-run 紀錄缺 → deny，先在 feature worktree 補 `verify-run --record`。
+- 仍為 ask（只是提示）：`reset --hard`、遞迴刪除、`git checkout --`／`restore`（主 checkout 以外）、nginx 操作與系統 nginx 路徑（含 `sites-enabled`／`sites-available`）的 Edit／Write。repo 內 nginx 設定與 migration 檔的 Edit／Write 不擋。
 - 遠端連線守衛（`remote_access_guard.py`，只回 deny）：DB 客戶端（psql、mysql、pg_dump 等，含 docker 內）連非本機主機、ssh／scp／rsync 等連 `~/.config/cmux/connections.json` 的 kind=vm 主機，以及主機是變數或無法判定者一律硬擋；唯讀查詢改用 `cmux db query`（只有 cmux fork 的 DEV build 有），其餘由 Mike 在提示列打 `! <指令>` 自行執行。壞 payload 不擋；已知漏抓見該檔 docstring。
-- 免問只限單純唯讀指令：`grep`、`cat`、`git log`、`git add <檔>`、帶訊息的 `git commit`、完全等於 `nginx -t`、`gate-evidence record`／`check` 等，可接 `|`，開頭可帶一段 `cd <path> &&`；含 glob、brace、反斜線、重導向就照問。
-- 執行期例外與壞 payload 走 ask，不放行（hook 語法錯誤、被 timeout 殺掉接不住，改 hook 後必跑測試）。
+- 免問只限單純唯讀指令：`grep`、`cat`、`git log`、`git add <檔>`、帶訊息的 `git commit`、完全等於 `nginx -t`、`gate-evidence record`／`check` 等，可接 `|`，開頭可帶一段 `cd <path> &&`；含 glob、brace、反斜線、重導向就照判。
+- hook 例外、壞 payload、逾時（bash_guard 7 秒）→ deny，reason 附救援指令：Mike `! git -C ~/.claude log -3` 檢視後 `! git -C ~/.claude revert <hash>` 回退。hook 語法錯誤、被 timeout 殺掉接不住，改 hook 後必跑測試。
 
 ---
 

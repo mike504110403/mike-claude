@@ -17,7 +17,7 @@ description: 新專案 MVP lane：專案未上線、無真實用戶、無真實�
 
 | 全域規則 | MVP 期間 |
 | --- | --- |
-| 硬排除 | 只豁免 `金流`、`認證授權`、`DB migration`（無真實資料，hook 仍逐次詢問 migration）——直接寫，畢業總審補；`全域配置`、`不可逆操作` **照舊至少 /feature** |
+| 硬排除 | 只豁免 `金流`、`認證授權`、`DB migration`（無真實資料；migration 執行 hook 仍一律 deny，由 Mike `!` 執行）——直接寫，畢業總審補；`全域配置`、`不可逆操作` **照舊至少 /feature** |
 | 邊界卡、A/B 方案、影響面證據卡 | 不出。需求不清才問，問完就做 |
 | 改動面 × 驗證義務矩陣 | 改為：能 build、能跑起來＋Mike 試用一輪（前端不必 /local-stack、不記驗證債）。宣告仍帶改動面 |
 | 主 checkout 恆 dev＋worktree 拓撲（/feature-flow） | 不走——直接在 `main` 上小顆 commit |

@@ -249,6 +249,12 @@ hit_case "標記文件 AWS key → 認證" docs/a.md 'key AKIAABCDEFGH1234' 認�
 hit_case "標記文件 sk- token → 認證" docs/a.md 'token sk-abcdefgh12' 認證
 hit_case "標記文件 JSON 引號鍵值 → 認證" docs/a.md '{"password": "hunter22xyz"}' 認證
 hit_case "標記文件 前綴變數名＋sk_ → 認證" docs/a.md 'STRIPE_SECRET_KEY=sk_live_51Hxxxx' 認證
+hit_case "標記文件 sk-proj- token → 認證" docs/a.md 'OPENAI 用 sk-proj-abcd1234efgh' 認證
+hit_case "標記文件 sk-proj- 短 token → 認證" docs/a.md 'key: sk-proj-abcdefgh123' 認證
+hit_case "標記文件 全形冒號分隔 → 認證" docs/a.md 'password：hunter22xyz' 認證
+hit_case "標記文件 全形等號分隔 → 認證" docs/a.md 'api_key＝abcdef123456' 認證
+miss_case "標記文件 識別字內的 sk_ 不報" skills/x/SKILL.md "DELETE FROM migration_record WHERE version IN ('20260709_add_crawler_sync_task_status_index');" 認證
+miss_case "標記文件 識別字內的 sk- 不報" docs/a.md 'disk-usage-monitor-report 說明' 認證
 hit_case "標記文件 SECRET_KEY 帶空白與引號 → 認證" docs/a.rst "SECRET_KEY = 'django-insecure-xxxx'" 認證
 hit_case "標記文件 表格欄 → 認證" docs/a.md '| password | hunter2xyz |' 認證
 hit_case "標記文件 apikey／passwd／token 變體 → 認證" docs/a.adoc 'APIKEY: abcdef123456' 認證

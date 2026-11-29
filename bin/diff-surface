@@ -28,7 +28,8 @@ reviewer 段是下限，不是完整清單；JSON 的 reviewer_floor_note 欄位
 已知限制：
   - 路徑關鍵字是子字串比對（payload 會中 pay、author 會中 auth），偏保守。
   - 內容關鍵字（password 等）只掃非測試檔；.md、.rst、.adoc 只報高訊號形狀（api_key／secret／password／private_key／token
-    類鍵名接 `:`、`=` 或表格 `|` 再接 6 字以上的值、`-----BEGIN`、`AKIA…`、`sk-…`／`sk_…`），裸字不報；測試檔仍照路徑關鍵字判定。
+    類鍵名接 `:`、`=`、全形 `：`／`＝` 或表格 `|` 再接 6 字以上的值、`-----BEGIN`、`AKIA…`、左側不接英數的 `sk-…`／`sk_…`
+    （含 `sk-proj-…`）），裸字不報；測試檔仍照路徑關鍵字判定。
   - 對本 repo 跑必報認證：原始碼含關鍵字清單，屬預期。
   - 不偵測不可逆操作與 /mvp 專案。
   - 路徑含 " 或控制字元時，該檔的新增行不掃描（內容關鍵字與註解都不報）；路徑本身仍判定。
@@ -69,8 +70,8 @@ TEST_NAME_PATTERNS = ("*_test.*", "test_*", "*.test.*", "*.spec.*")
 DB_PATH_KEYWORD = "schema"
 MARKUP_EXT = {".md", ".rst", ".adoc"}
 DOC_EXT = MARKUP_EXT | {".txt"}
-CREDENTIAL_SHAPE = re.compile(r"(?i:(?:api_?key|secret|passw(?:or)?d|private_?key|token)\w*[\"']?\s*[:=|]\s*[\"']?\S{6,})"
-                              r"|-----BEGIN|AKIA[0-9A-Z]{8,}|sk[-_][A-Za-z0-9_]{8,}")
+CREDENTIAL_SHAPE = re.compile(r"(?i:(?:api_?key|secret|passw(?:or)?d|private_?key|token)\w*[\"']?\s*[:=|：＝]\s*[\"']?\S{6,})"
+                              r"|-----BEGIN|AKIA[0-9A-Z]{8,}|(?<![A-Za-z0-9])sk[-_][A-Za-z0-9_-]{8,}")
 DEFAULT_STATE_DIR = os.path.join("~", ".claude", "state", "diff-surface")
 REVIEWER_FLOOR_NOTE = "下限：大腦可依觸發表加派；不偵測：不可逆操作、/mvp 專案"
 GLOBAL_CONFIG_NAMES = ("settings.json", "claude.md", "agents.md", "dockerfile*", "*.dockerfile",

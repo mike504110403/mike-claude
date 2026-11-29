@@ -15,10 +15,14 @@ import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GUARD = os.path.join(ROOT, "hooks", "bash_guard.py")
+FILE_GUARD = os.path.join(ROOT, "hooks", "file_guard.py")
 VERIFY_RUN = os.path.join(ROOT, "bin", "verify-run")
 PUSH_PLAN = os.path.join(ROOT, "bin", "push-plan")
 PUSH = "git pu" + "sh"
 REAL_GIT = shutil.which("git")
+REPORT_DIFF_FIRST = "請大腦先把差異回報 Mike，經同意後才重跑 push-plan snapshot；Mike 不必執行"
+EVIDENCE_FIRST = ("請大腦先補證據（依下列閘門說明跑 gate-evidence record，或親跑 ~/.claude/bin/gate-evidence check 確認）"
+                  "後再判定；Mike 不必執行")
 LINE_BREAKS = re.compile(r"\r\n|[\r\n\x0b\x0c\x1c-\x1e\x85\u2028\u2029]")
 
 
@@ -29,11 +33,13 @@ def git(repo, *args):
 
 
 class GateCase(unittest.TestCase):
+    repo_name = "app"
+
     def setUp(self):
         self.tmp = os.path.realpath(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp)
         self.bare = os.path.join(self.tmp, "origin.git")
-        self.repo = os.path.join(self.tmp, "app")
+        self.repo = os.path.join(self.tmp, self.repo_name)
         subprocess.run(["git", "init", "-q", "--bare", "-b", "main", self.bare], check=True)
         subprocess.run(["git", "init", "-q", "-b", "main", self.repo], check=True)
         git(self.repo, "remote", "add", "origin", self.bare)
@@ -56,9 +62,12 @@ class GateCase(unittest.TestCase):
         git(repo, "commit", "-qm", body)
         return git(repo, "rev-parse", "HEAD")
 
-    def write_config(self, body, key="app"):
-        os.makedirs(os.path.join(self.tmp, "checks", key), exist_ok=True)
-        with open(os.path.join(self.tmp, "checks", key, "verify.json"), "w", encoding="utf-8") as f:
+    def config_path(self):
+        return os.path.join(self.tmp, "checks", self.repo_name.lstrip("."), "verify.json")
+
+    def write_config(self, body):
+        os.makedirs(os.path.dirname(self.config_path()), exist_ok=True)
+        with open(self.config_path(), "w", encoding="utf-8") as f:
             f.write(body)
 
     def cli(self, *argv):
@@ -88,7 +97,7 @@ class GateCase(unittest.TestCase):
         self.extra_env = {"PATH": fake_bin + os.pathsep + os.environ["PATH"]}
 
 
-class MergeGate(GateCase):
+class FeatureBranchCase(GateCase):
     def setUp(self):
         super().setUp()
         self.write_config('{"commands":[{"name":"ok","cmd":"true"}]}')
@@ -100,6 +109,73 @@ class MergeGate(GateCase):
         p = self.cli(VERIFY_RUN, "--repo", worktree, "--record")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn("RECORDED ", p.stdout)
+
+
+class MainCheckoutGate(FeatureBranchCase):
+    repo_name = ".claude"
+
+    def assertMikeRuns(self, cmd, *words, cwd=None, mike=None):
+        decision, reason = self.hook(cmd, cwd)
+        self.assertEqual(decision, "deny", (cmd, reason))
+        self.assertEqual(reason.split("\n")[1], mike or f"請 Mike 在輸入框執行：! cd {cwd or self.repo} && {cmd}", reason)
+        for word in words:
+            self.assertIn(word, reason, cmd)
+
+    def test_merge_without_record_is_denied_with_missing_evidence(self):
+        self.assertMikeRuns(f"git -C {self.repo} merge --ff-only feature/x", "證據缺", "verify-run --repo <wt> --record",
+                            cwd=self.tmp)
+
+    def test_merge_with_record_is_denied_with_complete_evidence(self):
+        self.record(self.wt)
+        self.assertMikeRuns(f"git -C {self.repo} merge --ff-only feature/x", "證據齊", cwd=self.tmp)
+        self.assertMikeRuns("git merge --ff-only feature/x", "證據齊")
+        self.assertMikeRuns(f"git -C {self.repo} fetch && git -C {self.repo} merge --ff-only feature/x", "證據齊",
+                            "其餘段未判定",
+                            mike=f"請 Mike 在輸入框執行：! cd {self.repo} && git -C {self.repo} merge --ff-only feature/x")
+        self.assertMikeRuns("git -C ~/.claude merge --ff-only feature/x", "證據齊", cwd=self.tmp)
+
+    def test_merge_without_verify_config_says_gate_does_not_apply(self):
+        os.remove(self.config_path())
+        self.assertMikeRuns("git merge feature/x", "閘門不檢查")
+
+    def test_undecidable_merge_is_denied_as_undecided(self):
+        self.record(self.wt)
+        git(self.repo, "branch", "other")
+        self.assertMikeRuns("git merge feature/x other", "無法判定")
+        self.assertMikeRuns("git merge --squash feature/x", "無法判定")
+
+    def test_working_tree_mutations_are_denied(self):
+        for cmd in ("git pull", "git checkout feature/x", "git switch feature/x", "git reset --soft HEAD~1",
+                    "git reset --hard", "git restore --staged README.md", "git rebase feature/x",
+                    "git cherry-pick feature/x", "git revert HEAD", "git am /tmp/x.patch", "git apply /tmp/x.diff",
+                    "git read-tree HEAD", "git checkout-index -a", f"git -C {self.repo}/sub checkout main"):
+            self.assertMikeRuns(cmd, "主 checkout")
+
+    def test_bookkeeping_stays_allowed(self):
+        for cmd in ("git commit -m 'x'", "git add README.md", "git update-index --refresh", "git hash-object README.md",
+                    f"git worktree add {self.tmp}/app-y -b feature/y main", f"git worktree remove {self.wt}",
+                    "git worktree prune", "git worktree list", "git branch -d feature/x", "git log --oneline -3",
+                    "git status", "git diff", "git show HEAD", "git fetch origin"):
+            self.assertEqual(self.hook(cmd), ("allow", ""), cmd)
+
+    def test_feature_worktree_keeps_its_own_rules(self):
+        self.assertEqual(self.hook("git reset --soft HEAD~1", cwd=self.wt), ("allow", ""))
+        self.assertEqual(self.hook("git reset --hard", cwd=self.wt)[0], "ask")
+
+    def test_nested_repo_under_claude_home_is_not_the_main_checkout(self):
+        nested = os.path.join(self.repo, "plugins", "x")
+        subprocess.run(["git", "init", "-q", "-b", "main", nested], check=True)
+        self.assertEqual(self.hook(f"git -C {nested} checkout -b y"), ("allow", ""))
+
+    def test_writes_to_protected_paths_are_denied(self):
+        for cmd in ("cp /tmp/a hooks/bash_guard.py", "echo '{}' > settings.json", f"sed -i '' s/a/b/ {self.repo}/bin/x"):
+            self.assertMikeRuns(cmd, "受保護路徑")
+        self.assertMikeRuns("cat <<'EOF' > ~/.claude/settings.local.json\n{}\nEOF", "受保護路徑",
+                            mike="hook 未逐段判定此指令，不附可複製指令：請 Mike 檢視原指令後自行以 `!` 執行")
+        self.assertEqual(self.hook(f"cp /tmp/a {self.wt}/hooks/x.py"), ("allow", ""))
+
+
+class MergeGate(FeatureBranchCase):
 
     def test_main_without_record_is_denied(self):
         decision, reason = self.hook("git merge feature/x")
@@ -124,12 +200,14 @@ class MergeGate(GateCase):
         self.assertMergeAsks("git merge feature/x", "merge commit")
         self.assertEqual(self.hook("git merge --ff-only feature/x"), ("allow", ""))
 
-    def test_tilde_and_unresolvable_paths_ask(self):
+    def test_tilde_resolves_and_unresolvable_paths_ask(self):
         self.record(self.wt)
         elsewhere = os.path.join(self.tmp, "plain")
         os.makedirs(elsewhere)
-        for cmd in ("git -C ~/app merge feature/x", "cd ~/app && git merge feature/x",
-                    f"cd {self.tmp}/no-such-dir && git merge feature/x", "cd - && git merge feature/x"):
+        for cmd in ("git -C ~/app merge feature/x", "cd ~/app && git merge feature/x"):
+            self.assertEqual(self.hook(cmd, cwd=elsewhere), ("allow", ""), cmd)
+        for cmd in (f"cd {self.tmp}/no-such-dir && git merge feature/x", "cd - && git merge feature/x",
+                    "cd $W && git merge feature/x"):
             self.assertMergeAsks(cmd, "無法判定", cwd=elsewhere)
 
     def test_missing_payload_cwd_asks(self):
@@ -180,7 +258,7 @@ class MergeGate(GateCase):
         self.assertEqual(self.hook("git merge feature/x")[0], "deny")
 
     def test_repo_without_verify_config_is_allowed(self):
-        os.remove(os.path.join(self.tmp, "checks", "app", "verify.json"))
+        os.remove(self.config_path())
         self.assertEqual(self.hook("git merge feature/x"), ("allow", ""))
 
     def test_merge_into_a_feature_branch_is_not_checked(self):
@@ -221,21 +299,32 @@ class PushPlanGate(GateCase):
         p = self.cli(PUSH_PLAN, "snapshot", "--repo", repo or self.repo, "--branch", branch, "--no-fetch")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
 
-    def assertNotBlockedByPushPlan(self, cmd):
-        decision, reason = self.hook(cmd)
-        self.assertEqual(decision, "ask", (cmd, reason))
-        self.assertNotIn("push-plan", reason, cmd)
+    def hash_push(self, branch="main"):
+        return f"請 Mike 在輸入框執行：! git -C {self.repo} push origin {git(self.repo, 'rev-parse', 'HEAD')}:{branch}"
 
-    def assertDeniedByPushPlan(self, cmd, *words):
+    def snapshot_hint(self, branch="main"):
+        return (f"請大腦先執行：~/.claude/bin/push-plan snapshot --repo {self.repo} --branch {branch}"
+                "（盤點並回報 Mike 後再判定；Mike 不必執行）")
+
+    def assertPushDenied(self, cmd, label, next_step, *words):
         decision, reason = self.hook(cmd)
         self.assertEqual(decision, "deny", (cmd, reason))
+        first, second = reason.split("\n")[:2]
+        self.assertIn(label, first, reason)
+        self.assertEqual(second, next_step, reason)
         for word in words:
             self.assertIn(word, reason, cmd)
+        return reason
 
-    def assertPushPlanAsks(self, cmd, word):
-        decision, reason = self.hook(cmd)
-        self.assertEqual(decision, "ask", (cmd, reason))
-        self.assertIn(word, reason, cmd)
+    def assertNotBlockedByPushPlan(self, cmd):
+        reason = self.assertPushDenied(cmd, "證據齊", self.hash_push())
+        self.assertNotIn("push-plan", reason, cmd)
+
+    def assertDeniedByPushPlan(self, cmd, *words, branch="main"):
+        self.assertPushDenied(cmd, "證據缺", self.snapshot_hint(branch), *words)
+
+    def assertPushPlanAsks(self, cmd, word, branch="main"):
+        self.assertPushDenied(cmd, "無法判定", self.snapshot_hint(branch), word)
 
     def test_no_snapshot_is_denied_with_snapshot_hint(self):
         self.assertDeniedByPushPlan(f"{PUSH} origin main", "push-plan snapshot", f"--repo {self.repo}",
@@ -247,10 +336,23 @@ class PushPlanGate(GateCase):
         self.assertIn("快照一致（main），待推 commit：\n" + git(self.repo, "log", "-1", "--format=%h %s"),
                       self.hook(f"{PUSH} origin main")[1])
 
+    def test_branch_names_are_quoted_in_handed_commands(self):
+        git(self.repo, "branch", "feat;id")
+        decision, reason = self.hook(f"{PUSH} origin 'feat;id'")
+        self.assertEqual(decision, "deny", reason)
+        self.assertIn(f"--repo {self.repo} --branch 'feat;id'", reason.split("\n")[1])
+
+    def test_missing_evidence_with_matching_snapshot_gets_no_hash_command(self):
+        os.makedirs(os.path.join(self.repo, "db", "migrations"))
+        self.commit(self.repo, "db/migrations/1.sql", "create table x")
+        self.snapshot()
+        reason = self.assertPushDenied(f"{PUSH} origin main", "證據缺", EVIDENCE_FIRST, "db/migrations/1.sql")
+        self.assertNotIn("請 Mike 在輸入框執行", reason)
+
     def test_commit_after_snapshot_is_denied(self):
         self.snapshot()
         self.commit(self.repo, "a.txt", "sneaked in")
-        self.assertDeniedByPushPlan(f"{PUSH} origin main", "不一致", "回報 Mike", "新增")
+        self.assertPushDenied(f"{PUSH} origin main", "證據缺", REPORT_DIFF_FIRST, "不一致", "回報 Mike", "新增")
 
     def test_hash_refspec_targets_its_destination(self):
         self.assertDeniedByPushPlan(f"{PUSH} origin {self.head}:main", "--branch main")
@@ -268,9 +370,7 @@ class PushPlanGate(GateCase):
         git(self.repo, "branch", "feature/x", "main~1")
         self.commit_on_branch("feature/x")
         self.snapshot()
-        decision, reason = self.hook(f"{PUSH} origin feature/x:main")
-        self.assertEqual(decision, "ask", reason)
-        self.assertIn("改名推送", reason)
+        reason = self.assertPushDenied(f"{PUSH} origin feature/x:main", "無法判定", self.snapshot_hint(), "改名推送")
         self.assertIn(git(self.repo, "log", "-1", "--format=%h %s", "feature/x"), reason)
 
     def test_rename_push_without_snapshot_is_denied(self):
@@ -290,12 +390,13 @@ class PushPlanGate(GateCase):
         self.commit(side, "w.txt", "worktree work")
         decision, reason = self.hook(f"{PUSH} origin HEAD:main", cwd=side)
         self.assertEqual(decision, "deny", reason)
+        self.assertIn("證據缺", reason)
         self.assertIn("push 前先跑", reason)
 
     def test_destination_without_local_branch_and_snapshot_is_denied(self):
         git(self.repo, "push", "-q", "origin", "main~1:refs/heads/online")
         git(self.repo, "fetch", "-q", "origin")
-        self.assertDeniedByPushPlan(f"{PUSH} origin main:online", "push 前先跑", "--branch online")
+        self.assertDeniedByPushPlan(f"{PUSH} origin main:online", "push 前先跑", "--branch online", branch="online")
 
     def test_destination_without_local_branch_but_with_snapshot_asks_with_commit_list(self):
         git(self.repo, "push", "-q", "origin", "main~1:refs/heads/online")
@@ -303,22 +404,21 @@ class PushPlanGate(GateCase):
         git(self.repo, "branch", "online", "main")
         self.snapshot("online")
         git(self.repo, "update-ref", "-d", "refs/heads/online")
-        decision, reason = self.hook(f"{PUSH} origin main:online")
-        self.assertEqual(decision, "ask", reason)
-        self.assertIn("目的端沒有本地分支", reason)
+        reason = self.assertPushDenied(f"{PUSH} origin main:online", "無法判定", self.snapshot_hint("online"),
+                                       "目的端沒有本地分支")
         self.assertIn(git(self.repo, "log", "-1", "--format=%h %s", "main"), reason)
 
     def test_hash_other_than_local_destination_without_snapshot_is_denied(self):
         git(self.repo, "push", "-q", "origin", "main~1:refs/heads/online")
         git(self.repo, "fetch", "-q", "origin")
         git(self.repo, "branch", "online", "main~1")
-        self.assertDeniedByPushPlan(f"{PUSH} origin {self.head}:online", "push 前先跑", "--branch online")
+        self.assertDeniedByPushPlan(f"{PUSH} origin {self.head}:online", "push 前先跑", "--branch online",
+                                    branch="online")
 
     def test_control_characters_in_subjects_are_escaped(self):
         self.commit(self.repo, "a.txt", "evil\x1b[31m subject")
         self.snapshot()
-        decision, reason = self.hook(f"{PUSH} origin main")
-        self.assertEqual(decision, "ask", reason)
+        reason = self.assertPushDenied(f"{PUSH} origin main", "證據齊", self.hash_push())
         self.assertNotIn("\x1b", reason)
         self.assertIn("evil\\x1b[31m subject", reason)
 
@@ -326,8 +426,7 @@ class PushPlanGate(GateCase):
         for evil in ("evil\rforged line", "evil\u2028forged line", "evil\x0bforged line", "evil\x85forged line"):
             self.commit(self.repo, "a.txt", evil)
         self.snapshot()
-        decision, reason = self.hook(f"{PUSH} origin main")
-        self.assertEqual(decision, "ask", reason)
+        reason = self.assertPushDenied(f"{PUSH} origin main", "證據齊", self.hash_push())
         for escaped in ("evil\\rforged", "evil\\u2028forged", "evil\\x0bforged", "evil\\x85forged"):
             self.assertIn(escaped, reason)
         self.assertFalse(any(line.startswith("forged") for line in LINE_BREAKS.split(reason)), reason)
@@ -337,6 +436,7 @@ class PushPlanGate(GateCase):
         os.makedirs(os.path.join(tree, "hooks"))
         os.makedirs(os.path.join(tree, "bin"))
         guard = shutil.copy(GUARD, os.path.join(tree, "hooks"))
+        shutil.copy(FILE_GUARD, os.path.join(tree, "hooks"))
         shutil.copy(PUSH_PLAN, os.path.join(tree, "bin"))
         with open(os.path.join(tree, "bin", "gate-evidence"), "w") as f:
             f.write(script)
@@ -355,19 +455,22 @@ class PushPlanGate(GateCase):
                                     "if __name__ == \"__main__\":\n    time.sleep(30)\n")
         decision, reason = self.hook_with(guard, f"{PUSH} origin main")
         self.assertEqual(decision, "deny", reason)
+        self.assertIn("證據缺", reason)
         self.assertIn("push-plan snapshot", reason)
 
     def test_probe_timeout_reason_is_short_and_has_no_probe_source(self):
         guard = self.tree_with_gate("import time\ntime.sleep(30)\n")
         decision, reason = self.hook_with(guard, f"{PUSH} origin main")
-        self.assertEqual(decision, "ask", reason)
+        self.assertEqual(decision, "deny", reason)
+        self.assertIn("無法判定", reason)
         self.assertIn("逾時", reason)
         self.assertNotIn("SourceFileLoader", reason)
 
     def test_probe_error_reason_is_truncated(self):
         guard = self.tree_with_gate("raise RuntimeError('x' * 5000)\n")
         decision, reason = self.hook_with(guard, f"{PUSH} origin main")
-        self.assertEqual(decision, "ask", reason)
+        self.assertEqual(decision, "deny", reason)
+        self.assertIn("無法判定", reason)
         self.assertNotIn("x" * 300, reason)
         self.assertNotIn("SourceFileLoader", reason)
 
@@ -378,18 +481,18 @@ class PushPlanGate(GateCase):
         git(self.repo, "push", "-q", "other", "main~1:refs/heads/main")
         git(self.repo, "fetch", "-q", "other")
         self.snapshot()
-        self.assertDeniedByPushPlan(f"{PUSH} other main", "快照=origin 本次=other")
+        self.assertPushDenied(f"{PUSH} other main", "證據缺", REPORT_DIFF_FIRST, "快照=origin 本次=other")
 
     def test_tag_destination_asks(self):
         git(self.repo, "tag", "v1")
-        self.assertPushPlanAsks(f"{PUSH} origin v1", "不是可比對的分支")
+        self.assertPushPlanAsks(f"{PUSH} origin v1", "不是可比對的分支", branch="v1")
 
     def test_refs_outside_heads_ask(self):
-        self.assertPushPlanAsks(f"{PUSH} origin main:refs/tags/v2", "不是可比對的分支")
+        self.assertPushPlanAsks(f"{PUSH} origin main:refs/tags/v2", "不是可比對的分支", branch="refs/tags/v2")
 
     def test_new_branch_without_tracking_ref_asks(self):
         git(self.repo, "branch", "newb")
-        self.assertPushPlanAsks(f"{PUSH} origin newb", "新分支或首推")
+        self.assertPushPlanAsks(f"{PUSH} origin newb", "新分支或首推", branch="newb")
 
     def test_nothing_to_push_skips_push_plan(self):
         git(self.repo, "reset", "-q", "--hard", "origin/main")
@@ -419,7 +522,8 @@ class PushPlanGate(GateCase):
         self.snapshot()
         self.slow_git(2)
         decision, reason = self.hook(f"{PUSH} origin main")
-        self.assertEqual(decision, "ask", reason)
+        self.assertEqual(decision, "deny", reason)
+        self.assertIn("無法判定", reason)
         self.assertLess(self.elapsed, 9)
 
     def commit_on_branch(self, branch):

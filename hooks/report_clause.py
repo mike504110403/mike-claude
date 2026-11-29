@@ -22,7 +22,8 @@ def main():
         data = json.load(sys.stdin)
     except Exception:
         sys.exit(0)
-    if (data.get("agent_type") or "") in EXCLUDE_TYPES:
+    agent_type = data.get("agent_type") if isinstance(data, dict) else None
+    if (agent_type or "") in EXCLUDE_TYPES:
         sys.exit(0)
     print(json.dumps({
         "hookSpecificOutput": {

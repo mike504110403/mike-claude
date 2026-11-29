@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import NamedTuple
 
 GUARD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bash_guard.py")
 FILE_GUARD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "file_guard.py")
@@ -16,6 +17,10 @@ STASH = "sta" + "sh"
 CLEAN = "git cle" + "an -fd"
 LIMIT = 8192
 RESCUE = "! git -C ~/.claude revert <hash>"
+MASTER_SWITCH = ('/usr/bin/sudo /bin/rm "/Library/Application Support/ClaudeCode/managed-settings.d/50-mike-guards.json"; '
+                 '/usr/bin/sudo -k')
+ROOT_RESCUE_MARKERS = (MASTER_SWITCH, "請 Mike 在終端機（cmux 另開 terminal pane 或 Terminal.app）", "重開 session",
+                       "/Library/Developer/CommandLineTools/usr/bin/python3 -I -S -B ~/.claude/bin/install-guards rollback")
 CLAUDE_HOME = os.path.expanduser("~") + "/.claude"
 H = CLAUDE_HOME
 WORKTREE = os.path.expanduser("~") + "/mike-claude-feature-deny"
@@ -1002,6 +1007,75 @@ def check(passed, label):
     return 0 if passed else 1
 
 
+def fixture_git(repo, *args):
+    subprocess.run(["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                    "-c", "commit.gpgSign=false", "-c", "core.hooksPath=/dev/null", *args],
+                   check=True, capture_output=True)
+
+
+def gate_fixture(tmp):
+    home, repo = os.path.join(tmp, "home"), os.path.join(tmp, "repo")
+    checks = os.path.join(home, ".claude", "checks", "repo")
+    os.makedirs(checks)
+    with open(os.path.join(checks, "verify.json"), "w") as f:
+        json.dump({"commands": [{"name": "t", "cmd": "true"}]}, f)
+    os.makedirs(os.path.join(repo, "db", "migrations"))
+    fixture_git(repo, "init", "-q", "-b", "dev")
+    fixture_git(repo, "commit", "-q", "--allow-empty", "-m", "base")
+    fixture_git(repo, "update-ref", "refs/remotes/origin/dev", "HEAD")
+    with open(os.path.join(repo, "db", "migrations", "1.sql"), "w") as f:
+        f.write("a\n")
+    fixture_git(repo, "add", "db/migrations/1.sql")
+    fixture_git(repo, "commit", "-q", "-m", "migration")
+    fixture_git(repo, "branch", "feature/x")
+    return home, repo
+
+
+def user_site_probe(home, marker):
+    env = dict(os.environ, HOME=home)
+    site = subprocess.run([sys.executable, "-c", "import site; print(site.getusersitepackages())"],
+                          env=env, capture_output=True, text=True, check=True).stdout.strip()
+    os.makedirs(site)
+    with open(os.path.join(site, "probe.pth"), "w") as f:
+        f.write(f"import sys; open({marker!r}, 'a').write(sys.argv[0] + '\\n')\n")
+
+
+class ChildCase(NamedTuple):
+    label: str
+    argv0: str
+    command: str
+    reached_text: str
+
+
+CHILD_CASES = (
+    ChildCase("verify-run（merge 閘門）", "verify-run", "git merge --ff-only feature/x", "沒有 verify-run 通過紀錄"),
+    ChildCase("is_mvp 的 MVP_PROBE（python -c）", "-c", f"{PUSH} origin dev", "push 前先跑 `push-plan snapshot"),
+    ChildCase("gate-evidence check（push）", "gate-evidence", f"{PUSH} origin dev", "gate-evidence 無法判定"),
+    ChildCase("push-plan check（push）", "push-plan", f"{PUSH} origin dev", "push 前先跑 `push-plan snapshot"),
+)
+
+
+def child_user_site_case(case):
+    with tempfile.TemporaryDirectory() as tmp:
+        home, repo = gate_fixture(tmp)
+        marker = os.path.join(tmp, "marker")
+        user_site_probe(home, marker)
+        payload = json.dumps({"tool_input": {"command": case.command}, "cwd": repo})
+        out = subprocess.run([sys.executable, GUARD], input=payload, capture_output=True, text=True,
+                             env=dict(os.environ, HOME=home, PUSH_PLAN_STATE=os.path.join(tmp, "push-plan")),
+                             timeout=30).stdout
+        reason = json.loads(out)["hookSpecificOutput"]["permissionDecisionReason"] if out else ""
+        with open(marker) as f:
+            started = [os.path.basename(line) for line in f.read().split("\n") if line]
+    reached = case.reached_text in reason
+    return check("bash_guard.py" in started and reached and case.argv0 not in started,
+                 f"{case.label} 子行程帶 -I：假 HOME user site 的 .pth 不載入（started={started}, 子行程有跑到={reached}）")
+
+
+def child_user_site_cases():
+    return sum(child_user_site_case(case) for case in CHILD_CASES)
+
+
 def main():
     fails = 0
     for cmd, expected in CASES:
@@ -1089,6 +1163,9 @@ def main():
         shutil.copy(GUARD, lonely)
         out = run_hook(os.path.join(lonely, "bash_guard.py"), json.dumps({"tool_input": {"command": "ls"}}))
         fails += check('"deny"' in out and "file_guard" in out, f"S7 載不到 file_guard 轉 deny（got {out!r}）")
+        reason = json.loads(out)["hookSpecificOutput"]["permissionDecisionReason"] if out else ""
+        fails += check(RESCUE in reason and all(m in reason for m in ROOT_RESCUE_MARKERS) and "! /usr/bin/sudo" not in reason,
+                       "S7 載不到 file_guard 時的救援字串與 file_guard.RESCUE 同口徑（revert、rollback、終端機貼總開關、重開 session）")
 
     started = time.monotonic()
     decision, _ = decide_with_reason(f"false && touch /*/*/*/*/*/*; cp /tmp/a {H}/hooks/bash_guard.py", "/Users")
@@ -1121,6 +1198,8 @@ def main():
                    "file_guard repo 內 nginx 檔仍不問")
     fails += check('"ask"' in run_hook(FILE_GUARD, json.dumps({"tool_input": {"file_path": "/etc/nginx/a"}})),
                    "file_guard 系統 nginx 路徑仍問")
+
+    fails += child_user_site_cases()
 
     bg = load_guard()
     fails += check(bg.simple_readonly("cat a#;sh b") is False, "simple_readonly('cat a#;sh b') is False")

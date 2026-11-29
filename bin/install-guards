@@ -1,0 +1,557 @@
+#!/usr/bin/env python3
+"""install-guards — 把 Mike 核准的 commit 裡的 deny 型守衛打包成 staging，交由 Mike 在終端機以 root 貼上系統指令，
+安裝到 managed settings 目錄：提高 agent 改動或關閉守衛的門檻（非完整隔離，見下方殘留）；hook 失敗一律擋下。
+
+本程式只以使用者身分執行（euid 0 一律 exit 2），一律以
+  /Library/Developer/CommandLineTools/usr/bin/python3 -I -S -B ~/.claude/bin/install-guards …
+呼叫。root 只執行 stage／rollback 印出的系統指令：/usr/bin/sudo 加 /bin/mkdir、/bin/rm、/bin/cp、/bin/ln；
+不執行 repo 裡的程式。寫 managed-settings.d 的 drop-in 前一律先 /bin/rm -f（root 永不透過既有 symlink 寫檔），
+要複製版本目錄時一律先 /bin/rm -Rf 它（同一條指令重貼也從空目錄開始）。`!` 模式沒有 tty，sudo 讀不到密碼，root 指令一律請 Mike
+在終端機（cmux 另開 terminal pane 或 Terminal.app）貼上。
+
+  install-guards [--prefix DIR] [--source-repo DIR] stage --commit <rev> [--staging DIR]
+      <rev> 先正規化成完整 hash；以 CLT git 的 cat-file 逐一取 commit → tree → blob，並自行重算每個 object 的
+      hash 比對 id（不讀工作樹、不套 attributes），寫到 <staging>/<hash>/（hooks、bin 與該版 drop-in），印 commit、
+      每檔對已安裝版的 diff 與 root 指令（最後一行）。versions/<hash> 已存在且通過嚴格檢查就略過複製；不存在或
+      不乾淨（含不可讀的檔）則 root 指令先移除它（guards 正指向它時先移除 guards）再複製
+  install-guards [--prefix DIR] [--source-repo DIR] status --commit <rev>
+      以 lstat 嚴格比對：guards 正好指向 versions/<hash>；版本目錄是真目錄、樹內沒有 symlink 與特殊檔、檔案集合
+      與守衛清單（加該版 drop-in）一致且內容相同；容器目錄、版本樹的檔案與目錄屬 root、group／other 不可寫、
+      可讀可執行（drop-in 可讀），不可讀的檔回報「不可讀」；managed-settings.d 的 drop-in 同樣檢查。
+      drop-in 的判準是目前這支 installer 的 MANAGED_HOOKS：rollback 到舊版後，對舊版 status 可能 STALE，屬預期
+      印 UP-TO-DATE <hash>／STALE <原因…>／NOT-INSTALLED（exit 0／1／2），再印 guards 指向的版本與安裝順序
+  install-guards [--prefix DIR] rollback
+      印切回前一版的 root 指令（guards 指向與該版自帶的 drop-in 一起切回）：versions/ 依目錄 ctime（安裝順序）
+      排序，取目前指向版之前最近的一版；目前沒有指向 versions/ 內的版本、或已是最早一版 → exit 2
+
+其他錯誤（含 object hash 不符、commit 裡的守衛檔不是一般檔）exit 3。
+
+已接受殘留（本設計未擴大也未消除）：
+  (a) Mike 貼的 /usr/bin/sudo 仍經過 Mike 的 shell：agent 可寫的 shell 啟動檔與 ~/.claude/shell-snapshots 可定義
+      同名 zsh 函式劫持絕對路徑指令；
+  (b) 守衛走 PATH 找 git（bash_guard、reviewer_gate、push-plan），可寫的 PATH 目錄放假 git 可影響判定；
+  (c) 守衛讀的環境變數（HOME、WRITE_CHECKS_DIR、GATE_EVIDENCE_DIR、DIFF_SURFACE_STATE、CONNECTIONS_ENV、
+      VERIFY_RUN_CHECKS、VERIFY_RUN_EVIDENCE）與 evidence／state 可被偽造；
+  (d) reviewer_gate、remote_access_guard 對壞 payload 放行；
+  (e) CLT python 沒有 hardened runtime，DYLD_* 若傳進 hook 環境可注入（未驗證是否傳入）；
+  (f) Mike 看完 diff 到貼上 root 指令之間 staging 可被改：cp 以 -P 原樣複製（symlink 不跟隨），安裝後以 status
+      對 commit 驗；hard link 可讓 root 複製 agent 指定、群組可讀的 root 檔（群組繼承 admin）；drop-in 先 rm 後 cp，
+      cp 失敗時 managed drop-in 消失（status 報缺少）；
+  (g) Claude Code 本體、~/.zshrc 的 claude 函式、cmux shim 都是 mike 可寫，可讓下一個 session 不載入或繞過
+      managed hooks。"""
+import argparse
+import difflib
+import enum
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from typing import Dict, List, NamedTuple, Optional
+
+DEFAULT_PREFIX = "/Library/Application Support/ClaudeCode"
+DEFAULT_SOURCE_REPO = "~/.claude"
+STAGING_NAME = "install-guards-staging"
+GIT = "/Library/Developer/CommandLineTools/usr/bin/git"
+GIT_ENV = {"GIT_NO_REPLACE_OBJECTS": "1", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+SCRUBBED_ENV = ("DEVELOPER_DIR",)
+SUDO = "/usr/bin/sudo"
+HOOK_PYTHON = "/Library/Developer/CommandLineTools/usr/bin/python3"
+HOOK_PYTHON_FLAGS = ("-I", "-S", "-B")
+SELF_COMMAND = f"{HOOK_PYTHON} {' '.join(HOOK_PYTHON_FLAGS)} ~/.claude/bin/install-guards"
+TERMINAL_PROMPT = "請 Mike 在終端機（cmux 另開 terminal pane 或 Terminal.app）執行："
+DROP_IN_NAME = "50-mike-guards.json"
+DROP_IN_LABEL = f"managed-settings.d/{DROP_IN_NAME}"
+DROP_IN_ENV = {"CLAUDE_CODE_SHELL_PREFIX": ""}
+GUARD_FILES = ("hooks/bash_guard.py", "hooks/file_guard.py", "hooks/remote_access_guard.py", "hooks/reviewer_gate.py",
+               "bin/gate-evidence", "bin/push-plan", "bin/verify-run")
+GUARD_DIRS = tuple(sorted({os.path.dirname(rel) for rel in GUARD_FILES}))
+TREE_MODE = "40000"
+REGULAR_BLOB_MODES = ("100644", "100755")
+DIR_MODE = 0o755
+GUARD_FILE_MODE = 0o755
+DROP_IN_MODE = 0o644
+GROUP_OTHER_WRITE = 0o022
+READ_EXEC = 0o555
+READ = 0o444
+ROOT_UID = 0
+HASH_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+SHELL_SPECIAL = frozenset('"$`\\!')
+MISSING = "缺少"
+UNREADABLE = "不可讀"
+NOT_REGULAR = "不是一般檔"
+DIFF_TAGS = {UNREADABLE: "UNREADABLE", NOT_REGULAR: "NOT-REGULAR"}
+EXIT_STALE = 1
+EXIT_REFUSED = 2
+EXIT_NOT_INSTALLED = 2
+EXIT_NO_PREVIOUS = 2
+EXIT_ERROR = 3
+
+
+class ManagedHook(NamedTuple):
+    matcher: str
+    script: str
+    timeout: int
+
+
+MANAGED_HOOKS = (
+    ManagedHook("Bash|Monitor", "bash_guard.py", 10),
+    ManagedHook("Bash|Monitor", "remote_access_guard.py", 5),
+    ManagedHook("Edit|Write|MultiEdit|NotebookEdit", "file_guard.py", 10),
+    ManagedHook("Agent|Task", "reviewer_gate.py", 10),
+)
+
+
+class InstallError(Exception):
+    pass
+
+
+class Expected(NamedTuple):
+    data: bytes
+    mode: int
+
+
+class VersionKind(enum.Enum):
+    ABSENT = "absent"
+    CLEAN = "clean"
+    DIRTY = "dirty"
+
+
+class VersionState(NamedTuple):
+    kind: VersionKind
+    problems: List[str]
+
+
+class FileRead(NamedTuple):
+    data: Optional[bytes]
+    problem: Optional[str]
+
+
+class Layout:
+    def __init__(self, prefix):
+        self.prefix = os.path.abspath(prefix)
+        self.guards = os.path.join(self.prefix, "guards")
+        self.versions = os.path.join(self.prefix, "versions")
+        self.drop_in_dir = os.path.join(self.prefix, "managed-settings.d")
+        self.drop_in = os.path.join(self.drop_in_dir, DROP_IN_NAME)
+
+    def version(self, commit):
+        return os.path.join(self.versions, commit)
+
+    def version_drop_in(self, commit):
+        return os.path.join(self.version(commit), DROP_IN_NAME)
+
+    def guards_target(self):
+        return os.readlink(self.guards) if os.path.islink(self.guards) else None
+
+    def link_target(self, commit):
+        return f"versions/{commit}"
+
+    def current_version(self):
+        target = self.guards_target() or ""
+        name = os.path.basename(target)
+        return name if HASH_RE.fullmatch(name) and target == self.link_target(name) else None
+
+    def versions_in_install_order(self):
+        try:
+            entries = [e for e in os.scandir(self.versions)
+                       if HASH_RE.fullmatch(e.name) and e.is_dir(follow_symlinks=False)]
+        except FileNotFoundError:
+            return []
+        return [e.name for e in sorted(entries, key=lambda e: e.stat(follow_symlinks=False).st_ctime_ns)]
+
+
+class TreeEntry(NamedTuple):
+    mode: str
+    oid: str
+
+
+class SourceRepo:
+    def __init__(self, path):
+        self.path = os.path.abspath(os.path.expanduser(path))
+        self.trees: Dict[str, Dict[str, TreeEntry]] = {}
+
+    def git(self, *args):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and k not in SCRUBBED_ENV}
+        env.update(GIT_ENV)
+        proc = subprocess.run([GIT, "-c", "core.hooksPath=/dev/null", "-C", self.path, *args],
+                              capture_output=True, env=env)
+        if proc.returncode != 0:
+            raise InstallError(f"git {args[0]} 失敗（{self.path}）：{proc.stderr.decode('utf-8', 'replace').strip()}")
+        return proc.stdout
+
+    def commit(self, rev):
+        commit = self.git("rev-parse", "--verify", "--end-of-options", f"{rev}^{{commit}}").decode().strip()
+        if not HASH_RE.fullmatch(commit):
+            raise InstallError(f"rev-parse 回傳的不是 commit hash：{commit!r}")
+        return commit
+
+    def subject_line(self, commit):
+        return self.git("log", "-1", "--format=%H %s", commit).decode("utf-8", "replace").strip()
+
+    def verified_object(self, kind, oid):
+        raw = self.git("cat-file", kind, oid)
+        algorithm = "sha256" if len(oid) == 64 else "sha1"
+        if hashlib.new(algorithm, f"{kind} {len(raw)}\0".encode() + raw).hexdigest() != oid:
+            raise InstallError(f"{kind} {oid} 的內容與 hash 不符（object 遭竄改）")
+        return raw
+
+    def tree(self, oid):
+        if oid not in self.trees:
+            raw, entries, i, size = self.verified_object("tree", oid), {}, 0, len(oid) // 2
+            while i < len(raw):
+                space = raw.index(b" ", i)
+                nul = raw.index(b"\0", space)
+                name = raw[space + 1:nul].decode("utf-8", "surrogateescape")
+                entries[name] = TreeEntry(raw[i:space].decode(), raw[nul + 1:nul + 1 + size].hex())
+                i = nul + 1 + size
+            self.trees[oid] = entries
+        return self.trees[oid]
+
+    def root_tree(self, commit):
+        header = self.verified_object("commit", commit).split(b"\n", 1)[0].decode()
+        kind, _, oid = header.partition(" ")
+        if kind != "tree" or not HASH_RE.fullmatch(oid):
+            raise InstallError(f"commit {commit} 的第一行不是 tree：{header!r}")
+        return oid
+
+    def entry(self, root, rel):
+        *dirs, name = rel.split("/")
+        tree = root
+        for part in dirs:
+            found = self.tree(tree).get(part)
+            if found is None or found.mode != TREE_MODE:
+                raise InstallError(f"commit 裡沒有目錄 {part}/（{rel}）")
+            tree = found.oid
+        found = self.tree(tree).get(name)
+        if found is None:
+            raise InstallError(f"commit 裡缺守衛檔 {rel}")
+        return found
+
+    def guard_files(self, commit):
+        root = self.root_tree(commit)
+        files = {}
+        for rel in GUARD_FILES:
+            found = self.entry(root, rel)
+            if found.mode not in REGULAR_BLOB_MODES:
+                raise InstallError(f"commit 裡的守衛檔 {rel} 不是一般檔（mode {found.mode}）")
+            files[rel] = self.verified_object("blob", found.oid)
+        return files
+
+
+def printable(text):
+    return "".join(c if c.isprintable() else c.encode("unicode_escape").decode("ascii") for c in text)
+
+
+def shell_quoted(path):
+    if any(c in SHELL_SPECIAL or not c.isprintable() for c in path):
+        raise InstallError(f"路徑含無法放進 root 指令的字元：{printable(path)}")
+    return f'"{path}"'
+
+
+def root_command(steps):
+    return " && ".join(f"{SUDO} {step}" for step in steps) + f"; {SUDO} -k"
+
+
+def terminal_instructions(steps):
+    return [TERMINAL_PROMPT + "\n", root_command(steps) + "\n"]
+
+
+def hook_command(layout, script):
+    return " ".join((HOOK_PYTHON, *HOOK_PYTHON_FLAGS, shell_quoted(os.path.join(layout.guards, "hooks", script))))
+
+
+def drop_in_text(layout):
+    pre_tool_use = [{"matcher": hook.matcher, "hooks": [{
+        "type": "command",
+        "command": hook_command(layout, hook.script),
+        "timeout": hook.timeout,
+        "onFailure": "block",
+    }]} for hook in MANAGED_HOOKS]
+    return json.dumps({"env": DROP_IN_ENV, "hooks": {"PreToolUse": pre_tool_use}}, indent=2, ensure_ascii=False) + "\n"
+
+
+def expected_version(files, drop_in):
+    expected = {rel: Expected(data, READ_EXEC) for rel, data in files.items()}
+    expected[DROP_IN_NAME] = Expected(drop_in.encode(), READ)
+    return expected
+
+
+def read_regular(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return FileRead(None, MISSING)
+    except PermissionError:
+        return FileRead(None, UNREADABLE)
+    except OSError:
+        return FileRead(None, NOT_REGULAR)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return FileRead(None, NOT_REGULAR)
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            return FileRead(f.read(), None)
+    finally:
+        os.close(fd)
+
+
+def write_file(path, data, mode):
+    with open(path, "wb") as f:
+        f.write(data)
+    os.chmod(path, mode)
+
+
+def make_dir(path):
+    os.makedirs(path)
+    os.chmod(path, DIR_MODE)
+
+
+def remove(path):
+    if os.path.isdir(path) and not os.path.islink(path):
+        shutil.rmtree(path)
+    elif os.path.lexists(path):
+        os.unlink(path)
+
+
+def content_diff(installed, staged, installed_path, label):
+    if installed == staged:
+        return [f"SAME {label}\n"]
+    old = [] if installed is None else installed.decode("utf-8", "replace").splitlines()
+    new = staged.decode("utf-8", "replace").splitlines()
+    lines = difflib.unified_diff(old, new, fromfile=installed_path if installed is not None else "/dev/null",
+                                 tofile=f"{label}（staging）", lineterm="")
+    return [printable(line) + "\n" for line in lines]
+
+
+def write_staging(root, files, drop_in):
+    os.makedirs(os.path.dirname(root), exist_ok=True)
+    remove(root)
+    make_dir(root)
+    for sub in GUARD_DIRS:
+        make_dir(os.path.join(root, sub))
+    for rel, data in files.items():
+        write_file(os.path.join(root, rel), data, GUARD_FILE_MODE)
+    write_file(os.path.join(root, DROP_IN_NAME), drop_in.encode(), DROP_IN_MODE)
+
+
+def permission_problems(label, st, owner_uid, required):
+    problems = [] if st.st_uid == owner_uid else [f"{label}:uid={st.st_uid}"]
+    if st.st_mode & GROUP_OTHER_WRITE:
+        problems.append(f"{label}:group/other可寫")
+    if st.st_mode & required != required:
+        problems.append(f"{label}:權限不足={oct(stat.S_IMODE(st.st_mode))}")
+    return problems
+
+
+def lstat_checked(path):
+    try:
+        return os.lstat(path), None
+    except FileNotFoundError:
+        return None, MISSING
+    except PermissionError:
+        return None, UNREADABLE
+
+
+def entry_problems(rel, path, st, expected, owner_uid):
+    if stat.S_ISLNK(st.st_mode):
+        return [f"{rel}:symlink"]
+    if stat.S_ISDIR(st.st_mode) and rel not in expected:
+        return permission_problems(rel, st, owner_uid, READ_EXEC) + ([] if rel in GUARD_DIRS else [f"{rel}:多出"])
+    if not stat.S_ISREG(st.st_mode):
+        return [f"{rel}:{NOT_REGULAR}"]
+    if rel not in expected:
+        return [f"{rel}:多出"]
+    problems = permission_problems(rel, st, owner_uid, expected[rel].mode)
+    return problems + content_problems(rel, read_regular(path), expected[rel].data)
+
+
+def content_problems(label, read, expected):
+    if read.problem:
+        return [f"{label}:{read.problem}"]
+    return [] if read.data == expected else [f"{label}:內容不符"]
+
+
+def version_dir_problems(layout, commit, expected, owner_uid):
+    label = layout.link_target(commit)
+    root = layout.version(commit)
+    root_stat, root_problem = lstat_checked(root)
+    if root_problem == UNREADABLE:
+        return [f"{label}:{UNREADABLE}"]
+    if root_stat is None or not stat.S_ISDIR(root_stat.st_mode):
+        return [f"{label}:不是真目錄"]
+    problems = permission_problems(label, root_stat, owner_uid, READ_EXEC)
+
+    def unlistable(error):
+        problems.append(f"{os.path.relpath(error.filename, root)}:{UNREADABLE}")
+
+    seen = set()
+    for directory, subdirs, names in os.walk(root, onerror=unlistable):
+        for name in sorted(subdirs) + sorted(names):
+            path = os.path.join(directory, name)
+            rel = os.path.relpath(path, root)
+            seen.add(rel)
+            st, problem = lstat_checked(path)
+            problems += [f"{rel}:{problem}"] if problem else entry_problems(rel, path, st, expected, owner_uid)
+    return problems + [f"{rel}:{MISSING}" for rel in expected if rel not in seen]
+
+
+def link_problems(layout, commit):
+    target = layout.guards_target()
+    return [] if target == layout.link_target(commit) else [f"guards:指向={target or '不是symlink或不存在'}"]
+
+
+def drop_in_problems(layout, drop_in, owner_uid):
+    st, problem = lstat_checked(layout.drop_in)
+    if problem:
+        return [f"{DROP_IN_LABEL}:{problem}"]
+    if not stat.S_ISREG(st.st_mode):
+        return [f"{DROP_IN_LABEL}:{NOT_REGULAR}"]
+    problems = permission_problems(DROP_IN_LABEL, st, owner_uid, READ)
+    return problems + content_problems(DROP_IN_LABEL, read_regular(layout.drop_in), drop_in.encode())
+
+
+def container_problems(layout, owner_uid):
+    problems = []
+    for label, path in (("prefix", layout.prefix), ("versions", layout.versions), ("managed-settings.d", layout.drop_in_dir)):
+        st, problem = lstat_checked(path)
+        if problem == UNREADABLE:
+            problems.append(f"{label}:{UNREADABLE}")
+        elif st is None or not stat.S_ISDIR(st.st_mode):
+            problems.append(f"{label}:不是真目錄")
+        else:
+            problems += permission_problems(label, st, owner_uid, READ_EXEC)
+    return problems
+
+
+def version_state(layout, commit, expected, owner_uid):
+    if not os.path.lexists(layout.version(commit)):
+        return VersionState(VersionKind.ABSENT, [])
+    problems = version_dir_problems(layout, commit, expected, owner_uid)
+    return VersionState(VersionKind.DIRTY if problems else VersionKind.CLEAN, problems)
+
+
+def drop_in_steps(layout, source):
+    return [f"/bin/rm -f {shell_quoted(layout.drop_in)}", f"/bin/cp -P {shell_quoted(source)} {shell_quoted(layout.drop_in)}"]
+
+
+def install_steps(layout, commit, staged_root, state):
+    steps = [f"/bin/mkdir -p {shell_quoted(layout.versions)} {shell_quoted(layout.drop_in_dir)}"]
+    if state.kind is not VersionKind.CLEAN:
+        if layout.guards_target() == layout.link_target(commit):
+            steps.append(f"/bin/rm -f {shell_quoted(layout.guards)}")
+        steps.append(f"/bin/rm -Rf {shell_quoted(layout.version(commit))}")
+        steps.append(f"/bin/cp -RP {shell_quoted(staged_root)} {shell_quoted(layout.versions + '/')}")
+    steps += drop_in_steps(layout, layout.version_drop_in(commit))
+    steps.append(f"/bin/ln -sfh {shell_quoted(layout.link_target(commit))} {shell_quoted(layout.guards)}")
+    return steps
+
+
+def version_note(layout, commit, state):
+    if state.kind is VersionKind.DIRTY:
+        return [f"{layout.version(commit)} 已存在但不乾淨（{printable(' '.join(state.problems))}），root 指令先移除再複製\n"]
+    if state.kind is VersionKind.CLEAN:
+        return [f"{layout.version(commit)} 已存在且通過檢查，root 指令略過複製，只換 drop-in 與 guards 指向\n"]
+    return []
+
+
+def installed_diff(path, staged, label):
+    read = read_regular(path)
+    if read.problem in DIFF_TAGS:
+        return [f"{DIFF_TAGS[read.problem]} {label}：{path}（{read.problem}，無法比對）\n"]
+    return content_diff(read.data, staged, path, label)
+
+
+def stage(layout, repo, rev, staging_root, owner_uid):
+    commit = repo.commit(rev)
+    files = repo.guard_files(commit)
+    drop_in = drop_in_text(layout)
+    staged_root = os.path.join(staging_root, commit)
+    state = version_state(layout, commit, expected_version(files, drop_in), owner_uid)
+    steps = install_steps(layout, commit, staged_root, state)
+    write_staging(staged_root, files, drop_in)
+    out = [f"commit {commit}\n", printable(repo.subject_line(commit)) + "\n", f"staging：{staged_root}\n"]
+    for rel in GUARD_FILES:
+        out += installed_diff(os.path.join(layout.guards, rel), files[rel], rel)
+    out += installed_diff(layout.drop_in, drop_in.encode(), DROP_IN_LABEL)
+    out += version_note(layout, commit, state)
+    out.append(f"安裝後大腦跑：{SELF_COMMAND} status --commit {commit}\n")
+    sys.stdout.writelines(out + ["\n"] + terminal_instructions(steps))
+    return 0
+
+
+def status(layout, repo, rev, owner_uid):
+    commit = repo.commit(rev)
+    files = repo.guard_files(commit)
+    drop_in = drop_in_text(layout)
+    if not os.path.lexists(layout.guards) and not os.path.lexists(layout.drop_in):
+        print("NOT-INSTALLED")
+        code = EXIT_NOT_INSTALLED
+    else:
+        problems = (container_problems(layout, owner_uid) + link_problems(layout, commit) +
+                    version_dir_problems(layout, commit, expected_version(files, drop_in), owner_uid) +
+                    drop_in_problems(layout, drop_in, owner_uid))
+        print(f"STALE {printable(' '.join(problems))}" if problems else f"UP-TO-DATE {commit}")
+        code = EXIT_STALE if problems else 0
+    print(f"guards → {printable(layout.guards_target() or '（無）')}")
+    print(f"versions/（安裝順序）：{' '.join(layout.versions_in_install_order()) or '（無）'}")
+    return code
+
+
+def previous_version(layout):
+    order = layout.versions_in_install_order()
+    current = layout.current_version()
+    if current not in order:
+        return None
+    index = order.index(current)
+    return order[index - 1] if index > 0 else None
+
+
+def rollback(layout):
+    previous = previous_version(layout)
+    if previous is None:
+        print(f"install-guards：guards 沒有指向 {layout.versions} 內的版本，或目前已是最早安裝的一版", file=sys.stderr)
+        return EXIT_NO_PREVIOUS
+    steps = drop_in_steps(layout, layout.version_drop_in(previous)) + [
+        f"/bin/ln -sfh {shell_quoted(layout.link_target(previous))} {shell_quoted(layout.guards)}"]
+    sys.stdout.writelines(terminal_instructions(steps))
+    return 0
+
+
+def parse_args(argv: List[str]):
+    parser = argparse.ArgumentParser(prog="install-guards", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--prefix", default=DEFAULT_PREFIX)
+    parser.add_argument("--source-repo", default=DEFAULT_SOURCE_REPO)
+    commands = parser.add_subparsers(dest="command", required=True)
+    stage_parser = commands.add_parser("stage")
+    stage_parser.add_argument("--commit", required=True)
+    stage_parser.add_argument("--staging", default=os.path.join(tempfile.gettempdir(), STAGING_NAME))
+    commands.add_parser("status").add_argument("--commit", required=True)
+    commands.add_parser("rollback")
+    return parser.parse_args(argv)
+
+
+def main(argv: List[str], geteuid=os.geteuid, owner_uid=ROOT_UID) -> int:
+    if geteuid() == 0:
+        print("install-guards：不以 root 執行；root 只在終端機貼 stage／rollback 印出的系統指令", file=sys.stderr)
+        return EXIT_REFUSED
+    args = parse_args(argv)
+    layout = Layout(args.prefix)
+    repo = SourceRepo(args.source_repo)
+    try:
+        if args.command == "stage":
+            return stage(layout, repo, args.commit, os.path.abspath(args.staging), owner_uid)
+        if args.command == "status":
+            return status(layout, repo, args.commit, owner_uid)
+        return rollback(layout)
+    except (InstallError, OSError, ValueError) as e:
+        print(f"install-guards：{printable(str(e))}", file=sys.stderr)
+        return EXIT_ERROR
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PreToolUse hook（Edit|Write）：寫入 ~/.claude 的受保護路徑（GUARDED_NAMES 與 checks/）→ deny，由大腦把新內容寫到
+"""PreToolUse hook（Edit|Write|MultiEdit|NotebookEdit）：寫入 ~/.claude 的受保護路徑（GUARDED_NAMES 與 checks/）→ deny，由大腦把新內容寫到
 scratchpad、貼 diff，再請 Mike 以 `! cp` 落地；改到系統 nginx 設定路徑 → ask。
 bypassPermissions 下 ask 會被自動放行，只有 deny 擋得住；Mike 在輸入框以 `!` 執行的指令不經 hook。
 repo 內的 migration、nginx 設定編輯不問——這類改動的把關在實際執行（bash_guard）與 push 前的證據檢查（bin/gate-evidence）。
@@ -19,10 +19,17 @@ CLAUDE_HOME = os.path.expanduser("~/.claude")
 GUARDED_NAMES = ("hooks", "bin", "settings.json", "settings.local.json", "evidence", "state", ".git/hooks", ".git/config")
 CHECKS_NAME = "checks"
 PROTECTED_NAMES = GUARDED_NAMES + (CHECKS_NAME,)
-RESCUE = "hook 壞了：請 Mike 執行 `! git -C ~/.claude log -3` 檢視後以 `! git -C ~/.claude revert <hash>` 回退"
+GUARDS_DROP_IN = "/Library/Application Support/ClaudeCode/managed-settings.d/50-mike-guards.json"
+INSTALL_GUARDS = "/Library/Developer/CommandLineTools/usr/bin/python3 -I -S -B ~/.claude/bin/install-guards"
+RESCUE = ("hook 壞了：repo 端請 Mike 執行 `! git -C ~/.claude log -3` 檢視後以 `! git -C ~/.claude revert <hash>` 回退，"
+          f"再由大腦跑 `{INSTALL_GUARDS} stage --commit <hash>` 重新安裝；系統層守衛壞了：大腦跑 "
+          f"`{INSTALL_GUARDS} rollback`，請 Mike 在終端機（cmux 另開 terminal pane 或 Terminal.app）貼上它印出的指令；"
+          f"hook 全擋時 Mike 在終端機貼總開關 `/usr/bin/sudo /bin/rm \"{GUARDS_DROP_IN}\"; /usr/bin/sudo -k`，"
+          "刪除後仍被擋就重開 session")
 RESCUE_COMMAND = "git -C ~/.claude log -3"
 CHECKS_DENIAL = "寫入 checks 設定＝新增自動執行入口"
 PROTECTED_DENIAL = f"寫入受保護路徑（~/.claude 的 {'／'.join(GUARDED_NAMES)}）"
+PATH_KEYS = {"NotebookEdit": "notebook_path"}
 HANDOFF = "請大腦先把新內容寫到 scratchpad 並貼 diff，再請 Mike 執行 `! cp <scratchpad 檔> {}`；Mike 不必執行本次 Edit／Write"
 
 
@@ -58,7 +65,7 @@ def deny_reason(headline, next_step, *details):
 
 def main():
     data = json.load(sys.stdin)
-    raw_path = data["tool_input"]["file_path"]
+    raw_path = data["tool_input"][PATH_KEYS.get(data.get("tool_name"), "file_path")]
     path = os.path.normpath(raw_path)
     path = re.sub(r"^/+", "/", path).lower()  # normpath 保留開頭的 //
     prefixes = tuple(p.lower() for p in SYSTEM_NGINX_PREFIXES)

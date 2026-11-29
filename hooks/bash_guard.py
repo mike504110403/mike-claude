@@ -103,7 +103,14 @@ except Exception as import_error:
         "hookEventName": "PreToolUse", "permissionDecision": "deny",
         "permissionDecisionReason": f"bash_guard 無法載入 file_guard（{type(import_error).__name__}）\n"
                                     "請 Mike 在輸入框執行：! git -C ~/.claude log -3\n"
-                                    "hook 壞了：檢視後以 `! git -C ~/.claude revert <hash>` 回退"}}))
+                                    "hook 壞了：repo 端檢視後以 `! git -C ~/.claude revert <hash>` 回退，再由大腦跑 "
+                                    "`/Library/Developer/CommandLineTools/usr/bin/python3 -I -S -B "
+                                    "~/.claude/bin/install-guards stage --commit <hash>` 重新安裝；系統層守衛壞了：大腦跑 "
+                                    "`/Library/Developer/CommandLineTools/usr/bin/python3 -I -S -B "
+                                    "~/.claude/bin/install-guards rollback`，請 Mike 在終端機（cmux 另開 terminal pane 或 "
+                                    "Terminal.app）貼上它印出的指令；hook 全擋時 Mike 在終端機貼總開關 `/usr/bin/sudo /bin/rm "
+                                    "\"/Library/Application Support/ClaudeCode/managed-settings.d/50-mike-guards.json\"; "
+                                    "/usr/bin/sudo -k`，刪除後仍被擋就重開 session"}}))
     sys.exit(0)
 
 SP = r"(?:\s|\\\n)+"
@@ -136,7 +143,7 @@ BIN = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 
 GATE = os.path.join(BIN, "gate-evidence")
 PUSH_PLAN = os.path.join(BIN, "push-plan")
 VERIFY_RUN = os.path.join(BIN, "verify-run")
-GATE_BUDGET = 6  # 秒，一次 hook 呼叫的所有子行程共用；settings.json 的 hook timeout 是 10 秒
+GATE_BUDGET = 6  # 秒，一次 hook 呼叫的所有子行程共用；settings.json 與 managed drop-in（bin/install-guards）的 hook timeout 都是 10 秒
 CLI_TIMEOUT = 3
 MIN_SLICE = 0.5
 MODULE_START = time.monotonic()
@@ -546,7 +553,7 @@ def merge_verdict(request, budget):
     repo, branch = request.repo, request.branch
     if not ref_exists(repo, f"refs/heads/{branch}", budget):
         return MergeVerdict(Evidence.SKIPPED, f"{one_line(branch)} 不是本地分支")
-    p = run_cli([sys.executable, VERIFY_RUN, "--check-record", "--repo", repo, "--ref", f"refs/heads/{branch}"],
+    p = run_cli([sys.executable, "-I", VERIFY_RUN, "--check-record", "--repo", repo, "--ref", f"refs/heads/{branch}"],
                 budget)
     if p.returncode == 3:
         return MergeVerdict(Evidence.SKIPPED, "repo 沒有 verify-run 設定")
@@ -642,7 +649,7 @@ class PlanResult(NamedTuple):
 
 
 def push_plan_check(repo, remote, branch, src, budget):
-    p = run_cli([sys.executable, PUSH_PLAN, "check", "--repo", repo, "--branch", branch, "--no-fetch",
+    p = run_cli([sys.executable, "-I", PUSH_PLAN, "check", "--repo", repo, "--branch", branch, "--no-fetch",
                  "--remote", remote, "--src", src], budget)
     out = cli_output(p)
     if p.returncode == 0:
@@ -758,7 +765,7 @@ def gate_evidence_phase(repo, remote, refs, budget):
     notes, unknown = [], False
     try:
         for ref in refs or [None]:
-            argv = [sys.executable, GATE, "check", "--repo", repo] + (["--ref", ref] if ref else []) + \
+            argv = [sys.executable, "-I", GATE, "check", "--repo", repo] + (["--ref", ref] if ref else []) + \
                    (["--remote", remote] if remote else [])
             p = run_cli(argv, budget)
             out = p.stdout.strip()

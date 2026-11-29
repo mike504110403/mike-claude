@@ -1135,7 +1135,7 @@ class PushGateFailure(HookCase):
         guard = self.tree_with_gate("import time\ntime.sleep(30)\n")
         started = time.monotonic()
         self.assertGuardUndecided(guard)
-        self.assertLess(time.monotonic() - started, 9)  # settings.json 的 hook timeout 是 10 秒
+        self.assertLess(time.monotonic() - started, 9)  # settings.json 與 managed drop-in（bin/install-guards）的 hook timeout 都是 10 秒
 
     def test_timeout_budget_is_shared_by_all_refspecs(self):
         guard = self.tree_with_gate("import time\ntime.sleep(4)\n")

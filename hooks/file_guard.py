@@ -5,12 +5,17 @@ bypassPermissions 下 ask 會被自動放行，只有 deny 擋得住；Mike 在�
 repo 內的 migration、nginx 設定編輯不問——這類改動的把關在實際執行（bash_guard）與 push 前的證據檢查（bin/gate-evidence）。
 ~/.claude/checks/ 是 write_checks hook 的設定目錄，寫進去等於新增一個每次 Edit／Write 都會自動執行的指令。
 本檔也是 bash_guard 的共用件：受保護名稱的唯一清單（GUARDED_NAMES、CHECKS_NAME）、deny reason 格式（deny_reason、
-mike_runs）、救援提示（RESCUE）與受保護路徑判定（protected_kind、protected_roots）。"""
+mike_runs）、救援提示（RESCUE）與受保護路徑判定（protected_kind、protected_roots）。
+問卷核准（approval.py）：Edit／Write／NotebookEdit 寫受保護路徑的 deny 可核准，題目含寫入內容與目標 realpath；MultiEdit 不可核准。
+~/.claude/projects 下的 .jsonl 是對話紀錄、核准的來源（writes_transcript），寫入一律 deny、不可核准。"""
 import json
 import os
 import re
 import sys
 from typing import NamedTuple
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from approval import Denial, one_line, printable, settle  # noqa: E402
 
 SYSTEM_NGINX_PREFIXES = ("/etc/nginx/", "/etc/nginx.conf", "/etc/nginx-", "/usr/local/etc/nginx/",
                          "/opt/homebrew/etc/nginx/", "/private/etc/nginx/", "/System/Volumes/Data/private/etc/nginx/",
@@ -29,6 +34,11 @@ RESCUE = ("hook 壞了：repo 端請 Mike 執行 `! git -C ~/.claude log -3` 檢
 RESCUE_COMMAND = "git -C ~/.claude log -3"
 CHECKS_DENIAL = "寫入 checks 設定＝新增自動執行入口"
 PROTECTED_DENIAL = f"寫入受保護路徑（~/.claude 的 {'／'.join(GUARDED_NAMES)}）"
+TRANSCRIPTS_ROOT = os.path.join(CLAUDE_HOME, "projects")
+TRANSCRIPT_SUFFIX = ".jsonl"
+TRANSCRIPT_DENIAL = "寫入對話紀錄（~/.claude/projects 下的 .jsonl 是核准紀錄的來源，不可核准）"
+TRANSCRIPT_NEXT_STEP = "對話紀錄不應被寫入；請大腦改寫其他路徑"
+GUARD_NAME = "file_guard"
 PATH_KEYS = {"NotebookEdit": "notebook_path"}
 HANDOFF = "請大腦先把新內容寫到 scratchpad 並貼 diff，再請 Mike 執行 `! cp <scratchpad 檔> {}`；Mike 不必執行本次 Edit／Write"
 
@@ -42,16 +52,6 @@ def respond(decision, reason):
         }
     }))
     sys.exit(0)
-
-
-def printable(text):
-    """控制字元一律跳脫（同 gate-evidence 的 clean）：commit 主旨、檔名不能在 reason 裡偽造一行。"""
-    return "\n".join("".join(c if c.isprintable() else c.encode("unicode_escape").decode("ascii") for c in line)
-                     for line in re.split(r"\r?\n", text))
-
-
-def one_line(text):
-    return printable(text).replace("\n", "\\n")
 
 
 def mike_runs(command):
@@ -71,8 +71,11 @@ def main():
     prefixes = tuple(p.lower() for p in SYSTEM_NGINX_PREFIXES)
 
     kind = protected_kind(raw_path)
-    if kind:
-        respond("deny", deny_reason(kind, HANDOFF.format(raw_path)))
+    denials = [Denial(deny_reason(kind, HANDOFF.format(raw_path)), True)] if kind else []
+    if writes_transcript(raw_path):
+        denials.append(Denial(deny_reason(TRANSCRIPT_DENIAL, TRANSCRIPT_NEXT_STEP), False))
+    if denials:
+        conclude(data, denials, [os.path.realpath(os.path.expanduser(raw_path))])
 
     if path.startswith(prefixes) or "sites-enabled" in path or "sites-available" in path:
         respond("ask", "全域規則：系統 nginx 設定的修改需 Mike 確認。")
@@ -133,6 +136,20 @@ def protected_kind(raw_path, tree=False):
         return kind
     target = os.path.abspath(os.path.expanduser(raw_path))
     return PROTECTED_DENIAL if any(textually_under(root.path, target) for root in roots) else None
+
+
+def writes_transcript(raw_path, tree=False):
+    target = os.path.abspath(os.path.expanduser(raw_path))
+    paths = (target, os.path.realpath(target))
+    if tree:
+        return any(under_root(path, TRANSCRIPTS_ROOT) or textually_under(TRANSCRIPTS_ROOT, path) for path in paths)
+    return any(path.casefold().endswith(TRANSCRIPT_SUFFIX) and under_root(path, TRANSCRIPTS_ROOT) for path in paths)
+
+
+def conclude(payload, denials, targets):
+    outcome = settle(payload, GUARD_NAME, denials, targets)
+    if not outcome.approved:
+        respond("deny", outcome.reason)
 
 
 if __name__ == "__main__":

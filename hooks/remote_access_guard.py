@@ -1,7 +1,13 @@
 #!/usr/bin/env python3
-"""PreToolUse hook（Bash）：擋 agent 繞過 cmux 直接連遠端資料庫、或 ssh 進 cmux 已登記的 VM。只會輸出 deny 或不輸出。
+"""PreToolUse hook（managed settings，matcher `Bash|Monitor`，`onFailure: block`；使用者層同名 hook 已移除）：擋 agent 繞過 cmux 直接連遠端資料庫、或 ssh 進 cmux 已登記的 VM。只會輸出 deny 或不輸出。
 Mike 用 bypass 模式，ask 會被自動放行，所以這支 hook 沒有 ask：判定命中、或命中目標工具卻無法判定，一律 deny；
 其餘不輸出任何東西。被擋時 reason 指向 `cmux db query`（CMUX_HINT）或請 Mike 在提示列打 `! <原指令>` 自己執行。
+問卷核准（approval.py）：看完所有段、收齊命中才決定。只有整條指令是可選 `cd <tok> && ` 加 `ssh <已登記 VM> <args…>`、合乎
+approval.simple_command 的文法、沒有任何 `-` 開頭的 token，而且 `ssh -G <dest>` 與只讀系統設定的
+`ssh -G -F /etc/ssh/ssh_config <dest>` 相比，只有 CONFIG_DIFFERENCES_ALLOWED 內的 key 不同時（系統 ssh 設定 root 擁有、視為可信；
+其餘差異來自 agent 可寫的使用者設定），連向已登記 VM 的命中可核准（reason 最後附題目）；ProxyCommand 帶出的命中、DB 客戶端、
+scp／rsync／sftp 等其他工具、「無法確認目標主機」的命中、Undecidable 與守衛例外一律不可核准。核准路徑的任何例外都退回不附題目的
+deny。
 
 前置過濾：指令去掉引號與反斜線後用 TOOL_WORD 找 DB_CLIENTS 與 SSH_TOOLS 的字樣；沒命中就放行，不解析也不載入
 ipaddress、subprocess。
@@ -49,14 +55,14 @@ command）→ 寫 stderr、不輸出：連指令都沒有，擋下只會讓所�
 - 設定檔與環境：`source .env`／`set -a` 帶進的 PGHOST、`~/.my.cnf` 的 [client] host、`pgcli -D`／`mycli --dsn`
   的別名、mycli `--ssh-host`、Bash 工具的 shell snapshot 另外 export 的變數（hook 只看得到自己的 os.environ）、
   HOME 與 passwd 家目錄不同時 ssh 實際讀的 ~/.ssh/config。
-- 非 CLI 連線：python／node／go 程式直接開 socket 或用驅動、nc、telnet、socat、curl、GUI 工具；Monitor 等非 Bash
-  工具（matcher 只掛 Bash）。
+- 非 CLI 連線：python／node／go 程式直接開 socket 或用驅動、nc、telnet、socat、curl、GUI 工具；Bash 與 Monitor
+  以外的工具（managed matcher 只掛 `Bash|Monitor`）。
 - ssh 目的地之後的選項（`ssh host -o HostName=x`）、scp／sftp 的 `-S 程式`、rsync -e 不是 ssh、`GIT_SSH_COMMAND`、
   `git -c core.sshCommand`、ssh -G 非 0 結束時設定檔裡的 HostName、超過 MAX_DEPTH 跳的 ProxyJump 鏈。
 - VM 只比 kind=vm 的 host 字串，不做 DNS：VM 登記 IP、指令用 DNS 名且 ssh_config 沒有對應 HostName 就漏。
 - 掃描型包裝以「第一個目標工具字樣」當起點，容器名或映像名剛好叫 psql／ssh 時起點會錯（仍依其後參數判定）；
   容器內連 compose 服務名（`psql -h db`）算遠端，會被擋。
-- 超大或病態指令讓 hook 超過 settings.json 的 5 秒 timeout：hook 被殺，Claude Code 照常執行。
+- 超大或病態指令讓 hook 超過 managed drop-in 的 5 秒 timeout：hook 被殺，`onFailure: block` 擋下該次呼叫。
 - shell 語法：case 分支的 `)`、zsh 專屬語法、`<<<` here-string 餵給 shell、`(( ))` 被 bash 退回解成巢狀子殼。"""
 import json
 import os
@@ -66,12 +72,22 @@ import time
 from typing import Dict, Iterator, List, NamedTuple, Optional, Tuple
 from urllib.parse import unquote
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from approval import Denial, Outcome, settle, simple_command  # noqa: E402
+
+GUARD_NAME = "remote_access_guard"
+UNKNOWN_HOST = "無法確認目標主機"
+APPROVABLE_TOOL = "ssh"
+CONFIG_DIFFERENCES_ALLOWED = frozenset({"hostname", "user", "port", "identityfile", "identitiesonly", "serveraliveinterval",
+                                        "serveralivecountmax", "connecttimeout", "stricthostkeychecking",
+                                        "userknownhostsfile", "addkeystoagent", "usekeychain", "loglevel", "compression",
+                                        "hostkeyalias"})
 CONNECTIONS_ENV = "CMUX_CONNECTIONS_FILE"
 DEFAULT_CONNECTIONS = "~/.config/cmux/connections.json"
 SYSTEM_SSH_CONFIG = "/etc/ssh/ssh_config"
 MAX_DEPTH = 3
 SSH_TIMEOUT = 2.0
-SSH_BUDGET = 3.0  # 秒，所有 ssh -G 共用；settings.json 與 managed drop-in（bin/install-guards）的 hook timeout 都是 5 秒
+SSH_BUDGET = 3.0  # 秒，所有 ssh -G 共用；managed drop-in（bin/install-guards）的 hook timeout 是 5 秒
 MIN_SLICE = 0.2
 STDIN_VALUE = "$STDIN"
 APPEND_INPUT = ""
@@ -254,6 +270,8 @@ class Finding(NamedTuple):
     tool: str
     host: str
     detail: str
+    confirmed: bool
+    config_safe: bool
 
 
 class Short(NamedTuple):
@@ -768,9 +786,9 @@ def is_local(host):
 
 def endpoint_problem(endpoint):
     if endpoint.unknown:
-        return f"無法確認目標主機：{endpoint.unknown}"
+        return f"{UNKNOWN_HOST}：{endpoint.unknown}"
     if PLACEHOLDER.search(endpoint.host):
-        return "無法確認目標主機：主機是變數或佔位符"
+        return f"{UNKNOWN_HOST}：主機是變數或佔位符"
     return None if is_local(endpoint.host) else "非本機主機"
 
 
@@ -958,6 +976,7 @@ class Guard:
         self.cwd = cwd if isinstance(cwd, str) and os.path.isdir(cwd) else None
         self.deadline = time.monotonic() + SSH_BUDGET
         self.safe_configs = set()
+        self._settings = {}
         self._vms = None
 
     @property
@@ -967,7 +986,7 @@ class Guard:
         return self._vms
 
     def inspect(self):
-        return self.inspect_text(self.command, MAX_DEPTH + 1, initial_env())
+        yield from self.inspect_text(self.command, MAX_DEPTH + 1, initial_env())
 
     def inspect_text(self, text, depth, env):
         if depth <= 0:
@@ -976,92 +995,85 @@ class Guard:
             tokens = Lexer(text).tokens()
         except ShellSyntaxError as exc:
             raise Undecidable(f"無法解析指令：{exc}")
-        return self.inspect_tokens(tokens, depth, dict(env))
+        yield from self.inspect_tokens(tokens, depth, dict(env))
 
     def inspect_tokens(self, tokens, depth, env):
         for segment in segments(tokens):
             for word in segment.words + segment.redirects:
                 for substitution in word.substitutions:
-                    finding = self.inspect_tokens(substitution, depth, dict(env))
-                    if finding:
-                        return finding
-            finding = self.inspect_segment(segment, env, depth)
-            if finding:
-                return finding
-        return None
+                    yield from self.inspect_tokens(substitution, depth, dict(env))
+            yield from self.inspect_segment(segment, env, depth)
 
     def inspect_segment(self, segment, env, depth):
         words = [word.text for word in segment.words]
         if not words:
-            return None
+            return
         if words[0] in ENV_BUILTINS or all(ASSIGNMENT.match(word) for word in words):
             record_exports(words, env)
-            return None
+            return
         if words[0] == "unset":
             for word in words[1:]:
                 env.pop(word, None)
-            return None
+            return
         heredoc = next((word.heredoc for word in segment.redirects if word.heredoc is not None), None)
-        return self.inspect_command(words, env, depth, heredoc)
+        yield from self.inspect_command(words, env, depth, heredoc)
 
     def inspect_command(self, words, env, depth, heredoc=None):
         launch = find_command(words, env)
         if launch is None:
-            return None
+            return
         if launch.name in SHELLS:
             script = shell_script(launch.args)
             script = heredoc if script is None else script
-            return None if script is None else self.inspect_text(script, depth - 1, launch.env)
-        if launch.name == "eval":
-            return self.inspect_text(" ".join(launch.args), depth - 1, launch.env)
-        if launch.name == "watch":
+            if script is not None:
+                yield from self.inspect_text(script, depth - 1, launch.env)
+        elif launch.name == "eval":
+            yield from self.inspect_text(" ".join(launch.args), depth - 1, launch.env)
+        elif launch.name == "watch":
             exec_mode, command = watch_command(launch.args)
             if exec_mode:
-                return self.inspect_command(command, launch.env, depth)
-            return self.inspect_text(" ".join(command), depth - 1, launch.env) if command else None
-        if launch.name == "parallel":
+                yield from self.inspect_command(command, launch.env, depth)
+            elif command:
+                yield from self.inspect_text(" ".join(command), depth - 1, launch.env)
+        elif launch.name == "parallel":
             for script in parallel_scripts(launch.args):
-                finding = self.inspect_text(script, depth - 1, launch.env)
-                if finding:
-                    return finding
-            return None
-        if launch.name in DB_CLIENTS:
-            return self.db_finding(launch)
-        return self.ssh_finding(launch, depth)
+                yield from self.inspect_text(script, depth - 1, launch.env)
+        elif launch.name in DB_CLIENTS:
+            yield from self.db_findings(launch)
+        else:
+            yield from self.ssh_findings(launch, depth)
 
-    def db_finding(self, launch):
+    def db_findings(self, launch):
         for endpoint in db_endpoints(DB_CLIENTS[launch.name], launch.args, launch.env):
             problem = endpoint_problem(endpoint)
             if problem:
-                return Finding(launch.name, endpoint.host or "（未指定）", problem)
-        return None
+                yield Finding(launch.name, endpoint.host or "（未指定）", problem, False, False)
 
-    def ssh_finding(self, launch, depth):
+    def ssh_findings(self, launch, depth):
         targets = ssh_targets(launch.name, launch.args)
         if not targets or not self.vms:
-            return None
+            return
         for target in targets:
-            finding = self.check_target(launch.name, target, depth, launch.env)
-            if finding:
-                return finding
-        return None
+            yield from self.check_target(launch.name, target, depth, launch.env)
 
     def check_target(self, tool, target, depth, env):
         if not target.host or PLACEHOLDER.search(target.host):
-            return Finding(tool, target.host or "（未指定）", "無法確認目標主機：主機是變數、佔位符或來自 stdin")
+            yield Finding(tool, target.host or "（未指定）", f"{UNKNOWN_HOST}：主機是變數、佔位符或來自 stdin", False,
+                          False)
+            return
         proxies = []
         hosts = [target.host]
+        config_safe = False
         if target.via_ssh:
             hosts += self.resolve(target.dest, target.ssh_args, MAX_DEPTH, proxies)
+            config_safe = self.adds_only_allowed_settings(target.ssh_args, target.dest)
         for host in hosts:
             name = self.vms.get(normalize_host(host))
             if name is not None:
-                return Finding(tool, host, f"已登記 VM「{name}」")
+                yield Finding(tool, host, f"已登記 VM「{name}」", True, config_safe)
         for command in proxies:
-            finding = self.inspect_text(command, depth - 1, env)
-            if finding:
-                return finding
-        return None
+            for finding in self.inspect_text(command, depth - 1, env):
+                yield finding._replace(config_safe=False)
 
     def resolve(self, dest, ssh_args, hops, proxies):
         config = self.ssh_config(ssh_args, dest)
@@ -1096,7 +1108,24 @@ class Guard:
             scan_ssh_config(path, required, user_config, 1)
         self.safe_configs.add(files)
 
+    def adds_only_allowed_settings(self, ssh_args, dest):
+        configured = self.ssh_settings(tuple(ssh_args), dest)
+        baseline = self.ssh_settings((*ssh_args, "-F", SYSTEM_SSH_CONFIG), dest)
+        if configured is None or baseline is None:
+            return False
+        changed = {key for key in configured.keys() | baseline.keys() if configured.get(key) != baseline.get(key)}
+        return changed <= CONFIG_DIFFERENCES_ALLOWED
+
     def ssh_config(self, ssh_args, dest):
+        settings = self.ssh_settings(tuple(ssh_args), dest)
+        return None if settings is None else {key: values[0] for key, values in settings.items()}
+
+    def ssh_settings(self, ssh_args, dest):
+        if (ssh_args, dest) not in self._settings:
+            self._settings[(ssh_args, dest)] = self.read_ssh_settings(ssh_args, dest)
+        return self._settings[(ssh_args, dest)]
+
+    def read_ssh_settings(self, ssh_args, dest):
         import subprocess
 
         if dest.startswith("-"):
@@ -1114,11 +1143,11 @@ class Guard:
             return None
         if result.returncode != 0:
             return None
-        config = {}
+        settings = {}
         for line in result.stdout.splitlines():
             key, _, value = line.partition(" ")
-            config.setdefault(key.lower(), value)
-        return config
+            settings[key.lower()] = settings.get(key.lower(), ()) + (value,)
+        return settings
 
 
 def mentioned_tools(command):
@@ -1152,6 +1181,38 @@ def deny(reason):
     sys.exit(0)
 
 
+def plain_ssh(command):
+    words = simple_command(command)
+    return bool(words) and words[0] == APPROVABLE_TOOL and not any(word.startswith("-") for word in words)
+
+
+def finding_approvable(finding, plain):
+    return plain and finding.tool == APPROVABLE_TOOL and finding.confirmed and finding.config_safe
+
+
+def inspection_denials(command, cwd, tools):
+    guard, findings, failures = Guard(command, cwd), [], []
+    try:
+        for finding in guard.inspect():
+            findings.append(finding)
+    except Undecidable as exc:
+        failures.append(Denial(undecidable_reason(str(exc), tools, command), False))
+    except Exception as exc:
+        print(f"remote_access_guard 例外：{type(exc).__name__}: {exc}", file=sys.stderr)
+        failures.append(Denial(undecidable_reason(f"守衛例外 {type(exc).__name__}", tools, command), False))
+    plain = plain_ssh(command)
+    return [Denial(finding_reason(finding, command), finding_approvable(finding, plain)) for finding in findings] + failures
+
+
+def conclude(payload, denials):
+    try:
+        outcome = settle(payload, GUARD_NAME, denials)
+    except Exception:
+        outcome = Outcome(False, denials[0].reason)
+    if not outcome.approved:
+        deny(outcome.reason)
+
+
 def main():
     payload = json.load(sys.stdin)
     command = payload["tool_input"]["command"]
@@ -1160,15 +1221,9 @@ def main():
     tools = mentioned_tools(command)
     if not tools:
         return
-    try:
-        finding = Guard(command, payload.get("cwd")).inspect()
-    except Undecidable as exc:
-        deny(undecidable_reason(str(exc), tools, command))
-    except Exception as exc:
-        print(f"remote_access_guard 例外：{type(exc).__name__}: {exc}", file=sys.stderr)
-        deny(undecidable_reason(f"守衛例外 {type(exc).__name__}", tools, command))
-    if finding:
-        deny(finding_reason(finding, command))
+    denials = inspection_denials(command, payload.get("cwd"), tools)
+    if denials:
+        conclude(payload, denials)
 
 
 if __name__ == "__main__":

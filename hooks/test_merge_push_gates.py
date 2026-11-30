@@ -437,6 +437,7 @@ class PushPlanGate(GateCase):
         os.makedirs(os.path.join(tree, "bin"))
         guard = shutil.copy(GUARD, os.path.join(tree, "hooks"))
         shutil.copy(FILE_GUARD, os.path.join(tree, "hooks"))
+        shutil.copy(os.path.join(ROOT, "hooks", "approval.py"), os.path.join(tree, "hooks"))
         shutil.copy(PUSH_PLAN, os.path.join(tree, "bin"))
         with open(os.path.join(tree, "bin", "gate-evidence"), "w") as f:
             f.write(script)

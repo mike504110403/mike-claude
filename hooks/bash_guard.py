@@ -8,6 +8,17 @@ deny reason 一律由 file_guard.deny_reason 產生並跳脫控制字元：第�
 或 `請大腦先…`（push 證據未齊時）。依賴工作目錄的指令前面補 `cd <cwd> && `，以 `cd /絕對路徑` 開頭的不補。
 hook 例外、壞 payload、逾 TIME_LIMIT 秒 → deny 附 file_guard.RESCUE。
 
+問卷核准（流程與核對規則見 approval.py）：下列 deny 類別全部跑完、收齊命中後才決定。命中全部可核准時，reason 最後附核准題目
+（含每個 deny 標題與寫入目標的 realpath），對話紀錄裡有 Mike 親答的有效核准就不再 deny，其後的 ask 照舊；任一命中不可核准就照
+第一個 deny 原文、不附題目。整條指令不合 approval.simple_command 的文法（可選 `cd <tok> && ` 加一段只由安全字元組成、
+不以賦值或 env 開頭的簡單指令），或解析後任何段帶賦值、任何 token 的 basename 是 FORWARDERS 的包裝指令，一律不可核准。可核准：gate-evidence waive、主 checkout 的 merge（限整條指令就是單獨一段 `[cd X &&] git [-C X] merge …`，git 與 merge
+之間不得有 `-C` 以外的全域選項，且合併閘門證據齊）、
+push 證據齊且組得出快照 push 指令、migration（核准不綁定 migration 檔內容）。不可核准：主 checkout 其他子命令（含 alias 與未知名稱）、
+硬擋、超長、Bash 寫入受保護路徑（題目看不到寫入內容）、寫入對話紀錄、合併閘門缺紀錄、寫入目標判不出（變數、glob、inline 程式）、
+例外與逾時。
+寫入對話紀錄（~/.claude/projects 下的 .jsonl，核准的來源）與第 5 類同形判定（TRANSCRIPT_WRITES），第二行固定為
+file_guard.TRANSCRIPT_NEXT_STEP。
+
 解析：main 開頭解析一次（Parsed）。先依引號狀態去掉 `#` 註解，再以 shlex 切 token，以 `;`、`&&`、`|`、換行、括號
 切段並逐段追 `cd`／`pushd`（`popd`、`cd -`、含變數 → 工作目錄無法判定）。段首的 shell 保留字（RESERVED_HEADS）、賦值
 與轉交指令（FORWARDERS：sudo、env、timeout、xargs、ssh 等，以及 npx、pnpm／yarn／npm exec、bun／deno run、uv／poetry
@@ -91,13 +102,15 @@ import signal
 import subprocess
 import sys
 import time
-from typing import NamedTuple, Optional
+from typing import Callable, NamedTuple, Optional
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
-    from file_guard import (CLAUDE_HOME, PROTECTED_DENIAL, PROTECTED_NAMES, RESCUE, RESCUE_COMMAND, deny_reason,
-                            mike_runs, one_line, printable, protected_kind, protected_roots, respond, same_location,
-                            textually_under, under_root)
+    from file_guard import (CLAUDE_HOME, PROTECTED_DENIAL, PROTECTED_NAMES, RESCUE, RESCUE_COMMAND, TRANSCRIPT_DENIAL,
+                            TRANSCRIPT_NEXT_STEP, TRANSCRIPT_SUFFIX, TRANSCRIPTS_ROOT, ProtectedRoot, deny_reason,
+                            mike_runs, protected_kind, protected_roots, respond, same_location, textually_under,
+                            under_root, writes_transcript)
+    from approval import Denial, one_line, printable, settle, simple_command
 except Exception as import_error:
     print(json.dumps({"hookSpecificOutput": {
         "hookEventName": "PreToolUse", "permissionDecision": "deny",
@@ -203,6 +216,10 @@ CLAUDE_ROOT_TEXT = re.compile(r"\.claude/*\.?(?=$|[\s\"';&|)`\\])")
 PROTECTED_RELATIVE = re.compile(rf"(?<![\w./~$-])(?:{NAMES_RE})(?:/|(?![\w.-]))", re.IGNORECASE)
 PROTECTED_COMPONENT = re.compile(rf"(?:^|/)(?:{NAMES_RE})(?:/|$)", re.IGNORECASE)
 PROTECTED_WORD = re.compile(rf"(?<![\w.-])(?:{NAMES_RE})(?![\w-])", re.IGNORECASE)
+TRANSCRIPT_TEXT = re.compile(r"\.claude/+projects(?![\w.-])", re.IGNORECASE)
+PROJECTS_WORD = re.compile(r"(?<![\w.-])projects(?![\w-])", re.IGNORECASE)
+PROJECTS_COMPONENT = re.compile(r"(?:^|/)projects(?:/|$)", re.IGNORECASE)
+GUARD_NAME = "bash_guard"
 TOO_LONG_KEYWORDS = re.compile(r"\.claude|waive|migrat|alembic|flyway|goose|supabase|psql|mysql|mariadb", re.IGNORECASE)
 HEREDOC = re.compile(r"(?<!<)<<(?!<)(-?)\s*(['\"]?)([A-Za-z_][\w.-]*)\2")
 ASSIGNMENT = re.compile(r"[A-Za-z_]\w*=.*", re.DOTALL)
@@ -782,6 +799,7 @@ class PushVerdict(NamedTuple):
     status: Evidence
     next_step: str
     lines: list
+    approvable: bool = False
 
 
 def main_checkout_of(repo, budget):
@@ -831,7 +849,7 @@ def push_gate(parsed, budget=None):
     if status is Evidence.COMPLETE:
         command = snapshot_push_command(target.repo, target.remote, target.pairs, budget)
         if command:
-            return PushVerdict(status, mike_runs(command), lines)
+            return PushVerdict(status, mike_runs(command), lines, True)
     if plan.blocked_by is Finding.CHANGED:
         return PushVerdict(status, REPORT_DIFF_FIRST, lines)
     if status is Evidence.COMPLETE or plan.blocked_by or plan.unknown:
@@ -1642,17 +1660,15 @@ class Violation(NamedTuple):
 
 
 def literal_main_checkout(text, parsed):
-    word = next((m.group(1) for m in GIT_SUBCOMMAND_TEXT.finditer(text)
-                 if m.group(1) not in MAIN_CHECKOUT_ALLOWED and m.group(1) != "push"), None)
-    if word and may_be_main_checkout(parsed.heredocs.scan, parsed.cwd):
-        return Violation(GitCall(word, [], [], True, [], False), Breach.SUBCOMMAND, None)
-    return None
+    if not may_be_main_checkout(parsed.heredocs.scan, parsed.cwd):
+        return []
+    words = [m.group(1) for m in GIT_SUBCOMMAND_TEXT.finditer(text)
+             if m.group(1) not in MAIN_CHECKOUT_ALLOWED and m.group(1) != "push"]
+    return [Violation(GitCall(word, [], [], True, [], False), Breach.SUBCOMMAND, None) for word in words]
 
 
-def main_checkout_violation(parsed, budget):
-    literal = next(filter(None, (literal_main_checkout(text, parsed) for text in parsed.opaque)), None)
-    if literal:
-        return literal
+def main_checkout_violations(parsed, budget):
+    violations = [violation for text in parsed.opaque for violation in literal_main_checkout(text, parsed)]
     for segment in parsed.segments:
         call = git_call(segment)
         if call is None or PUSH_SUBCOMMAND.fullmatch(call.subcommand):
@@ -1662,17 +1678,28 @@ def main_checkout_violation(parsed, budget):
             continue
         unresolved_main = call.unresolved and may_be_main_checkout(parsed.heredocs.scan, parsed.cwd)
         if unresolved_main or any(in_main_checkout(repo, budget) for repo in call.repos):
-            return Violation(call, breach, segment)
-    return None
+            violations.append(Violation(call, breach, segment))
+    return violations
 
 
-def main_checkout_details(violation, budget):
+def only_directory_option(segment):
+    """原始 token 白名單：git 與 merge 之間只能沒有選項，或恰好一個 `-C <tok>`。"""
+    words = segment.words
+    global_options = words[1:words.index("merge")] if "merge" in words else None
+    return global_options == [] or (global_options is not None and len(global_options) == 2 and global_options[0] == "-C")
+
+
+def main_checkout_denial(parsed, violation, sole_merge, budget):
     call = violation.call
+    reason = [MAIN_CHECKOUT_HEADLINE.format(CLAUDE_HOME, call.subcommand, violation.breach.value),
+              *handoff(parsed, violation.segment)]
     if call.subcommand != "merge":
-        return []
+        return Denial(deny_reason(*reason), False)
     verdict = merge_verdict_of(lambda: merge_request(single_repo(call), call.args),
                                MergeVerdict(Evidence.UNDECIDED, "非單純形式的 merge，未查 verify-run 紀錄"), budget)
-    return [f"合併閘門：{verdict.status.value}（{verdict.detail}）"]
+    approvable = verdict.status is Evidence.COMPLETE and sole_merge is not None and violation.segment is sole_merge and \
+        only_directory_option(violation.segment)
+    return Denial(deny_reason(*reason, f"合併閘門：{verdict.status.value}（{verdict.detail}）"), approvable)
 
 
 def option_value(args, short, long=None):
@@ -1924,10 +1951,10 @@ def component_matches(pattern, name):
     return fnmatch.fnmatchcase(name.casefold(), pattern.casefold())
 
 
-def pattern_kind(pattern, tree):
+def pattern_kind(pattern, tree, roots):
     """glob 不展開：逐層比對受保護根；pattern 比根短時（上層）只對整棵目錄的寫入算。"""
     parts = os.path.normpath(pattern).split("/")
-    for root in protected_roots():
+    for root in roots:
         for path in {root.path, os.path.realpath(root.path)}:
             names = path.split("/")
             reaches = len(parts) >= len(names) or tree
@@ -1942,8 +1969,22 @@ def target_kind(target, segment, parsed):
         unresolved = PROTECTED_COMPONENT.search(target.word) and may_be_main_checkout(parsed.cmd, parsed.cwd)
         return PROTECTED_DENIAL if unresolved else None
     if glob.has_magic(path):
-        return pattern_kind(path, target.tree)
+        return pattern_kind(path, target.tree, protected_roots())
     return protected_kind(path, target.tree)
+
+
+def transcript_kind(target, segment, parsed):
+    path = resolve_word(target.word, target.base or segment.cwd)
+    if path is None:
+        named = target.word.casefold().endswith(TRANSCRIPT_SUFFIX) or PROJECTS_COMPONENT.search(target.word)
+        return TRANSCRIPT_DENIAL if named and may_be_main_checkout(parsed.cmd, parsed.cwd) else None
+    if glob.has_magic(path):
+        return pattern_kind(path, target.tree, [ProtectedRoot(TRANSCRIPTS_ROOT, TRANSCRIPT_DENIAL)])
+    return TRANSCRIPT_DENIAL if writes_transcript(path, target.tree) else None
+
+
+def in_transcripts(cwd):
+    return bool(cwd) and under_root(cwd, TRANSCRIPTS_ROOT)
 
 
 def mentions_protected(text, cwd):
@@ -1951,8 +1992,23 @@ def mentions_protected(text, cwd):
         bool(protected_kind(os.path.join(cwd, "x"))) or (is_claude_home(cwd) and bool(PROTECTED_RELATIVE.search(text)))))
 
 
+def protected_text(text, cwd):
+    return mentions_protected(text, cwd) or bool(CLAUDE_ROOT_TEXT.search(text))
+
+
 def refers_protected(code, cwd):
     return mentions_protected(code, cwd) or (".claude" in code.casefold() and bool(PROTECTED_WORD.search(code)))
+
+
+def transcript_text(text, cwd):
+    return bool(TRANSCRIPT_TEXT.search(text) or CLAUDE_ROOT_TEXT.search(text)) or \
+        (in_transcripts(cwd) and TRANSCRIPT_SUFFIX in text.casefold())
+
+
+def refers_transcripts(code, cwd):
+    folded = code.casefold()
+    return bool(TRANSCRIPT_TEXT.search(code)) or (".claude" in folded and bool(PROJECTS_WORD.search(code))) or \
+        (in_transcripts(cwd) and TRANSCRIPT_SUFFIX in folded)
 
 
 def interpreter_name(word):
@@ -1974,27 +2030,37 @@ def awk_program(segment):
     return found[0] if found else None
 
 
-def writes_in_code(code, cwd):
-    return refers_protected(code, cwd) and bool(WRITE_IN_CODE.search(code))
+def writes_in_code(code, cwd, refers):
+    return refers(code, cwd) and bool(WRITE_IN_CODE.search(code))
 
 
-def writes_in_awk(program, cwd):
-    return program is not None and refers_protected(program, cwd) and bool(AWK_WRITE.search(program))
+def writes_in_awk(program, cwd, refers):
+    return program is not None and refers(program, cwd) and bool(AWK_WRITE.search(program))
 
 
-def protected_write(parsed):
-    if any((mentions_protected(text, parsed.cwd) or CLAUDE_ROOT_TEXT.search(text)) and WRITE_SHAPE.search(text)
-           for text in parsed.opaque):
-        return Hit(PROTECTED_DENIAL, None)
+class WriteRule(NamedTuple):
+    headline: str
+    opaque: Callable[[str, Optional[str]], bool]
+    target: Callable[[Target, Segment, Parsed], Optional[str]]
+    refers: Callable[[str, Optional[str]], bool]
+
+
+PROTECTED_WRITES = WriteRule(PROTECTED_DENIAL, protected_text, target_kind, refers_protected)
+TRANSCRIPT_WRITES = WriteRule(TRANSCRIPT_DENIAL, transcript_text, transcript_kind, refers_transcripts)
+
+
+def write_hit(parsed, rule):
+    if any(rule.opaque(text, parsed.cwd) and WRITE_SHAPE.search(text) for text in parsed.opaque):
+        return Hit(rule.headline, None)
     for segment in parsed.segments:
-        kind = next((k for k in (target_kind(t, segment, parsed) for t in write_targets(segment)) if k), None)
+        kind = next((k for k in (rule.target(t, segment, parsed) for t in write_targets(segment)) if k), None)
         if kind:
             return Hit(kind, segment)
-        if any(writes_in_code(code, segment.cwd) for code in inline_code(segment)) or \
-                writes_in_awk(awk_program(segment), segment.cwd):
-            return Hit(PROTECTED_DENIAL, segment)
+        if any(writes_in_code(code, segment.cwd, rule.refers) for code in inline_code(segment)) or \
+                writes_in_awk(awk_program(segment), segment.cwd, rule.refers):
+            return Hit(rule.headline, segment)
     fed_code = [doc.body for doc in parsed.heredocs.fed if interpreter_name(doc.receiver)]
-    return Hit(PROTECTED_DENIAL, None) if any(writes_in_code(code, parsed.cwd) for code in fed_code) else None
+    return Hit(rule.headline, None) if any(writes_in_code(code, parsed.cwd, rule.refers) for code in fed_code) else None
 
 
 def segment_text(segment):
@@ -2163,6 +2229,72 @@ def too_long_keyword(cmd, cwd):
     return found.group(0) if found else None
 
 
+def hit_denial(parsed, hit, approvable):
+    return Denial(deny_reason(hit.headline, *handoff(parsed, hit.segment)), approvable)
+
+
+def gate_denials(parsed, readonly, violations, sole_merge, budget):
+    hit = waive_hit(parsed)
+    denials = [hit_denial(parsed, hit, True)] if hit else []
+    denials += [main_checkout_denial(parsed, violation, sole_merge, budget) for violation in violations]
+    if executes_push(parsed):
+        verdict = push_gate(parsed, budget)
+        reason = deny_reason(PUSH_HEADLINE.format(verdict.status.value), verdict.next_step, *verdict.lines)
+        denials.append(Denial(reason, verdict.approvable))
+    if readonly:
+        return denials
+    protected, transcript, migration = (write_hit(parsed, PROTECTED_WRITES), write_hit(parsed, TRANSCRIPT_WRITES),
+                                        migration_hit(parsed))
+    denials += [hit_denial(parsed, protected, False)] if protected else []
+    denials += [Denial(deny_reason(transcript.headline, TRANSCRIPT_NEXT_STEP), False)] if transcript else []
+    denials += [hit_denial(parsed, migration, True)] if migration else []
+    return denials
+
+
+def sole_merge_segment(parsed):
+    return parsed.top[-1] if leading_cd_then(parsed, "merge") else None
+
+
+def main_checkout_judged(sole_merge, violations):
+    return sole_merge is not None and any(violation.segment is sole_merge for violation in violations)
+
+
+def code_may_write(parsed):
+    fed_code = [doc.body for doc in parsed.heredocs.fed if interpreter_name(doc.receiver)]
+    inline = [code for segment in parsed.segments for code in inline_code(segment)]
+    awk = [program for program in map(awk_program, parsed.segments) if program is not None]
+    return any(WRITE_SHAPE.search(text) for text in parsed.opaque) or \
+        any(WRITE_IN_CODE.search(code) for code in fed_code + inline) or any(AWK_WRITE.search(p) for p in awk)
+
+
+class WriteRealpaths(NamedTuple):
+    paths: list
+    determinable: bool
+
+
+def write_realpaths(parsed):
+    paths = [resolve_word(target.word, target.base or segment.cwd) for segment in parsed.segments
+             for target in write_targets(segment)]
+    if code_may_write(parsed) or any(path is None or glob.has_magic(path) for path in paths):
+        return WriteRealpaths([], False)
+    return WriteRealpaths(sorted({os.path.realpath(path) for path in paths}), True)
+
+
+def assigns_or_wraps(parsed):
+    words = simple_command(parsed.cmd) or []
+    return any(segment.assigns for segment in parsed.segments) or \
+        any(os.path.basename(word) in FORWARDERS for word in words)
+
+
+def conclude(payload, denials, parsed):
+    targets = write_realpaths(parsed)
+    if not targets.determinable or assigns_or_wraps(parsed):
+        denials = [denial._replace(approvable=False) for denial in denials]
+    outcome = settle(payload, GUARD_NAME, denials, targets.paths)
+    if not outcome.approved:
+        decide("deny", outcome.reason)
+
+
 def main():
     signal.signal(signal.SIGALRM, on_timeout)
     signal.setitimer(signal.ITIMER_REAL, TIME_LIMIT)
@@ -2210,23 +2342,16 @@ def main():
 
     budget = Budget(GATE_BUDGET)
     parsed = None if too_long else parse(cmd, cwd)
-    if parsed:
-        hit = waive_hit(parsed)
-        if hit:
-            deny(hit.headline, *handoff(parsed, hit.segment))
-        violation = main_checkout_violation(parsed, budget)
-        if violation:
-            deny(MAIN_CHECKOUT_HEADLINE.format(CLAUDE_HOME, violation.call.subcommand, violation.breach.value),
-                 *handoff(parsed, violation.segment), *main_checkout_details(violation, budget))
-        if executes_push(parsed):
-            verdict = push_gate(parsed, budget)
-            deny(PUSH_HEADLINE.format(verdict.status.value), verdict.next_step, *verdict.lines)
-
     readonly = simple_readonly(cmd)
-    if parsed and not readonly:
-        hit = protected_write(parsed) or migration_hit(parsed)
-        if hit:
-            deny(hit.headline, *handoff(parsed, hit.segment))
+    sole_merge = sole_merge_segment(parsed) if parsed else None
+    violations = main_checkout_violations(parsed, budget) if parsed else []
+    denials = gate_denials(parsed, readonly, violations, sole_merge, budget) if parsed else []
+    judged = main_checkout_judged(sole_merge, violations)
+    merge_decision = merge_gate(parsed, budget) if parsed and not judged else None
+    if denials:
+        if merge_decision and merge_decision.decision == "deny":
+            denials.append(Denial(merge_decision.reason, False))
+        conclude(data, denials, parsed)
 
     # 強制詢問：覆蓋工作區未 commit 改動（退件教訓：曾洗掉工人未 commit 的修正）
     if re.search(r"\bgit\s+checkout\s+--\s", cmd):
@@ -2234,7 +2359,6 @@ def main():
     if re.search(r"\bgit\s+restore\b", cmd) and not re.search(r"--staged\b", cmd):
         decide("ask", "警示：git restore 會覆蓋未 commit 改動。確定要丟棄？")
 
-    merge_decision = merge_gate(parsed, budget) if parsed else None
     if merge_decision:
         decide(*merge_decision)
     if not too_long and (re.search(r"\bgit\s+push\b", cmd) or re.search(PUSH_RE, cmd)):

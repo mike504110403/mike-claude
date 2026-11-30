@@ -7,12 +7,16 @@ import subprocess
 import sys
 import tempfile
 
+from approval_fixture import CLT_PYTHON, append_approval, approve_captured, approve_offered, hook_decision, offered_question
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 GUARD = os.path.join(HERE, "file_guard.py")
 FAILS = 0
 CHECKS_REASON = "寫入 checks 設定＝新增自動執行入口"
 PROTECTED_REASON = "寫入受保護路徑"
 RESCUE = "! git -C ~/.claude revert <hash>"
+TRANSCRIPT_REASON = "寫入對話紀錄"
+TRANSCRIPT_NEXT_STEP = "對話紀錄不應被寫入；請大腦改寫其他路徑"
 MASTER_SWITCH = ('/usr/bin/sudo /bin/rm "/Library/Application Support/ClaudeCode/managed-settings.d/50-mike-guards.json"; '
                  '/usr/bin/sudo -k')
 ROOT_RESCUE_MARKERS = (MASTER_SWITCH, "請 Mike 在終端機（cmux 另開 terminal pane 或 Terminal.app）", "重開 session",
@@ -44,6 +48,85 @@ def decision(proc):
 def payload(tool, path):
     key = "notebook_path" if tool == "NotebookEdit" else "file_path"
     return {"tool_name": tool, "tool_input": {key: path}}
+
+
+def file_payload(home, tool, path, **fields):
+    key = "notebook_path" if tool == "NotebookEdit" else "file_path"
+    return {"tool_name": tool, "cwd": home, "transcript_path": os.path.join(home, "t.jsonl"),
+            "tool_input": {key: path, **fields}}
+
+
+def approval_cases(home):
+    env = {k: v for k, v in os.environ.items() if k != "WRITE_CHECKS_DIR"}
+    env.update(HOME=home)
+    claude = os.path.join(home, ".claude")
+    hooks_file = os.path.join(claude, "hooks", "x.py")
+    transcript = os.path.join(claude, "projects", "p", "abc.jsonl")
+
+    def guard(payload):
+        return hook_decision(GUARD, payload, env)
+
+    edit = file_payload(home, "Edit", hooks_file, old_string="a = 1\n", new_string="a = 2\n", replace_all=False)
+    verdict, reason = guard(edit)
+    question = offered_question(reason) or ""
+    check(verdict == "deny" and PROTECTED_REASON in reason.split("\n")[0] and "old_string：\n  a = 1" in question
+          and "new_string：\n  a = 2" in question and "replace_all=false" in question
+          and f"擋下原因：{reason.split(chr(10))[0]}" in question and f"寫入目標：{os.path.realpath(hooks_file)}" in question,
+          f"Edit 寫 ~/.claude/hooks/x.py → deny 附題目（擋下原因、寫入目標、old/new）（got {verdict}, {reason!r}）")
+    check(approve_offered(GUARD, edit, env) == ("allow", ""), "Edit 核准後 allow")
+    check(guard(edit)[0] == "deny", "同一份核准第二次 → deny")
+    approve_captured(GUARD, edit, env)
+    check(guard(dict(edit, tool_input=dict(edit["tool_input"], replace_all=True)))[0] == "deny",
+          "只改不顯示在內容裡的欄位（replace_all）→ deny")
+
+    notebook = file_payload(home, "NotebookEdit", os.path.join(claude, "hooks", "n.ipynb"), new_source="print(1)",
+                            cell_id="c1")
+    check(approve_offered(GUARD, notebook, env) == ("allow", ""), "NotebookEdit 寫受保護路徑 → 可核准，核准後 allow")
+    checks_write = file_payload(home, "Write", os.path.join(claude, "checks", "k", "verify.json"), content="{}")
+    check(approve_offered(GUARD, checks_write, env) == ("allow", ""), "寫 checks（CHECKS_DENIAL）→ 可核准，核准後 allow")
+
+    for payload, label in (
+            (file_payload(home, "Write", transcript, content="{}\n"), "Write 寫 projects 下的 abc.jsonl"),
+            (file_payload(home, "Edit", transcript, old_string="a", new_string="b"), "Edit 寫 .jsonl"),
+            (file_payload(home, "NotebookEdit", os.path.join(claude, "projects", "x.JSONL"), new_source="x"),
+             "NotebookEdit 寫 .JSONL"),
+            (file_payload(home, "MultiEdit", transcript, edits=[]), "MultiEdit 寫 .jsonl")):
+        approve_captured(GUARD, payload, env)
+        verdict, reason = guard(payload)
+        check(verdict == "deny" and TRANSCRIPT_REASON in reason and offered_question(reason) is None
+              and (payload["tool_name"] == "MultiEdit" or reason.split("\n")[1:] == [TRANSCRIPT_NEXT_STEP]),
+              f"{label} 附有效核准 → 仍 deny 且不附題目（got {verdict}, {reason!r}）")
+    multi = file_payload(home, "MultiEdit", hooks_file, edits=[{"old_string": "a", "new_string": "b"}])
+    verdict, reason = guard(multi)
+    check(verdict == "deny" and offered_question(reason) is None, f"MultiEdit 一律不可核准（got {reason!r}）")
+
+    os.makedirs(os.path.join(claude, "projects", "p"), exist_ok=True)
+    with open(transcript, "w") as f:
+        f.write("{}\n")
+    link = os.path.join(home, "innocent.txt")
+    os.symlink(transcript, link)
+    verdict, reason = guard(file_payload(home, "Write", link, content="x"))
+    check(verdict == "deny" and TRANSCRIPT_REASON in reason, f"經 symlink 寫 .jsonl → deny（got {verdict}, {reason!r}）")
+    state_file, settings = os.path.join(claude, "state", "notes.txt"), os.path.join(claude, "settings.json")
+    innocent = os.path.join(home, "notes.txt")
+    os.symlink(state_file, innocent)
+    retarget = file_payload(home, "Write", innocent, content="會議筆記\n")
+    verdict, reason = guard(retarget)
+    question = offered_question(reason) or ""
+    check(f"寫入目標：{os.path.realpath(state_file)}" in question, f"題目列出 symlink 實際目標（got {question!r}）")
+    append_approval(retarget["transcript_path"], question)
+    os.remove(innocent)
+    os.symlink(settings, innocent)
+    check(guard(retarget)[0] == "deny", "核准後改 symlink 指向 settings.json → deny")
+    for path in (os.path.join(claude, "projects", "p", "memory", "a.md"), "~/.claude/projects/p/memory/MEMORY.md"):
+        check(guard(file_payload(home, "Write", path, content="x")) == ("allow", ""), f"Write 寫 memory 下的 .md 不被擋：{path}")
+
+    flags = ("-I", "-S", "-B")
+    check(hook_decision(GUARD, file_payload(home, "Write", os.path.join(home, "plain.txt"), content="x"), env, CLT_PYTHON,
+                        flags) == ("allow", ""), "CLT python -I -S -B 跑 file_guard：一般檔 → allow")
+    unapproved = file_payload(home, "Write", hooks_file, content="x")
+    check(hook_decision(GUARD, unapproved, env, CLT_PYTHON, flags)[0] == "deny",
+          "CLT python -I -S -B 跑 file_guard：受保護路徑 → 合法 JSON deny")
 
 
 def main():
@@ -150,6 +233,8 @@ def main():
             check(verdict == "deny" and RESCUE in reason and all(m in reason for m in ROOT_RESCUE_MARKERS) and "! /usr/bin/sudo" not in reason
                   and reason.split("\n")[1] == "請 Mike 在輸入框執行：! git -C ~/.claude log -3",
                   f"壞 payload {bad!r} 轉 deny，第二行是 Mike 執行指令並附救援指令（got {verdict}, {reason!r}）")
+
+        approval_cases(home)
 
     if FAILS:
         print(f"{FAILS} FAILED")

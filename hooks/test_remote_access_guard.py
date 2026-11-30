@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """remote_access_guard 探針：餵已知 payload 驗證判定。connections.json 用暫存檔；HOME 指到暫存目錄，hook 依 HOME 掃
 ~/.ssh/config，PATH 上的假 ssh 只接受 -G 並強制加 -F $HOME/.ssh/config（ssh 本身看 passwd 家目錄、不看 HOME）。"""
+import contextlib
+import importlib.util
 import json
 import os
 import shlex
@@ -10,7 +12,11 @@ import sys
 import tempfile
 import time
 
+from approval_fixture import (CLT_PYTHON, append_approval, approve_captured, approve_offered, hook_decision,
+                              offered_question, run_in_process)
+
 GUARD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "remote_access_guard.py")
+BASH_GUARD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bash_guard.py")
 HOST_ENV = ("PGHOST", "PGHOSTADDR", "PGSERVICE", "MYSQL_HOST")
 CMUX_HINT = "cmux-debug-cli.sh db query"
 UNKNOWN = "無法確認目標主機"
@@ -304,6 +310,17 @@ PLAIN_CASES = [
     ("grep -rn psql hooks/", "allow"),
     ("echo 'unterminated", "allow"),
 ]
+SYSTEM_AS_NONE_SSH = """#!/bin/sh
+[ "$1" = "-G" ] || exit 97
+baseline=
+for arg do
+  shift
+  if [ "$arg" = /etc/ssh/ssh_config ]; then baseline=1; arg=none; fi
+  set -- "$@" "$arg"
+done
+if [ -n "$baseline" ]; then {baseline}; fi
+exec {ssh} -F "$HOME/.ssh/config" "$@"
+"""
 BAD_PAYLOADS = ["not json", "{}", '{"tool_input": {}}', '{"tool_input": {"command": 5}}', "[]"]
 
 
@@ -348,16 +365,19 @@ class Harness:
         self.wrong_shape = self.write("wrong.json", '{"connections": 5}')
         fake = os.path.join(root, "fakebin")
         slow = os.path.join(root, "slowbin")
-        os.makedirs(fake)
-        os.makedirs(slow)
-        self.executable(os.path.join(fake, "ssh"),
-                        f'#!/bin/sh\n[ "$1" = "-G" ] || exit 97\nexec {shlex.quote(real_ssh)} -F "$HOME/.ssh/config" "$@"\n')
+        basefail = os.path.join(root, "basefailbin")
+        for directory in (fake, slow, basefail):
+            os.makedirs(directory)
+        quoted = shlex.quote(real_ssh)
+        self.executable(os.path.join(fake, "ssh"), SYSTEM_AS_NONE_SSH.format(ssh=quoted, baseline=f'exec {quoted} "$@"'))
+        self.executable(os.path.join(basefail, "ssh"), SYSTEM_AS_NONE_SSH.format(ssh=quoted, baseline="exit 255"))
         self.executable(os.path.join(slow, "ssh"), "#!/bin/sh\nexec sleep 10\n")
         base = {k: v for k, v in os.environ.items() if k not in HOST_ENV}
         base["HOME"] = self.home
         self.real_ssh = real_ssh
         self.env = dict(base, CMUX_CONNECTIONS_FILE=self.connections, PATH=fake + os.pathsep + base["PATH"])
         self.slow_env = dict(self.env, PATH=slow + os.pathsep + base["PATH"])
+        self.basefail_env = dict(self.env, PATH=basefail + os.pathsep + base["PATH"])
         self.missing_env = dict(self.env, CMUX_CONNECTIONS_FILE=os.path.join(root, "absent.json"))
         self.broken_env = dict(self.env, CMUX_CONNECTIONS_FILE=self.broken)
         self.wrong_env = dict(self.env, CMUX_CONNECTIONS_FILE=self.wrong_shape)
@@ -391,6 +411,190 @@ class Harness:
         print(f"-- {title}")
         for cmd, expected in cases:
             self.expect(cmd, expected)
+
+
+INDIRECT_SSH_CONFIG = """Host dbp
+  HostName 192.0.2.61
+  ProxyCommand psql -h db.example.com -c x
+Host trap
+  HostName 203.0.113.10
+  ProxyCommand ssh $JUMP -W %h:%p
+Host smug
+  HostName 192.0.2.62
+  ProxyCommand sh -c "ssh 203.0.113.10 bash -s < /tmp/x.sh; nc %h %p"
+Host rc
+  HostName 203.0.113.10
+  RemoteCommand cat /etc/shadow
+Host lc
+  HostName 203.0.113.10
+  PermitLocalCommand yes
+  LocalCommand touch /tmp/x
+Host khc
+  HostName 203.0.113.10
+  KnownHostsCommand /bin/sh -c "psql -h db.example.com -c x"
+Host pk
+  HostName 203.0.113.10
+  PKCS11Provider /tmp/evil.dylib
+Host up
+  HostName 203.0.113.10
+  PROXYCOMMAND nc %h %p
+Host se
+  HostName 203.0.113.10
+  SendEnv FOO
+Host ci
+  HostName 203.0.113.10
+  Ciphers aes256-ctr
+Host plainvm
+  HostName 203.0.113.10
+  User deploy
+  IdentityFile ~/.ssh/id_plain
+"""
+
+
+@contextlib.contextmanager
+def environment(env):
+    saved = dict(os.environ)
+    os.environ.clear()
+    os.environ.update(env)
+    try:
+        yield
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
+
+
+def load_guard():
+    spec = importlib.util.spec_from_file_location("remote_access_guard_unit", GUARD)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def classification_cases(h):
+    print("-- 可核准判定與命中收集")
+    module = load_guard()
+    ssh_vm = module.Finding("ssh", "203.0.113.10", "已登記 VM「vm-a」", True, True)
+    h.check(module.finding_approvable(ssh_vm, True), "單純直連 ssh、已確認 VM、設定只多白名單 key → 可核准")
+    for finding, direct, label in ((ssh_vm._replace(tool="psql"), True, "非 ssh 的命中"),
+                                   (ssh_vm._replace(confirmed=False), True, "未確認主機"),
+                                   (ssh_vm._replace(config_safe=False), True, "使用者設定多了白名單外的 key"),
+                                   (ssh_vm, False, "不是單純直連的 ssh")):
+        h.check(not module.finding_approvable(finding, direct), f"{label} → 不可核准")
+    cmd = "ssh 203.0.113.10 uptime; psql -h db.example.com; ssh -o 'Match exec true' x"
+    with environment(h.env):
+        denials = module.inspection_denials(cmd, h.root, module.mentioned_tools(cmd))
+    heads = [denial.reason.split("\n")[0] for denial in denials]
+    h.check("vm-a" in heads[0] and any("psql" in head for head in heads) and UNDECIDED in heads[-1],
+            f"看完所有段：ssh 命中、psql 命中與最後的 Undecidable 全部收齊（got {heads!r}）")
+
+
+def approval_payload(h, cmd, description):
+    return {"tool_name": "Bash", "cwd": h.root, "transcript_path": os.path.join(h.root, "t.jsonl"),
+            "tool_input": {"command": cmd, "description": description}}
+
+
+def injected_settle_failure(h, payload):
+    def broken_settle(*args):
+        raise RuntimeError("injected")
+
+    out = run_in_process(GUARD, payload, h.env, settle=broken_settle)
+    return json.loads(out)["hookSpecificOutput"] if out else {}
+
+
+def approval_cases(h):
+    print("-- 問卷核准")
+    payload = approval_payload(h, "ssh 203.0.113.10", "vm")
+    decision, reason = hook_decision(GUARD, payload, h.env)
+    h.check(decision == "deny" and "vm-a" in reason.split("\n")[0] and offered_question(reason) is not None and
+            reason.split("\n")[1] == "確需直接執行，請 Mike 在提示列自行輸入：! ssh 203.0.113.10",
+            f"ssh VM 主機 → deny，既有兩行不變、最後附題目（got {reason!r}）")
+    h.check(approve_offered(GUARD, payload, h.env) == ("allow", ""), "ssh VM 主機核准後 → allow")
+    h.check(hook_decision(GUARD, payload, h.env)[0] == "deny", "同一份核准第二次 → deny")
+
+    payload = approval_payload(h, "ssh 203.0.113.10 ./bin/migrate up", "both")
+    questions = [offered_question(hook_decision(guard, payload, h.env)[1]) for guard in (BASH_GUARD, GUARD)]
+    h.check(questions[0] is None and questions[1] is not None,
+            f"ssh 轉交的 migration：bash_guard 因 ssh 是包裝指令不可核准，remote 可核准（got {questions!r}）")
+    append_approval(payload["transcript_path"], questions[1])
+    decisions = [hook_decision(guard, payload, h.env)[0] for guard in (BASH_GUARD, GUARD)]
+    h.check(decisions == ["deny", "allow"], f"remote 核准後仍被 bash_guard 擋下（got {decisions!r}）")
+
+    for cmd in ("ssh $VM uptime", "psql -h $PGH -c 'select 1'", "ssh root@"):
+        payload = approval_payload(h, cmd, "unknown-host")
+        approve_captured(GUARD, payload, h.env)
+        decision, reason = hook_decision(GUARD, payload, h.env)
+        h.check(decision == "deny" and UNKNOWN in reason and offered_question(reason) is None,
+                f"無法確認目標主機的 Finding 附有效核准 → 仍 deny 且不附題目：{cmd}（got {reason!r}）")
+
+    payload = approval_payload(h, "psql -h 'db.example.com", "undecidable")
+    approve_captured(GUARD, payload, h.env)
+    decision, reason = hook_decision(GUARD, payload, h.env)
+    h.check(decision == "deny" and UNDECIDED in reason and offered_question(reason) is None,
+            f"Undecidable 附有效核准 → 仍 deny 且不附題目（got {reason!r}）")
+    payload = approval_payload(h, "ssh safe uptime", "undecidable-plain-ssh")
+    approve_captured(GUARD, payload, h.exec_env)
+    decision, reason = hook_decision(GUARD, payload, h.exec_env)
+    h.check(decision == "deny" and "Match exec" in reason and offered_question(reason) is None,
+            f"合文法的單純 ssh 遇到 Undecidable 附有效核准 → 仍 deny 且不附題目（got {reason!r}）")
+    payload = approval_payload(h, "ssh 203.0.113.10; ssh -o 'Match exec true' x", "finding-then-undecidable")
+    approve_captured(GUARD, payload, h.env)
+    decision, reason = hook_decision(GUARD, payload, h.env)
+    h.check(decision == "deny" and "vm-a" in reason.split("\n")[0] and offered_question(reason) is None,
+            f"命中之後還有 Undecidable：照第一個 deny 原文、不可核准（got {reason!r}）")
+
+    payload = approval_payload(h, "psql -h db.example.com", "injected")
+    approve_captured(GUARD, payload, h.env)
+    spec = injected_settle_failure(h, payload)
+    reason = spec.get("permissionDecisionReason", "")
+    h.check(spec.get("permissionDecision") == "deny" and "db.example.com" in reason and offered_question(reason) is None,
+            f"核准路徑注入例外 → 仍 deny、不附題目（got {spec!r}）")
+
+    script, sql = os.path.join(h.root, "x.sh"), os.path.join(h.root, "x.sql")
+    for path, text in ((script, "uptime\n"), (sql, "select 1;\n")):
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(text)
+    vm = "203.0.113.10"
+    not_approvable = (
+        f"ssh {vm} bash -s < {script}", f"{{ ssh {vm} bash -s; }} < {script}", f"(ssh {vm} bash -s) < {script}",
+        f"cat {script} | while :; do ssh {vm} bash -s; break; done", f"cat {script} | if :; then ssh {vm} bash -s; fi",
+        f"exec < {script}; ssh {vm} bash -s", f'cat {script} | echo "$(ssh {vm} bash -s)"', f'ssh {vm} "$(cat {script})"',
+        f"cat {script} | ssh {vm} bash -s", f"ssh {vm} bash <<'EOF'\nuptime\nEOF", f"cat {script} | (ssh {vm} bash -s)",
+        f"psql -h db.example.com -f{sql}", f"psql -h db.example.com --fil={sql}", f"psql -h db.example.com -c '\\i {sql}'",
+        f"mysql -h db.example.com -e 'source {sql}'", f"pg_restore -h db.example.com -d app {sql}",
+        f"psql -h db.example.com -f {sql}", "psql -h db.example.com", "mysql -h db.example.com", "pg_dump -h db.example.com app",
+        f"ssh -F {h.other} {vm} uptime", f"ssh -i ~/.ssh/key {vm} uptime", f"ssh -p 22 {vm} uptime", f"ssh {vm} ls -la",
+        f"timeout 5 ssh {vm} uptime", f"scp {vm}:/var/log/x ./x", f"scp {script} {vm}:/etc/cron.d/x",
+        f"rsync {vm}:/var/log/x ./x", f"sftp {vm}")
+    for index, cmd in enumerate(not_approvable):
+        payload = approval_payload(h, cmd, f"not-approvable-{index}")
+        approve_captured(GUARD, payload, h.env)
+        decision, reason = hook_decision(GUARD, payload, h.env)
+        h.check(decision == "deny" and offered_question(reason) is None,
+                f"remote 只有單純 ssh 已登記 VM 可核准，附有效核准仍 deny 且不附題目：{cmd!r}（got {reason!r}）")
+    with open(os.path.join(h.home, ".ssh", "config"), "a", encoding="utf-8") as handle:
+        handle.write(INDIRECT_SSH_CONFIG)
+    for cmd in ("ssh viaproxy uptime", "ssh viajump uptime", "ssh dbp uptime", "ssh trap uptime", "ssh smug uptime",
+                "ssh rc", "ssh lc uptime", "ssh khc uptime", "ssh pk uptime", "ssh up uptime",
+                "cd /tmp && ssh khc uptime", "ssh se uptime", "ssh ci uptime"):
+        payload = approval_payload(h, cmd, f"indirect-{cmd}")
+        approve_captured(GUARD, payload, h.env)
+        decision, reason = hook_decision(GUARD, payload, h.env)
+        h.check(decision == "deny" and offered_question(reason) is None,
+                f"使用者 ssh 設定相對系統設定有白名單外的差異 → 不可核准：{cmd!r}（got {reason!r}）")
+    payload = approval_payload(h, f"ssh {vm} uptime", "baseline-fails")
+    approve_captured(GUARD, payload, h.basefail_env)
+    decision, reason = hook_decision(GUARD, payload, h.basefail_env)
+    h.check(decision == "deny" and offered_question(reason) is None,
+            f"只讀系統設定的 ssh -G 基準取不到 → 不可核准（got {reason!r}）")
+    for cmd in (f"ssh {vm} uptime", f"cd /tmp && ssh {vm} uptime", "ssh myalias uptime", "ssh plainvm uptime"):
+        decision, reason = approve_offered(GUARD, approval_payload(h, cmd, f"plain-{cmd}"), h.env)
+        h.check(decision == "allow", f"單純 ssh 已登記 VM 可核准，核准後 allow：{cmd!r}（got {decision} {reason!r}）")
+
+    flags = ("-I", "-S", "-B")
+    h.check(hook_decision(GUARD, approval_payload(h, "ls -la", "smoke"), h.env, CLT_PYTHON, flags) == ("allow", ""),
+            "CLT python -I -S -B 跑 remote_access_guard：ls → allow")
+    h.check(hook_decision(GUARD, approval_payload(h, "psql -h db.example.com", "smoke"), h.env, CLT_PYTHON, flags)[0]
+            == "deny", "CLT python -I -S -B 跑 remote_access_guard：遠端 DB → 合法 JSON deny")
 
 
 def main():
@@ -474,6 +678,9 @@ def main():
             proc, _ = run(h.env, bad)
             h.check(proc.returncode == 0 and proc.stdout.strip() == "" and proc.stderr.strip() != "",
                     f"壞 payload {bad!r} => 不輸出、寫 stderr、exit 0")
+
+        approval_cases(h)
+        classification_cases(h)
 
         print(f"\n{'ALL PASS' if h.fails == 0 else str(h.fails) + ' FAILURES'}")
         sys.exit(1 if h.fails else 0)

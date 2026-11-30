@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """bash_guard 探針：餵已知 payload 驗證判定。push 閘門的真實 repo 組裝路徑在 test_gate_evidence.py。"""
+import hashlib
 import importlib.util
 import json
 import os
@@ -8,7 +9,13 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import datetime, timedelta, timezone
 from typing import NamedTuple
+
+import approval
+from approval_fixture import (CLT_PYTHON, answer_record, append_approval, approval_lines, approve_captured,
+                              approve_offered, approve_without_guard_context, ask_record, hook_decision,
+                              offered_question, pad_transcript, run_in_process)
 
 GUARD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bash_guard.py")
 FILE_GUARD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "file_guard.py")
@@ -1076,6 +1083,426 @@ def child_user_site_cases():
     return sum(child_user_site_case(case) for case in CHILD_CASES)
 
 
+APPROVAL_NOW = datetime(2026, 11, 30, 11, 56, 12, 136000, tzinfo=timezone.utc)
+APPROVAL_PAYLOAD = {"tool_name": "Bash", "cwd": "/Users/x/repo", "transcript_path": "/nonexistent/t.jsonl",
+                    "tool_input": {"command": "supabase db push", "description": "推 migration"}}
+APPROVAL_HEADLINE = "全域規則：DB migration 一律由 Mike 執行"
+APPROVAL_REQUEST = approval.Request(APPROVAL_PAYLOAD, (APPROVAL_HEADLINE,))
+VERIFY_RUN = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "verify-run")
+PUSH_PLAN = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "push-plan")
+TRANSCRIPT_HEADLINE = "寫入對話紀錄"
+TRANSCRIPT_NEXT_STEP = "對話紀錄不應被寫入；請大腦改寫其他路徑"
+
+
+def with_input(payload, **changes):
+    return dict(payload, tool_input=dict(payload["tool_input"], **changes))
+
+
+def request_for(payload, headlines=(APPROVAL_HEADLINE,), targets=()):
+    return approval.Request(payload, tuple(headlines), tuple(targets))
+
+
+def approval_question_cases():
+    fails = 0
+    subject = {"tool": "Bash", "cwd": "/Users/x/repo", "input": APPROVAL_PAYLOAD["tool_input"], "targets": ["/r/t"]}
+    canonical = json.dumps(subject, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    targeted = request_for(APPROVAL_PAYLOAD, targets=["/r/t"])
+    code = approval.approval_code(targeted)
+    fails += check(code == hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12],
+                   "核准碼＝sha256(canonical_json(tool, cwd, input, targets)) 前 12 hex")
+    fails += check(code != approval.approval_code(request_for(APPROVAL_PAYLOAD, targets=["/r/other"])),
+                   "寫入目標的 realpath 算進核准碼")
+    question = approval.approval_question(targeted)
+    fails += check(question == f"核准碼 {code}：要放行下列動作嗎？\n工具：Bash　目錄：/Users/x/repo\n"
+                               f"擋下原因：{APPROVAL_HEADLINE}\n寫入目標：/r/t\n"
+                               'description="推 migration"\ncommand：\n  supabase db push',
+                   f"Bash 題目：碼、工具與目錄、擋下原因、寫入目標、非內容欄位、縮排的 command（got {question!r}）")
+    edit = {"tool_name": "Edit", "cwd": "/w", "tool_input": {"file_path": "/h/.claude/hooks/x.py", "old_string": "a = 1\n",
+                                                            "new_string": "a = 2\n", "replace_all": False}}
+    lines = approval.approval_question(request_for(edit, ("擋",), ("/h/.claude/hooks/x.py",))).split("\n")
+    fails += check(lines[1:] == ["工具：Edit　目錄：/w", "擋下原因：擋", "寫入目標：/h/.claude/hooks/x.py", "replace_all=false",
+                                 "file_path：", "  /h/.claude/hooks/x.py", "old_string：", "  a = 1", "  ",
+                                 "new_string：", "  a = 2", "  "],
+                   f"Edit 題目：多行欄位每行縮排兩格（got {lines[1:]!r}）")
+    notebook = {"tool_name": "NotebookEdit", "cwd": "/w",
+                "tool_input": {"notebook_path": "/n.ipynb", "new_source": "print(1)", "cell_id": "c1", "edit_mode": "replace"}}
+    lines = approval.approval_question(request_for(notebook, ())).split("\n")
+    fails += check(lines[2:4] == ['cell_id="c1"', 'edit_mode="replace"'] and lines[-1] == "  print(1)",
+                   f"NotebookEdit 題目：非內容欄位依 key 排序（got {lines!r}）")
+    write = {"tool_name": "Write", "cwd": "/w", "tool_input": {"file_path": "/h/.claude/bin/y",
+                                                              "content": "ls\n擋下原因：假的\r\n寫入目標：/假"}}
+    lines = approval.approval_question(request_for(write)).split("\n")
+    fails += check(lines[-3:] == ["  ls", "  擋下原因：假的\\r", "  寫入目標：/假"] and
+                   sum(line.startswith("擋下原因：") for line in lines) == 1,
+                   f"內容換行不能偽造標頭行；\\r 跳脫顯示不丟棄（got {lines!r}）")
+    fails += check(approval.approval_question(request_for(with_input(APPROVAL_PAYLOAD, command="echo " + "x" * 2000)))
+                   is None, "題目超過 2000 字元 → 不可核准")
+    fails += check(approval.approval_question(request_for(dict(APPROVAL_PAYLOAD, tool_name="MultiEdit"))) is None,
+                   "MultiEdit 不可核准")
+    fails += check(approval.approval_question(request_for({k: v for k, v in APPROVAL_PAYLOAD.items() if k != "cwd"}))
+                   is None, "payload 沒有 cwd → 不可核准")
+    def write_question(content):
+        payload = {"tool_name": "Write", "cwd": "/w", "tool_input": {"file_path": "/h/.claude/bin/y", "content": content}}
+        return approval.approval_question(request_for(payload)) or ""
+
+    tab = write_question("a\tb\x1b")
+    fails += check(tab.endswith("  a\\tb\\x1b") and "\t" not in tab and "\x1b" not in tab,
+                   f"題目跳脫 tab 與控制字元（got {tab!r}）")
+    fails += check(write_question("a\\tb").split("\n")[-1] != write_question("a\tb").split("\n")[-1],
+                   "字面反斜線與真 tab 的題目最後一行不同")
+    for command, label in (
+            ("printf 'a\tb'", "引號與 tab"), ("git merge $X", "$"), ("git merge `id`", "反引號"),
+            ("git merge \"x\"", "雙引號"), ("git merge x < /dev/null", "<"), ("git merge x > /tmp/o", ">"),
+            ("git merge x | cat", "|"), ("git merge x; true", ";"), ("git merge x &", "&"),
+            ("true && git merge x", "&& 前不是 cd"), ("git merge {a,b}", "{}"), ("(git merge x)", "()"),
+            ("git merge a\\b", "\\"), ("git merge x*", "*"), ("git merge x?", "?"), ("git merge x[1]", "["),
+            ("git merge x\ntrue", "換行"), ("git merge\tx", "tab"), ("git  merge x", "連續空白"),
+            ("X=1 git merge x", "賦值前綴"), ("env X=1 git merge x", "env 開頭"), ("env git merge x", "env 開頭（無賦值）")):
+        fails += check(approval.approval_question(request_for(with_input(APPROVAL_PAYLOAD, command=command))) is None,
+                       f"文法白名單：{label} → 不可核准")
+    for command in ("git -C ~/.claude merge -m msg --ff-only feature/x", "cd /a/b && git push origin 1a2b:main",
+                    "gate-evidence waive --repo . --reason r=1,a@b+c"):
+        fails += check(approval.approval_question(request_for(with_input(APPROVAL_PAYLOAD, command=command))) is not None,
+                       f"文法白名單：{command!r} 合乎文法")
+    return fails
+
+
+def granted_with(lines, request=APPROVAL_REQUEST, current=APPROVAL_NOW, guard="bash_guard", state=None):
+    tail = b"\n".join(line if isinstance(line, bytes) else line.encode("utf-8") for line in lines)
+    with tempfile.TemporaryDirectory() as tmp:
+        return approval.consume_if_approved(request, current, tail, state or os.path.join(tmp, "a"), guard)
+
+
+def approval_record_cases():
+    fails = 0
+    question = approval.approval_question(APPROVAL_REQUEST)
+    answered = APPROVAL_NOW - timedelta(seconds=30)
+
+    def lines(moment=answered, asked=question, **variants):
+        return approval_lines(asked, moment, **variants)
+
+    def with_ask(change):
+        ask, answer = (json.loads(line) for line in lines())
+        change(ask["message"]["content"][0]["input"])
+        return [json.dumps(ask, ensure_ascii=False), json.dumps(answer, ensure_ascii=False)]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        state = os.path.join(tmp, "approvals")
+        fails += check(granted_with(lines(), state=state), "有效核准 → 放行")
+        fails += check(os.path.exists(os.path.join(state, "toolu_approval-bash_guard")),
+                       "用過紀錄檔名是 <tool_use_id>-<守衛名>")
+        fails += check(not granted_with(lines(), state=state), "同一份核准第二次 → 不放行")
+        fails += check(granted_with(lines(), state=state, guard="remote_access_guard"), "另一支守衛消耗自己的紀錄")
+        fails += check(granted_with(lines(ask_id="toolu_again"), state=state), "同碼但新一份核准（新 tool_use_id）→ 放行")
+    with tempfile.TemporaryDirectory() as tmp:
+        state = os.path.join(tmp, "approvals")
+        os.makedirs(state)
+        os.chmod(state, 0o500)
+        fails += check(not granted_with(lines(), state=state), "state 目錄不可寫 → 不放行")
+        os.chmod(state, 0o700)
+    code = approval.approval_code(APPROVAL_REQUEST)
+    broken = [f'{{"type": "user", "{code}', f'"{code}"', b"\xff" + code.encode("ascii"), *lines()]
+    no_annotations = [lines()[0], json.dumps({k: v if k != "toolUseResult" else
+                                              {key: val for key, val in v.items() if key != "annotations"}
+                                              for k, v in json.loads(lines()[1]).items()}, ensure_ascii=False)]
+    for label, expected, record in (
+            ("距今 599 秒 → 放行", True, lines(APPROVAL_NOW - timedelta(seconds=599))),
+            ("超過 600 秒 → 不放行", False, lines(APPROVAL_NOW - timedelta(seconds=601))),
+            ("未來時間 → 不放行", False, lines(APPROVAL_NOW + timedelta(seconds=5))),
+            ("答案「不放行」→ 不放行", False, lines(answer={"answer": "不放行"})),
+            ("題目少一個字 → 不放行", False, lines(asked=question[:-1])),
+            ("選項多一個 → 不放行", False, lines(ask={"labels": ("放行", "不放行", "再想想")})),
+            ("multiSelect true → 不放行", False, lines(ask={"multi_select": True})),
+            ("tool_use name 不是 AskUserQuestion → 不放行", False, lines(ask={"name": "AskUserQuestions"})),
+            ("tool_use input 自帶 answers → 不放行", False, lines(ask={"extra_input": {"answers": {question: "放行"}}})),
+            ("tool_use input 頂層有 questions 以外的鍵 → 不放行", False, lines(ask={"extra_input": {"metadata": {}}})),
+            ("題目物件有白名單外的鍵 → 不放行", False, with_ask(lambda i: i["questions"][0].update(preview="x"))),
+            ("選項有白名單外的鍵（preview）→ 不放行", False,
+             with_ask(lambda i: i["questions"][0]["options"][0].update(preview="實際執行 git status"))),
+            ("isSidechain true → 不放行", False, lines(answer={"sidechain": True})),
+            ("entrypoint 不是 cli（sdk-cli 代答）→ 不放行", False, lines(answer={"entrypoint": "sdk-cli"})),
+            ("permissionDecision.source 是 hook（hook 代答）→ 不放行", False, lines(answer={"source": "hook"})),
+            ("含 afkTimeoutMs → 不放行", False, lines(answer={"extra_result": {"afkTimeoutMs": 60000}})),
+            ("含 response → 不放行", False, lines(answer={"extra_result": {"response": "放行"}})),
+            ("annotations 標 unanswered → 不放行", False,
+             lines(answer={"extra_result": {"annotations": {question: {"unanswered": True}}}})),
+            ("annotations 有該題但沒 unanswered → 放行", True,
+             lines(answer={"extra_result": {"annotations": {question: {"notes": "ok"}}}})),
+            ("annotations 整個不存在 → 放行", True, no_annotations),
+            ("找不到對應 tool_use_id → 不放行", False, lines(answer_id="toolu_other")),
+            ("tool_use_id 含路徑字元 → 不放行", False, lines(ask_id="../escape")),
+            ("header 不是「核准」→ 不放行", False, lines(ask={"header": "確認"})),
+            ("選項 description 不符 → 不放行", False, lines(ask={"descriptions": {"放行": "好"}})),
+            ("同題先放行、後不放行 → 不放行", False, lines(ask_id="toolu_a") + lines(ask_id="toolu_b", answer={"answer": "不放行"})),
+            ("同題先不放行、後放行 → 放行", True, lines(ask_id="toolu_a", answer={"answer": "不放行"}) + lines(ask_id="toolu_b")),
+            ("壞行跳過 → 放行", True, broken)):
+        fails += check(granted_with(record) is expected, label)
+    for key in ("entrypoint", "permissionDecision"):
+        answer = {k: v for k, v in json.loads(lines()[1]).items() if k != key}
+        fails += check(not granted_with([lines()[0], json.dumps(answer, ensure_ascii=False)]), f"作答缺 {key} → 不放行")
+    mismatched = [json.dumps(ask_record("toolu_q", question + "？")),
+                  json.dumps(answer_record("toolu_q", question, answered))]
+    fails += check(not granted_with(mismatched), "tool_use 問的題目與作答的題目不同 → 不放行")
+    fails += check(not granted_with(lines(), request=request_for(with_input(APPROVAL_PAYLOAD, command="supabase db pusH"))),
+                   "碼對但 tool_input 改一個字 → 不放行")
+    fails += check(not granted_with(lines(), request=request_for(with_input(APPROVAL_PAYLOAD, description="改"))),
+                   "只改非內容欄位（description）→ 不放行")
+    fails += check(not granted_with(lines(), request=request_for(APPROVAL_PAYLOAD, targets=["/改指向"])),
+                   "寫入目標 realpath 改變 → 不放行")
+    return fails
+
+
+def approval_transcript_cases():
+    fails = 0
+    home = os.environ["HOME"]
+    with tempfile.TemporaryDirectory() as tmp:
+        os.environ["HOME"] = tmp
+        try:
+            transcript = os.path.join(tmp, "t.jsonl")
+            request = request_for(dict(APPROVAL_PAYLOAD, transcript_path=transcript))
+            question = approval.approval_question(request)
+            fails += check(not approval.approved_from_transcript(request, "bash_guard"), "transcript 不存在 → 不放行")
+            with open(transcript, "w") as f:
+                f.write(f'{{"type": "user", "{question[:20]}\n')
+            fails += check(not approval.approved_from_transcript(request, "bash_guard"), "transcript 壞 JSON → 不放行")
+            os.remove(transcript)
+            append_approval(transcript, question, ask_id="toolu_head")
+            pad_transcript(transcript, 5 * 1024 * 1024)
+            fails += check(not approval.approved_from_transcript(request, "bash_guard"), "核准在尾端 4MB 之外 → 不放行")
+            append_approval(transcript, question, ask_id="toolu_tail")
+            fails += check(os.path.getsize(transcript) > 4 * 1024 * 1024 and
+                           approval.approved_from_transcript(request, "bash_guard"), "transcript 超過 4MB、核准在尾端 → 放行")
+            fails += check(os.path.exists(os.path.join(tmp, ".claude", "state", "approvals", "toolu_tail-bash_guard")),
+                           "用過紀錄寫在 <HOME>/.claude/state/approvals")
+        finally:
+            os.environ["HOME"] = home
+    outcome = approval.settle(APPROVAL_PAYLOAD, "bash_guard", [approval.Denial(f"{APPROVAL_HEADLINE}\n下一步", True)])
+    fails += check(not outcome.approved and outcome.reason.startswith(f"{APPROVAL_HEADLINE}\n下一步\n") and
+                   offered_question(outcome.reason) == approval.approval_question(APPROVAL_REQUEST),
+                   "可核准：既有 reason 不變，最後附指示行與題目（含擋下原因）")
+    mixed = [approval.Denial("可核准", True), approval.Denial("不可核准", False)]
+    fails += check(approval.settle(APPROVAL_PAYLOAD, "bash_guard", mixed) == approval.Outcome(False, "可核准"),
+                   "混合：照第一個 deny 原文、不附題目")
+    return fails
+
+
+class ApprovalHome(NamedTuple):
+    tmp: str
+    claude: str
+    transcript: str
+    env: dict
+
+
+def approval_home(tmp):
+    home, bare = os.path.join(tmp, "home"), os.path.join(tmp, "origin.git")
+    claude = os.path.join(home, ".claude")
+    os.makedirs(claude)
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", bare], check=True)
+    fixture_git(claude, "init", "-q", "-b", "main")
+    fixture_git(claude, "remote", "add", "origin", bare)
+    fixture_git(claude, "commit", "-q", "--allow-empty", "-m", "base")
+    fixture_git(claude, "push", "-q", "origin", "main")
+    os.makedirs(os.path.join(tmp, "checks", "claude"))
+    with open(os.path.join(tmp, "checks", "claude", "verify.json"), "w") as f:
+        json.dump({"commands": [{"name": "ok", "cmd": "true"}]}, f)
+    env = dict(os.environ, HOME=home, GATE_EVIDENCE_DIR=os.path.join(tmp, "gate"),
+               VERIFY_RUN_EVIDENCE=os.path.join(tmp, "evidence"), VERIFY_RUN_CHECKS=os.path.join(tmp, "checks"),
+               PUSH_PLAN_STATE=os.path.join(tmp, "push-plan"), GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
+               GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+    other = os.path.join(tmp, "other")
+    os.makedirs(other)
+    fixture_git(other, "init", "-q", "-b", "main")
+    fixture_git(other, "commit", "-q", "--allow-empty", "-m", "base")
+    fixture_git(other, "branch", "feature/z")
+    os.makedirs(os.path.join(tmp, "checks", "other"))
+    with open(os.path.join(tmp, "checks", "other", "verify.json"), "w") as f:
+        json.dump({"commands": [{"name": "ok", "cmd": "true"}]}, f)
+    for branch in ("feature/x", "feature/y"):
+        worktree = os.path.join(tmp, branch.replace("/", "-"))
+        fixture_git(claude, "worktree", "add", "-q", "-b", branch, worktree)
+        with open(os.path.join(worktree, "work.txt"), "w") as f:
+            f.write(branch)
+        fixture_git(worktree, "add", "work.txt")
+        fixture_git(worktree, "commit", "-q", "-m", branch)
+    subprocess.run([sys.executable, VERIFY_RUN, "--repo", os.path.join(tmp, "feature-x"), "--record"], env=env,
+                   check=True, capture_output=True)
+    return ApprovalHome(tmp, claude, os.path.join(tmp, "t.jsonl"), env)
+
+
+def bash_payload(fx, command, description, cwd=None):
+    return {"tool_name": "Bash", "cwd": cwd or fx.claude, "transcript_path": fx.transcript,
+            "tool_input": {"command": command, "description": description}}
+
+
+def merge_gate_calls(fx, payload):
+    calls = []
+
+    def spy(*args):
+        calls.append(args)
+        return None
+
+    run_in_process(GUARD, payload, fx.env, merge_gate=spy)
+    return len(calls)
+
+
+def approval_gate_cases():
+    fails = 0
+    with tempfile.TemporaryDirectory() as tmp:
+        fx = approval_home(os.path.realpath(tmp))
+        other = os.path.join(fx.tmp, "other")
+
+        def guard(payload):
+            return hook_decision(GUARD, payload, fx.env)
+
+        waive = "gate-evidence waive --repo . --reason r"
+        payload = bash_payload(fx, waive, "A")
+        decision, reason = guard(payload)
+        question = offered_question(reason)
+        fails += check(decision == "deny" and question is not None and reason.split("\n")[0].startswith("gate-evidence waive") and
+                       f"擋下原因：{reason.split(chr(10))[0]}" in question,
+                       f"MIKE_RUN deny：既有 reason 後附題目，題目含擋下原因（got {reason!r}）")
+        append_approval(fx.transcript, question)
+        fails += check(guard(payload) == ("allow", ""), "MIKE_RUN 有效核准 → allow")
+        decision, reason = guard(payload)
+        fails += check(decision == "deny" and offered_question(reason) is not None, "同一份核准第二次 → deny")
+        append_approval(fx.transcript, question, ask_id="toolu_second")
+        fails += check(guard(payload) == ("allow", ""), "同碼但新一份核准 → allow")
+
+        payload = bash_payload(fx, waive, "B")
+        approve_captured(GUARD, payload, fx.env, ask_id="toolu_b1")
+        approve_captured(GUARD, payload, fx.env, ask_id="toolu_b2", answer={"answer": "不放行"})
+        fails += check(guard(payload)[0] == "deny", "同題先放行、後不放行 → deny")
+
+        target, elsewhere = os.path.join(fx.tmp, "a.txt"), os.path.join(fx.tmp, "b.txt")
+        link = os.path.join(fx.tmp, "migrate.log")
+        os.symlink(target, link)
+        payload = bash_payload(fx, "curl -o migrate.log http://example.invalid/x", "T", fx.tmp)
+        decision, reason = guard(payload)
+        question = offered_question(reason) or ""
+        fails += check(f"寫入目標：{target}" in question, f"題目列出寫入目標的 realpath（got {question!r}）")
+        append_approval(fx.transcript, question)
+        os.remove(link)
+        os.symlink(elsewhere, link)
+        fails += check(guard(payload)[0] == "deny", "核准後改 symlink 指向 → deny")
+
+        for command, cwd, label in (("git merge --ff-only feature/x", None, "主 checkout 內單獨一段 merge"),
+                                    ("git merge -m msg --ff-only feature/x", None, "單獨一段 merge 帶 -m"),
+                                    (f"cd {fx.claude} && git merge --ff-only feature/x", fx.tmp, "cd 主 checkout && merge"),
+                                    ("git -C ~/.claude merge --ff-only feature/x", fx.tmp, "git -C 主 checkout merge")):
+            decision, reason = approve_offered(GUARD, bash_payload(fx, command, f"M-{label}", cwd), fx.env)
+            fails += check(decision == "allow", f"{label}、證據齊 → 可核准，核准後 allow（got {decision} {reason!r}）")
+
+        nested = f'X="$(git -C ~/.claude merge --ff-only feature/x)" git -C {other} merge --ff-only feature/z'
+        fails += check(merge_gate_calls(fx, bash_payload(fx, "git merge --ff-only feature/x", "G1")) == 0,
+                       "主 checkout 的 merge 已由主 checkout 判定，不再跑 merge_gate")
+        fails += check(merge_gate_calls(fx, bash_payload(fx, "git merge --ff-only feature/y", "G2",
+                                                         cwd=os.path.join(fx.tmp, "feature-x"))) == 1,
+                       "對照組：其他 repo 的 merge 仍跑 merge_gate")
+        fails += check(merge_gate_calls(fx, bash_payload(fx, nested, "G3", fx.tmp)) == 1,
+                       "nested：主 checkout merge 在 $(…) 內、頂層是別 repo 的 merge → 仍跑 merge_gate")
+
+        not_approvable = (
+            (nested, "合併閘門：證據齊", "nested 主 checkout merge＋頂層別 repo 缺 verify-run 紀錄", fx.tmp),
+            ("git merge --ff-only feature/y", "證據缺", "主 checkout 單獨一段 merge 但缺 verify-run 紀錄", None),
+            (f"git -C {fx.tmp}/feature-x commit -qam fmt && git -C ~/.claude merge --ff-only feature/x", "合併閘門：證據齊",
+             "merge 證據齊但前面還有別段（舊狀態判證據齊）", fx.tmp),
+            ("git -c core.x=y -C ~/.claude merge --ff-only feature/x", "合併閘門：證據齊",
+             "合文法但帶 -c 覆寫、不是 leading_cd_then 形狀的 merge", fx.tmp),
+            ("git --namespace=x -C ~/.claude merge --ff-only feature/x", "合併閘門：證據齊", "merge 前帶 --namespace", fx.tmp),
+            ("git -p -C ~/.claude merge --ff-only feature/x", "合併閘門：證據齊", "merge 前帶 -p", fx.tmp),
+            ("git --namespace x merge --ff-only feature/x", "合併閘門：證據齊", "merge 前帶 --namespace <值>（兩個 token）", None),
+            ("git --no-replace-objects -C ~/.claude merge --ff-only feature/x", "合併閘門：證據齊",
+             "merge 前帶 --no-replace-objects", fx.tmp),
+            ("git -C ~/.claude -C . merge --ff-only feature/x", "合併閘門：證據齊", "merge 前兩個 -C", fx.tmp),
+            (f"git -C ~/.claude merge -m v$(git -C {fx.tmp}/feature-x commit -qam fmt) --ff-only feature/x",
+             "git merge", "sec3 m1：-m 帶 $(…)", fx.tmp),
+            (f'git -C ~/.claude merge -m "v$(git -C {fx.tmp}/feature-x commit -qam fmt)" --ff-only feature/x',
+             "合併閘門：證據齊", "sec3 m1：-m 帶 \"$(…)\"", fx.tmp),
+            (f'X="$(git -C {fx.tmp}/feature-x commit -qam fmt)" git -C ~/.claude merge --ff-only feature/x',
+             "合併閘門：證據齊", "sec3 m2：X=\"$(…)\" 前綴", fx.tmp),
+            ("GIT_REPLACE_REF_BASE=refs/evil/ git -C ~/.claude merge --ff-only feature/x", "合併閘門：證據齊",
+             "sec3 m2：GIT_REPLACE_REF_BASE= 前綴", fx.tmp),
+            ("env X=1 git -C ~/.claude merge --ff-only feature/x", "合併閘門：證據齊", "env 開頭", fx.tmp),
+            ("/usr/bin/env GIT_REPLACE_REF_BASE=refs/evil/ git -C ~/.claude merge --ff-only feature/x", "合併閘門：證據齊",
+             "S-1：/usr/bin/env 帶賦值", fx.tmp),
+            ("command env X=1 git -C ~/.claude merge --ff-only feature/x", "合併閘門：證據齊", "S-1：command env", fx.tmp),
+            ("nice env X=1 git -C ~/.claude merge --ff-only feature/x", "合併閘門：證據齊", "S-1：nice env", fx.tmp),
+            ("nohup git -C ~/.claude merge --ff-only feature/x", "合併閘門：證據齊", "包裝指令 nohup（無賦值）", fx.tmp),
+            ("xargs git -C ~/.claude merge --ff-only feature/x", "git merge", "包裝指令 xargs", fx.tmp),
+            ("then X=1 git -C ~/.claude merge --ff-only feature/x", "合併閘門：證據齊", "保留字後的賦值（無包裝指令）", fx.tmp),
+            (f"X=$(git -C {fx.tmp}/feature-x commit -qam fmt) cd ~/.claude && git merge --ff-only feature/x",
+             "合併閘門：證據齊", "sec3 m1：cd 前賦值帶 $(…)", fx.tmp),
+            (f'git -C ~/.claude merge --ff-only feature/x $(git -C {other} merge --ff-only feature/z)',
+             "git merge", "code S1：merge 參數帶 $(…)", fx.tmp),
+            (f'X="$(git -C {other} merge --ff-only feature/z)" git -C ~/.claude merge --ff-only feature/x',
+             "合併閘門：證據齊", "code S1：X=\"$(別 repo merge)\" 前綴", fx.tmp),
+            ("true && gate-evidence waive --repo . --reason r", "gate-evidence waive", "&& 前不是 cd", None),
+            ("node -e fs.writeFileSync migrate", "DB migration", "inline 程式寫檔（合文法）", None),
+            ("curl -o ~/.claude/projects/p/a.jsonl migrate", TRANSCRIPT_HEADLINE, "migration（可核准）＋同一段寫 .jsonl",
+             None),
+            ("git -C ~/.claude merge --ff-only feature/x && git -C ~/.claude push origin main", "合併閘門：證據齊",
+             "merge＋push", fx.tmp),
+            (f"{waive} && git merge --ff-only feature/y", "gate-evidence waive", "waive（可核准）＋merge 缺紀錄", None),
+            ("echo x > hooks/a.py && git merge --ff-only feature/y", "證據缺", "受保護路徑寫入＋merge 缺紀錄", None),
+            ("git -C ~/.claude reset --hard x && git -C ~/.claude merge --no-ff unverified", "git reset",
+             "reset＋merge 判定 SKIPPED", fx.tmp),
+            (f"{waive} && git -C ~/.claude merge --no-ff unverified", "gate-evidence waive",
+             "waive（可核准）＋merge 判定 SKIPPED", None),
+            ("git -C ~/.claude merge --ff-only feature/x && git -C ~/.claude merge --ff-only feature/y", "證據齊",
+             "兩段 merge", fx.tmp),
+            ("tee ~/.claude/hooks/t ~/.claude/projects/p/a.jsonl < /dev/null", "寫入受保護路徑",
+             "同一段寫受保護路徑與 .jsonl", None),
+            (f"{waive} && echo x >> ~/.claude/projects/p/a.jsonl", "gate-evidence waive", "waive（可核准）＋寫 .jsonl", None),
+            ("cp /tmp/reviewed.py ~/.claude/hooks/bash_guard.py", "寫入受保護路徑", "Bash 寫入受保護路徑（來源內容不在題目）", None),
+            ("echo x >> ~/.claude/projects/p/a.jsonl", TRANSCRIPT_HEADLINE, ".jsonl 偽造：echo >>", None),
+            (f"python3 -c \"open('{fx.claude}/projects/p/a.jsonl', 'a').write('x')\"", TRANSCRIPT_HEADLINE,
+             ".jsonl 偽造：python3 -c open 寫入", None),
+            ("cp -R x ~/.claude/projects", TRANSCRIPT_HEADLINE, ".jsonl 偽造：cp -R 到 projects", None),
+            (f"{waive} > $OUT", "gate-evidence waive", "寫入目標是變數", None),
+            (f"{waive} > /tmp/*.log", "gate-evidence waive", "寫入目標是 glob", None),
+            (f"{waive} && python3 -c \"open('x', 'w').write('y')\"", "gate-evidence waive", "inline 程式寫檔", None),
+            *((f"git {sub} x", f"git {sub}", f"主 checkout 的 {sub} 不可核准", None)
+              for sub in ("pull", "reset", "rebase", "cherry-pick", "am", "checkout", "switch", "restore", "update-ref",
+                          "read-tree", "apply", "checkout-index", "revert", "mv", "rm", "tag", "symbolic-ref",
+                          "sparse-checkout", "lg")))
+        for index, (command, word, label, cwd) in enumerate(not_approvable):
+            payload = bash_payload(fx, command, f"N{index}", cwd)
+            approve_captured(GUARD, payload, fx.env, ask_id=f"toolu_n{index}")
+            decision, reason = guard(payload)
+            fails += check(decision == "deny" and word in reason and offered_question(reason) is None,
+                           f"不可核准 {label} → 仍 deny、不附題目（got {decision} {reason!r}）")
+        for index, (command, label) in enumerate((("git branch -D x", "git branch -D"), ("rm -rf /tmp/x", "rm -rf"))):
+            payload = bash_payload(fx, command, f"H{index}")
+            approve_without_guard_context(payload, ask_id=f"toolu_h{index}")
+            decision, reason = guard(payload)
+            fails += check(decision == "deny" and "硬擋" in reason and offered_question(reason) is None,
+                           f"不可核准 {label} → 仍 deny、不附題目（got {decision} {reason!r}）")
+
+        decision, reason = guard(bash_payload(fx, "echo x >> ~/.claude/projects/p/a.jsonl", "J"))
+        fails += check(reason.split("\n")[1:] == [TRANSCRIPT_NEXT_STEP], f"對話紀錄 deny 第二行是固定文字（got {reason!r}）")
+        fails += check(guard(bash_payload(fx, "echo x > ~/.claude/projects/p/memory/a.md", "M")) == ("allow", ""),
+                       "Bash 寫 projects 下 memory 的 .md 不被擋")
+
+        fixture_git(fx.claude, "commit", "-q", "--allow-empty", "-m", "pending")
+        payload = bash_payload(fx, f"{PUSH} origin main", "P1")
+        approve_captured(GUARD, payload, fx.env, ask_id="toolu_p1")
+        decision, reason = guard(payload)
+        fails += check(decision == "deny" and "證據缺" in reason and offered_question(reason) is None,
+                       f"push 無快照附有效核准 → 仍 deny 且不附題目（got {decision} {reason!r}）")
+        subprocess.run([sys.executable, PUSH_PLAN, "snapshot", "--repo", fx.claude, "--branch", "main", "--no-fetch"],
+                       env=fx.env, check=True, capture_output=True)
+        decision, reason = approve_offered(GUARD, bash_payload(fx, f"{PUSH} origin main", "P2"), fx.env)
+        fails += check(decision == "ask" and reason.startswith("Push 閘門：指令字面提到"),
+                       f"push 證據齊且快照一致 → 可核准；核准後不再 deny，後續 ask 照舊（got {decision} {reason!r}）")
+
+        flags = ("-I", "-S", "-B")
+        fails += check(hook_decision(GUARD, bash_payload(fx, "ls", "S"), fx.env, CLT_PYTHON, flags) == ("allow", ""),
+                       "CLT python -I -S -B 跑 bash_guard：ls → allow")
+        decision, _ = hook_decision(GUARD, bash_payload(fx, "git branch -D x", "S2"), fx.env, CLT_PYTHON, flags)
+        fails += check(decision == "deny", "CLT python -I -S -B 跑 bash_guard：branch -D → 合法 JSON deny")
+    return fails
+
+
 def main():
     fails = 0
     for cmd, expected in CASES:
@@ -1210,6 +1637,8 @@ def main():
         decide(cmd)
         elapsed = time.monotonic() - started
         fails += check(len(cmd) <= LIMIT and elapsed < 2, f"病態 {cmd[:24]!r} len={len(cmd)} {elapsed:.2f}s < 2s")
+
+    fails += approval_question_cases() + approval_record_cases() + approval_transcript_cases() + approval_gate_cases()
 
     print(f"\n{'ALL PASS' if fails == 0 else str(fails) + ' FAILURES'}")
     sys.exit(1 if fails else 0)

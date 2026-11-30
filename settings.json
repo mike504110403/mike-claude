@@ -73,34 +73,6 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Bash",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 ~/.claude/hooks/bash_guard.py",
-            "timeout": 10,
-            "statusMessage": "檢查危險命令…"
-          },
-          {
-            "type": "command",
-            "command": "python3 ~/.claude/hooks/remote_access_guard.py",
-            "timeout": 5,
-            "statusMessage": "檢查遠端連線…"
-          }
-        ]
-      },
-      {
-        "matcher": "Edit|Write",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 ~/.claude/hooks/file_guard.py",
-            "timeout": 10,
-            "statusMessage": "檢查敏感檔案…"
-          }
-        ]
-      },
-      {
         "matcher": "SendMessage",
         "hooks": [
           {
@@ -108,17 +80,6 @@
             "command": "python3 ~/.claude/hooks/send_guard.py",
             "timeout": 10,
             "statusMessage": "檢查回報格式…"
-          }
-        ]
-      },
-      {
-        "matcher": "Agent|Task",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 ~/.claude/hooks/reviewer_gate.py",
-            "timeout": 10,
-            "statusMessage": "檢查 diff-surface 紀錄…"
           }
         ]
       },

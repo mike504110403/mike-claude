@@ -13,7 +13,7 @@ description: done≠done 驗收積木：工人回報後大腦親驗的固定步�
 
 0. **（多需求／多波並行時）先查看板**：wip.md 有看板就先查——本次驗的是哪個需求、哪條分支、對照哪份 brief，不憑腦中狀態。單需求無看板則略過。
 1. **確認 commit 存在**：`git -C <worktree> log --oneline -5`。要驗的是「即將被合併的那個 commit 裡有什麼」——用 `git show <branch>:<path>` 或 `git diff <base>..<branch>`，**不要 grep worktree 現況**（工作目錄可能有未 commit 的內容，合併進去的分支不含它）。
-2. **範圍對帳**：`git diff --stat` 對 brief 範圍欄——多改的（scope creep）與少改的都要追。
+2. **範圍對帳**：`~/.claude/bin/diff-surface --repo <worktree> --base <切自的 commit> --scope-from <brief.md>` 的「範圍對照」——越界檔（scope creep）與未動的範圍項都要追；brief 沒存成檔或印「未做對照」時，退回 `git diff --stat` 對 brief 範圍欄人工對。
 3. **抽讀關鍵檔**：不信回報宣稱的規格版本，以 commit 內容為準。
 4. **親跑可執行證據**：跑什麼**唯一依據全域 CLAUDE.md「改動面 × 驗證義務」矩陣**（本檔不重抄，防漂移）；指令形式如下：
    - repo 有 `~/.claude/checks/<key>/verify.json` → 一律 `~/.claude/bin/verify-run --repo <worktree> --base <切自的 commit>`（MISSING_ENV 只在帶 `--base` 時掃描），貼結果表與 `RESULT` 行；`NEW_FAIL`、`UNPARSED_FAIL`、`NO_VERBOSE`、`MISSING_ENV` 逐行讀（旗標語意見 `verify-run --help`）。結果表 `SKIP` 欄非零 → 判讀該保證是否真的被驗到（依 VERIFICATION-TRAPS「SKIP 也是綠」），在回報明寫；kind go 的 SKIP 預設阻擋（`SKIP_FAIL`，已裁定的合法 SKIP 登記於 `skip_allow`），generic 不適用。基線本來就紅時加 `--baseline-ref <base ref>` 只讓「base 沒有的新增失敗」算 NEW（不可吸收項照擋；不可搭 `--record`，合併閘門紀錄仍須全吸收）；用 `--baseline-ref` 時，結果表前的 `BASELINE <commit> <ref>` 行要連同結果表一起貼，才分辨得出這是基線版 PASS。

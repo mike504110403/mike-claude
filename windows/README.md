@@ -4,6 +4,8 @@
 
 不走 WSL、不用 tmux（2026-10-11 Mike 裁示）。終端用 WezTerm。
 
+守衛是簡版，不跟 Mac 版同步（2026-12-01 Mike 裁示）：Mac 的 managed 守衛、問卷核准、主 checkout 白名單、verify-run 合併閘門、remote_access_guard、reviewer_gate 這裡都沒有，只有 bash_guard／file_guard／send_guard 三支簡版。
+
 ## 安裝（落地到 `~\.claude`）
 
 前提：Claude Code 原生版、Git for Windows（Git Bash）、WezTerm。依賴用 winget 補：

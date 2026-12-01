@@ -3,7 +3,7 @@ name: browser-tools
 description: 瀏覽器與桌面自動化工具選擇的唯一 source（playwright-cli／Playwright MCP／chrome-devtools MCP／cmux 內嵌瀏覽器 tab／cmux Computer Use 原生 app 代操）。ui-reviewer、/auto-e2e、/bug、/verify、/local-stack、/crawl4ai 涉及瀏覽器時引用；大腦要開瀏覽器給 Mike 看、或選自動化工具時載入。
 ---
 
-# /browser-tools — 瀏覽器工具鏈（2026-08-27 起；2026-09-18 自 CLAUDE.md 遷入）
+# /browser-tools — 瀏覽器工具鏈
 
 三件自動化工具：**playwright-cli**（shell 指令、低 token、具名 session 可並行）、**Playwright MCP**（accessibility snapshot，探索用）、**chrome-devtools MCP**（僅剩效能診斷：performance trace／lighthouse／heap snapshot，同時 1 個 agent）；另一件**展示窗口**：**cmux 內嵌瀏覽器**（給 Mike 看與手測，不是 agent 驅動工具）。
 
@@ -18,7 +18,7 @@ description: 瀏覽器與桌面自動化工具選擇的唯一 source（playwrigh
 - 多 agent 並行各用具名 session（`playwright-cli -s=<agent名>`），不共用預設 session。
 - **非瀏覽器原生 app、或 Playwright 流程被原生對話框（檔案選擇器、macOS 權限提示）擋住 → cmux Computer Use（MCP `cmux-cua`）**，細則見下節；瀏覽器內的事永遠不用它。
 
-## cmux 內嵌瀏覽器（2026-08-31 起）
+## cmux 內嵌瀏覽器
 
 定位＝Mike 手測入口；/local-stack 起棧就緒後、/auto-e2e 開跑前，自動把地端前端 URL 開進 cmux，不叫 Mike 自己開瀏覽器。**每頁都是加 tab，永不開新 pane、永不搬動 pane**：
 
@@ -27,7 +27,7 @@ description: 瀏覽器與桌面自動化工具選擇的唯一 source（playwrigh
 - **禁用 `browser open`**（會開 split pane）；開完 `focus-pane --pane <主pane>` 拉回焦點；任務收尾 `close-surface --surface <ref>` 清掉自己開的 tab（pane 紀律唯一依據 /feature「派工紀律」）。
 - 非 cmux 環境（無 `$CMUX_BUNDLED_CLI_PATH`）跳過、退回回報 URL。
 
-## cmux Computer Use（2026-09-21 起）
+## cmux Computer Use
 
 定位＝桌面原生 app 的一次性代操，不是測試工具。流程：`start_session` → `launch_app` → `get_window_state`（`include_screenshot:false`）→ element index 操作 → 再 `get_window_state` 驗證 → `end_session`。
 

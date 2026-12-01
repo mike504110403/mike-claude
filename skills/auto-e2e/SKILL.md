@@ -5,7 +5,7 @@ description: on-demand 瀏覽器自動化實測：產 Playwright 腳本 headless
 
 # auto-e2e — Playwright 腳本實測
 
-證據產生器：大腦把流程寫成 Playwright spec、headless 一發跑完（2026-08-20 起取代 Chrome MCP 逐步驅動——腳本比 MCP 快一個數量級、可回放、可平行）。
+證據產生器：大腦把流程寫成 Playwright spec、headless 一發跑完。
 
 ## Runner（共用，零專案污染）
 

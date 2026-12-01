@@ -3,11 +3,12 @@ name: graft
 description: 全域 graft 探路 skill——只在當前 repo 已有 graft/（跑過 graft build）時生效。任何要找程式碼位置、追呼叫鏈、算改動影響面、看檔案 API 面的任務，先用 graft 再 grep／讀檔。
 ---
 
-# graft（全域版，2026-09-08 自 @nanonets/graft 0.15.0 的 skill 模板移植）
+# graft（全域版，移植自 @nanonets/graft 0.15.0 的 skill 模板）
 
 ## 本機慣例（Mike／同事 Ray 共用，覆蓋下方通用說明）
 
 - **先確認 `graft/` 存在**（`ls graft/.graph/wiring.json`）；沒有就照該 repo README「Code graph（graft）」段建：`graft build --lsp --no-gitignore --no-ignore .`。目前只有 Go 後端 repo 建圖（lottery-platform、gold-price）；Vue repo 未驗、不用。
+- 上游模板的 Lifecycle、每輪 tally、MCP 工具清單三節刻意刪除（與本機慣例衝突或已由 MCP server instructions 注入）；升級時比對刪節版。
 - **查詢一律加 `--no-refresh`**：自動 refresh 會把 gopls 的 LSP 邊丟掉；改檔後圖要更新就重跑 `graft build --lsp`。
 - 每個 git worktree 是獨立目錄，**各自 build 一次**（cache 共用、秒級）。
 - `ask` 只吃英文 lexical，中文查不到。
@@ -18,8 +19,8 @@ description: 全域 graft 探路 skill——只在當前 repo 已有 graft/（�
 
 ## 全域接線的維護注意（給大腦）
 
-- 接線全在 `~/.claude`：hook shim `helpers/graft-hooks-global.cjs`（**故意不用原檔名 `graft-hooks.cjs`**——graft 啟動時看到 `<cwd>/.claude/helpers/graft-hooks.cjs` 就會把 cwd 當已接線 repo 重寫整套設定，包含覆蓋本檔與 statusline）、`settings.json` 五個 hook（SessionStart／UserPromptSubmit／PostToolUse×2／Stop）、`~/.claude.json` 的 `mcpServers.graft`。**任何專案 repo 內不放 graft 的 `.claude/` 接線**（Mike 2026-09-08 裁示）。
-- **post-edit 只標 dirty＋印 blast radius，真正重建圖的是 Stop hook**；上游 `sync-run.js` 跑裸 `graft build .` 會把 gopls 邊丟掉（實測 15135→11464 邊），所以 Stop 指令帶 `GRAFT_TEST_SYNC_RUN=~/.claude/helpers/graft-sync-lsp.mjs`，改跑 `build --lsp --no-gitignore --no-ignore`（實測 13s 內恢復 15135 邊）。shim 開頭另有守衛：cwd 沒有 `graft/.graph/wiring.json` 直接退出，大腦 session（cwd=~）與 Vue repo 零副作用。
+- 接線全在 `~/.claude`：hook shim `helpers/graft-hooks-global.cjs`（**故意不用原檔名 `graft-hooks.cjs`**——graft 啟動時看到 `<cwd>/.claude/helpers/graft-hooks.cjs` 就會把 cwd 當已接線 repo 重寫整套設定，包含覆蓋本檔與 statusline）、`settings.json` 五個 hook（SessionStart／UserPromptSubmit／PostToolUse×2／Stop）、`~/.claude.json` 的 `mcpServers.graft`。**任何專案 repo 內不放 graft 的 `.claude/` 接線**。
+- **post-edit 只標 dirty＋印 blast radius，真正重建圖的是 Stop hook**；上游 `sync-run.js` 跑裸 `graft build .` 會把 gopls 邊丟掉，所以 Stop 指令帶 `GRAFT_TEST_SYNC_RUN=~/.claude/helpers/graft-sync-lsp.mjs`，改跑 `build --lsp --no-gitignore --no-ignore`。shim 開頭另有守衛：cwd 沒有 `graft/.graph/wiring.json` 直接退出，大腦 session（cwd=~）與 Vue repo 零副作用。
 - 升級 graft 版本後：手動重跑一次沙箱 `graft init` 取新模板比對本檔與 shim，不要在專案或家目錄跑 `graft init`。
 
 
@@ -31,7 +32,7 @@ graph of who-calls-what. Querying a node costs a few hundred tokens; rebuilding
 that understanding by reading source costs thousands, and misses the edges.
 
 Every command below is `$0`, needs no API key, and returns in under a second.
-There are six of them. **Pick the one that fits the task, run it, act on the
+There are five of them. **Pick the one that fits the task, run it, act on the
 answer; don't chain tools hoping for more. Most tasks need one call.**
 
 ## The tools
@@ -90,19 +91,6 @@ hotspots, straight from the wiring graph.
   `map` alone is the answer: read the hub cards it names; do NOT then skeleton
   or ask your way through every subsystem it lists. `--max-dirs N` widens it.
 
-### 6 · Lifecycle: `graft build` / `graft check`
-Every tool above refreshes the graph itself before answering, so what those tools
-return always describes the code as it is right now — including edits you just made
-and have not committed. You do **not** need to run `build` after editing.
-
-One caveat, if you `grep` the markdown under `graft/` directly: those cards are a
-projection, rebuilt at the end of the turn rather than on each query, so after an edit
-they can lag. The tools above never do — prefer them, and treat a card's spans as
-stale if you have edited that file this turn.
-
-`build` is for the LLM layer (`--deep` adds a concept map; skip unless asked);
-`check` fails when `graft/` is stale, for CI.
-
 ## Scenarios: the shortest path through a coding task
 
 | When you're… | Reach for | Calls |
@@ -138,21 +126,6 @@ you already know where you're working, narrow with `graft ask "<task>" --in <sco
   (a branch switch or unpulled move). Don't read the missing file — `graft grep`
   the symbol to find where it lives now, or run `graft build` to refresh.
 
-## Report what graft saved, every turn
-Each retrieval tool **opens** its output with a `[graft] tokens saved ≈ N` line:
-the estimated tokens that call saved versus reading the files it covers whole.
-Whenever you used any graft tool in a turn, close your reply with a one-line
-tally summing those numbers across every graft call you made, e.g.
-`🌱 graft saved ~12,400 tokens this turn (3 calls)`. A call with no such line
-(tiny files, where the pointers cost as much as the source) saved nothing, so
-skip it. This is the per-turn figure; the statusline carries the running
-session total.
-
-**Never pipe a graft command through `head`, `tail`, or `sed -n`.** Every tool
-is already capped and states what it dropped; clipping it costs you hits you
-asked for, and it silently drops the savings line the statusline's running
-total is parsed from.
-
 ## When graft isn't enough
 - Span truncated ("+N more lines"): open the file at that exact range.
 - A node lacks a detail: ask a more specific question; only then read source at
@@ -160,8 +133,3 @@ total is parsed from.
 - You may also grep / ls / cat inside `graft/` directly (plain markdown;
   `graft/INDEX.md` indexes the nodes), but the tools above are faster and
   exhaustive where it matters, so reach for them first.
-
-When the graft MCP server is connected, these are exposed as tools too:
-`graft_find_code`, `graft_find_all`, `graft_file_api`, `graft_trace_calls` (with
-`direction` / `depth`), `graft_repo_map`, `graft_check_freshness`. Use whichever surface is
-available; the guidance is identical.

@@ -5,13 +5,13 @@ description: 把本地 dev 的累積成果推上 remote 的收尾流程：盤點
 
 # /push — push 前批次收尾
 
-Push 是全域規則裡唯一必經 Mike 明確授權的動作。（各需求的 Mike 手動實測已在 review chain 的 Mike 手測站完成——2026-08-20 起本 skill 不再設批次手測站；多需求並行時 Mike 可自行決定在此加測一輪**組合態**，大腦盤點時主動提醒「本批含 N 個前端需求，要不要組合態走一輪」即可，不強制。）
+Push 是全域規則裡唯一必經 Mike 明確授權的動作。
 
 ## 流程
 
 1. **盤點**：`~/.claude/bin/push-plan snapshot --repo <主checkout> --branch <分支>` 列出即將推上去的 commit 並存快照（最後一行是建議的 push 指令，以 hash 為 src），逐條附一句改動摘要，回報 Mike；含前端需求 ≥2 個時附一句組合態加測提醒。快照＝Mike 看過的凍結內容：步驟 4 由大腦親跑 `push-plan check` 比對，快照後分支又前進 → **把差異回報 Mike、經同意才重跑 snapshot**，不得自行重拍快照繞過。
 2. **發現問題** → 依分流開 /bug 或 /quick 修復，修完回到步驟 1 重新盤點。
-3. **push 前置 gate（2026-08-14 起，兩天部署事故的定則）**：
+3. **push 前置 gate**：
    - **每個要推的分支，推前在本地 build＋test 過**（`go build ./...`＋全套測試綠）——合併/解衝突後沒 build 就推是 CI 掛掉與壞版本上遠端的直接根因。
    - **feature 等級以上、或含 migration 的改動**：push 前必起 **/local-stack** 完整測過——宣告檔含 `prod_data` 的專案（如彩票）即以 prod 副本起棧，等同上線彩排；彩排不過不推。
    - **push 證據**：push 由大腦跑後走問卷核准（經 hook），或由 Mike 以 `!` 執行（不經 hook）；兩種都由大腦在推之前親跑 `gate-evidence check` 驗（步驟 4）。/local-stack 通過後 `~/.claude/bin/gate-evidence record --repo <主checkout> --kind local-stack --note '<結論>'`；`nginx -t` 通過後同上 `--kind nginx-test`。migration 檔要 `db-review`（專案有 `.claude/localstack.json` 才另要 `local-stack`），nginx 檔要 `code-review`＋`nginx-test`；`stage: mvp` 專案不驗。

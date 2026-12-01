@@ -14,11 +14,11 @@ description: 收斂現在進行中的工程（收回所有工人、盤點落地�
 | args 是 `resume`，或（**非自主觸發時**）無工人且專案根目錄有 `.claude/wip.md` | 續作模式                                             |
 | 以上皆不成立                                              | 回報 Mike：沒有進行中的工程也沒有 wip.md，問要做什麼 |
 
-## 自主收斂觸發（2026-09-10 起，Context 預算紀律）
+## 自主收斂觸發
 
 不等 Mike 開口，大腦在下列**階段轉換點**主動判斷要不要收斂（唯一依據全域 CLAUDE.md「Context 預算紀律」階段轉換點列）。**限 Mike 未明示**——他明講 `/wip save`／`resume` 時照他的走，本節不介入：
 
-- 一個 feature 波次合併回 dev 且**階段四全數走完（含三清）**——此時工程已死亡、無未竟事項，**不落 wip.md**（落了也會與三清打架：階段四步驟 5 清 worktree、步驟 7 刪 wip.md，見 /feature-flow）
+- 一個 feature 波次合併回 dev 且**階段四全數走完（含三清）**——此時工程已死亡、無未竟事項，**不落 wip.md**（落了也會與三清打架：階段四步驟 6 清 worktree、步驟 8 刪 wip.md，見 /feature-flow）
 - 一波派工全部驗收＋review 通過、下一波 brief 尚未動筆
 - 同一 session 內已完成 ≥2 個獨立需求（**同 repo 內計數**；跨 repo 的需求各自落各自專案的 `.claude/wip.md`）
 
@@ -37,7 +37,7 @@ description: 收斂現在進行中的工程（收回所有工人、盤點落地�
 
 ## 收斂模式（收工人 → 盤點 → 落檔）
 
-1. **盤點工人**：具名 teammate（implementer）讀 `~/.claude/teams/session-<id>/config.json` 的 `members[]`（含每個工人的完整 prompt，可直接當 brief 摘要引用；**TaskList 看不到具名工人**，2026-08-12 實測）；subagent（reviewer／scout 等）用 TaskList 盤。
+1. **盤點工人**：具名 teammate（implementer）讀 `~/.claude/teams/session-<id>/config.json` 的 `members[]`（含每個工人的完整 prompt，可直接當 brief 摘要引用；**TaskList 看不到具名工人**）；subagent（reviewer／scout 等）用 TaskList 盤。
 2. **抓最後進度**：teammate 逐一 SendMessage 要目前進度（TaskOutput 對具名工人無效）；subagent 用 TaskOutput；有報告落檔的直接讀檔。
 3. **收回工人**：teammate 逐一 TaskStop（吃工人名字）；跑中的 subagent TaskStop 帶 id（讀報型角色沒有落地物，直接停即可）。全部收完才進下一步。
 4. **盤點落地狀態**（每個工人的 worktree / 分支逐一查，不信工人回報）：
@@ -92,7 +92,7 @@ description: 收斂現在進行中的工程（收回所有工人、盤點落地�
 ## 續作模式（讀檔 → 對帳 → 接手）
 
 1. 讀 `.claude/wip.md`。
-2. **撞車檢查（對帳前必做，2026-08-11 兩 session 互踩定則）**：先 ListAgents 查有無 busy 的 peer session；比對 wip.md 記載進度 vs 磁碟實況的**時間線**——實況超前交接檔＝可能有人正在做，先問 Mike 再接手。「幫我看 X」這類措辭在有進行中 session 時優先解讀為「查看回報」而非「接手執行」。
+2. **撞車檢查（對帳前必做）**：先 ListAgents 查有無 busy 的 peer session；比對 wip.md 記載進度 vs 磁碟實況的**時間線**——實況超前交接檔＝可能有人正在做，先問 Mike 再接手。「幫我看 X」這類措辭在有進行中 session 時優先解讀為「查看回報」而非「接手執行」。
 3. **對帳**：逐項驗證 wip.md 記的分支、worktree、commit hash 與現況相符（有波次看板的，逐波驗證分支存在與階段相符）；不符以現況為準，更新 wip.md 再繼續。
 4. 向 Mike 摘要：之前做到哪、下一步是什麼。
 5. 從「下一步」照全域工作流繼續（該討論的先討論、該派工的走 /feature-flow + /brief）。

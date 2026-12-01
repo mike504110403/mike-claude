@@ -162,7 +162,7 @@ new_repo; put services/withdraw_fee.go 'package s
 printf '%s' "$OUT" | python3 -c 'import json,sys; json.load(sys.stdin)' 2>/dev/null
 assert_eq "--json 可解析" 0 $?
 KEYS="$(printf '%s' "$OUT" | python3 -c 'import json,sys; print(" ".join(sorted(json.load(sys.stdin))))' 2>/dev/null)"
-assert_eq "--json 欄位" "bruno_sync categories lane_floor new_comments reviewer_floor_note reviewers stat surface" "$KEYS"
+assert_eq "--json 欄位" "bruno_sync categories lane_floor new_comments reviewer_floor_note reviewers scope_check stat surface test_weakening" "$KEYS"
 
 echo "--- --include-worktree ---"
 new_repo; put svc/a.go 'package a'; commit_all
@@ -492,7 +492,7 @@ assert_eq "record.lane_floor" "/feature（硬排除：金流）" "$(json_field "
 assert_eq "record.categories 是類別名清單" "金流" "$(json_field "$REC" '",".join(d["categories"])')"
 assert_eq "record.time 是 +00:00 形 ISO8601" 1 \
   "$(json_field "$REC" 'int(d["time"].endswith("+00:00") and __import__("datetime").datetime.fromisoformat(d["time"]).utcoffset().total_seconds()==0)')"
-assert_eq "record 欄位齊全" "base,categories,checkout_head,head,lane_floor,repo,reviewers,time,worktree" "$(json_field "$REC" '",".join(sorted(d))')"
+assert_eq "record 欄位齊全" "base,categories,checkout_head,head,lane_floor,repo,reviewers,scope_check,test_weakening,time,worktree" "$(json_field "$REC" '",".join(sorted(d))')"
 
 echo "--- --record：--head、--include-worktree、覆寫 ---"
 new_repo; fresh_state; put svc/a.go 'package a'; commit_all
@@ -578,6 +578,375 @@ assert_eq "失敗時不留 state" 0 "$(path_exists "$STATE")"
 printf 'x' > "$TMP/state-is-file"
 OUT="$(DIFF_SURFACE_STATE="$TMP/state-is-file" "$DIFF_SURFACE" --repo "$REPO" --base base --record 2>&1)"; RC=$?
 assert_eq "state 路徑是檔案 → diff-surface exit 2" 2 "$RC"
+unset DIFF_SURFACE_STATE
+
+echo "--- 測試弱化訊號 ---"
+mark_base() { (cd "$REPO" && git tag -f base) >/dev/null 2>&1; }
+GO_TESTS='package s
+func TestA(t *testing.T) {
+	assert.Equal(t, 1, f())
+	assert.Equal(t, 2, g())
+	if bad() {
+		t.Errorf("bad")
+	}
+}
+func TestB(t *testing.T) {
+	require.NoError(t, h())
+}'
+new_repo; put svc/a_test.go "$GO_TESTS"; commit_all; mark_base
+put svc/a_test.go "$(printf '%s\n' "$GO_TESTS" | grep -v 'assert.Equal(t, 2, g())')"; commit_all; run
+assert_contains "刪一條 assert → -1/+0" "$(section 測試弱化訊號)" "svc/a_test.go -1/+0"
+assert_not_contains "assert 只刪 → 沒有刪除的測試函式" "$(section 測試弱化訊號)" "TestA"
+new_repo; put svc/a_test.go "$GO_TESTS"; commit_all; mark_base
+put svc/a_test.go "$(printf '%s\n' "$GO_TESTS" | sed 's/assert.Equal(t, 2, g())/assert.NotEqual(t, 2, g())/')"; commit_all; run
+assert_eq "刪改同數（翻轉斷言）→ 不報" "無" "$(section 測試弱化訊號)"
+new_repo; put svc/a_test.go "$GO_TESTS"; commit_all; mark_base
+put svc/a_test.go "$(printf '%s\n' "$GO_TESTS" | sed 's/assert.Equal(t, 2, g())/assert.Equal(t, 2, g())\
+	assert.Equal(t, 3, g())/')"; commit_all; run
+assert_eq "斷言淨增 → 不報" "無" "$(section 測試弱化訊號)"
+new_repo; put svc/a_test.go "$GO_TESTS"; commit_all; mark_base
+put svc/a_test.go 'package s
+func TestA(t *testing.T) {
+	assert.Equal(t, 1, f())
+	assert.Equal(t, 2, g())
+	if bad() {
+		t.Errorf("bad")
+	}
+}'; commit_all; run
+assert_contains "刪除測試函式 → 列檔與名" "$(section 測試弱化訊號)" "svc/a_test.go:9 TestB"
+assert_not_contains "留下的測試函式不列" "$(section 測試弱化訊號)" "TestA"
+assert_contains "刪除測試函式連帶的斷言減少" "$(section 測試弱化訊號)" "svc/a_test.go -1/+0"
+new_repo; put svc/a_test.go "$GO_TESTS"; commit_all; mark_base
+put svc/a_test.go 'package s
+func TestA(t *testing.T) {
+	assert.Equal(t, 1, f())
+	assert.Equal(t, 2, g())
+	if bad() {
+		t.Errorf("bad")
+	}
+}'
+put svc/b_test.go 'package s
+func TestB(t *testing.T) {
+	require.NoError(t, h())
+}'; commit_all; run
+assert_not_contains "測試函式搬到別的測試檔（新增行重現）→ 不列為刪除" "$(section 測試弱化訊號)" "TestB"
+new_repo; put svc/a_test.go "$GO_TESTS"; commit_all; mark_base
+put svc/a_test.go "$(printf '%s\n' "$GO_TESTS" | sed 's/^func TestB(t \*testing.T) {/func TestB(t *testing.T) {\
+	t.Skip("later")/')"; commit_all; run
+assert_contains "新增 t.Skip( → 列檔與行號" "$(section 測試弱化訊號)" "svc/a_test.go:10 t.Skip(\"later\")"
+new_repo; put svc/a_test.go "$GO_TESTS"; commit_all; mark_base
+git -C "$REPO" rm -q svc/a_test.go; commit_all; run
+assert_contains "整檔刪除的測試檔 → 斷言減少" "$(section 測試弱化訊號)" "svc/a_test.go -4/+0"
+assert_contains "整檔刪除 → 列出 TestA" "$(section 測試弱化訊號)" "svc/a_test.go:2 TestA"
+new_repo; put svc/a.go 'package s
+func f() { assert.Equal(1, 1) }'; commit_all; mark_base
+put svc/a.go 'package s
+func f() {}'; commit_all; run
+assert_eq "非測試檔刪 assert → 不報" "無" "$(section 測試弱化訊號)"
+
+new_repo; put web/a.spec.ts "describe('x', () => {
+  it('keeps', () => { expect(1).toBe(1) })
+  it('goes', () => {
+    expect(2).toBe(2)
+    expect(3).toBe(3)
+  })
+})"; commit_all; mark_base
+put web/a.spec.ts "describe('x', () => {
+  it('keeps', () => { expect(1).toBe(1) })
+  it.skip('later', () => {})
+})"; commit_all; run
+assert_contains "TS：expect 淨減 -2/+0" "$(section 測試弱化訊號)" "web/a.spec.ts -2/+0"
+assert_contains "TS：刪除 it 名稱" "$(section 測試弱化訊號)" "web/a.spec.ts:3 goes"
+assert_not_contains "TS：留下的 it 不列" "$(section 測試弱化訊號)" "keeps"
+assert_contains "TS：新增 .skip(" "$(section 測試弱化訊號)" "web/a.spec.ts:3 it.skip('later', () => {})"
+new_repo; put web/a.test.js "xit('later', () => {})"; commit_all; run
+assert_contains "JS：新增 xit(" "$(section 測試弱化訊號)" "web/a.test.js:1 xit('later', () => {})"
+
+new_repo; put app/a_test.dart "void main() {
+  test('adds', () { expect(1, 1); });
+  test('gone', () { expect(2, 2); });
+}"; commit_all; mark_base
+put app/a_test.dart "@Skip('later')
+void main() {
+  test('adds', () { expect(1, 1); });
+}"; commit_all; run
+assert_contains "Dart：expect 淨減" "$(section 測試弱化訊號)" "app/a_test.dart -1/+0"
+assert_contains "Dart：刪除 test 名稱" "$(section 測試弱化訊號)" "app/a_test.dart:3 gone"
+assert_contains "Dart：新增 @Skip" "$(section 測試弱化訊號)" "app/a_test.dart:1 @Skip('later')"
+
+new_repo; put tests/test_x.py 'import unittest
+class T(unittest.TestCase):
+    def test_keep(self):
+        self.assertEqual(1, 1)
+    def test_gone(self):
+        self.assertTrue(True)
+        assert 1 == 1'; commit_all; mark_base
+put tests/test_x.py 'import unittest
+class T(unittest.TestCase):
+    @unittest.skip("later")
+    def test_keep(self):
+        self.assertEqual(1, 1)'; commit_all; run
+assert_contains "Python：斷言淨減（self.assert＋裸 assert）" "$(section 測試弱化訊號)" "tests/test_x.py -2/+0"
+assert_contains "Python：刪除 def test_" "$(section 測試弱化訊號)" "tests/test_x.py:5 test_gone"
+assert_not_contains "Python：留下的 def test_ 不列" "$(section 測試弱化訊號)" "test_keep"
+assert_contains "Python：新增 @unittest.skip" "$(section 測試弱化訊號)" "tests/test_x.py:3 @unittest.skip(\"later\")"
+new_repo; put svc/x_test.py 'def test_a():
+    pass'; commit_all; mark_base
+put svc/x_test.py '@pytest.mark.skip(reason="x")
+def test_a():
+    pass'; commit_all; run
+assert_contains "Python：新增 pytest.mark.skip" "$(section 測試弱化訊號)" "svc/x_test.py:1 @pytest.mark.skip"
+
+echo "--- 測試弱化訊號：JSON 與紀錄 ---"
+new_repo; fresh_state; put svc/a_test.go "$GO_TESTS"; commit_all; mark_base
+put svc/a_test.go 'package s
+func TestA(t *testing.T) {
+	t.Skip("x")
+}'; commit_all
+OUT="$("$DIFF_SURFACE" --repo "$REPO" --base base --json --record 2>/dev/null)"
+assert_eq "--json test_weakening.assertion_drops" "svc/a_test.go -4/+0" \
+  "$(printf '%s' "$OUT" | python3 -I -c 'import json,sys; d=json.load(sys.stdin)["test_weakening"]["assertion_drops"]["items"][0]; print("%s -%d/+%d" % (d["file"], d["removed"], d["added"]))')"
+assert_eq "--json test_weakening.deleted_tests" "TestB" \
+  "$(printf '%s' "$OUT" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["test_weakening"]["deleted_tests"]["items"][0]["name"])')"
+assert_eq "--json test_weakening.assertion_total" "4/0" \
+  "$(printf '%s' "$OUT" | python3 -I -c 'import json,sys; d=json.load(sys.stdin)["test_weakening"]["assertion_total"]; print("%d/%d" % (d["removed"], d["added"]))')"
+assert_eq "--json 未給 --scope-from → scope_check 為 null" "None" \
+  "$(printf '%s' "$OUT" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["scope_check"])')"
+REC="$(rec_file "$REPO")"
+assert_eq "record.test_weakening 帶新增 skip" "svc/a_test.go" "$(json_field "$REC" 'd["test_weakening"]["added_skips"]["items"][0]["file"]')"
+new_repo; fresh_state; put svc/a_test.go 'package s'; commit_all; mark_base
+body=""; i=0
+while [ $i -lt 60 ]; do body="$body
+func TestN$i(t *testing.T) { t.Skip() }"; i=$((i + 1)); done
+put svc/a_test.go "package s$body"; commit_all; run --record
+assert_contains "skip 超過上限 → 註明另有筆數" "$(section 測試弱化訊號)" "另有 40 筆"
+assert_eq "record 內每類最多留上限筆" 20 "$(json_field "$(rec_file "$REPO")" 'len(d["test_weakening"]["added_skips"]["items"])')"
+assert_eq "record.test_weakening 計數仍是全量" 60 "$(json_field "$(rec_file "$REPO")" 'd["test_weakening"]["added_skips"]["count"]')"
+
+echo "--- --scope-from ---"
+BRIEF="$TMP/brief.md"
+cat > "$BRIEF" <<'EOF'
+# brief
+
+- 路徑 `outside/before.go` 不算範圍（範圍節之前）
+
+## 範圍（只動這些）
+
+動 `svc/a.go`、`svc/c.go`、`docs/`，測試 `svc/*_test.go`。
+旗標 `--scope-from <brief.md>`、指令 `git status` 與 `func Test\w+` 都不是路徑。
+
+## 非目標
+
+不碰 `later/never.go`。
+EOF
+new_repo; put svc/a.go 'package s'; put svc/b.go 'package s'; put svc/a_test.go 'package s'; put docs/x.md 'x'; put other/z_test.go 'package o'; commit_all
+run --scope-from "$BRIEF"
+SC="$(section 範圍對照)"
+assert_contains "範圍對照段存在並標來源" "$SC" "來源：${BRIEF}（範圍項 4 個）"
+assert_contains "越界檔列出 svc/b.go" "$SC" "svc/b.go"
+assert_not_contains "範圍內的 svc/a.go 不算越界" "$(printf '%s\n' "$SC" | sed -n '/越界檔/,/未動/p')" "svc/a.go"
+assert_not_contains "目錄項 docs/ 涵蓋 docs/x.md" "$(printf '%s\n' "$SC" | sed -n '/越界檔/,/未動/p')" "docs/x.md"
+assert_contains "未動的範圍項列 svc/c.go" "$SC" "svc/c.go"
+assert_not_contains "有動到的範圍項不列為未動" "$(printf '%s\n' "$SC" | sed -n '/未動的範圍項/,/越界測試檔/p')" "svc/a.go"
+assert_contains "越界測試檔降為提示行" "$SC" "越界測試檔（提示，不計越界）："
+assert_contains "越界測試檔列出 other/z_test.go" "$(printf '%s\n' "$SC" | sed -n '/越界測試檔/,$p')" "other/z_test.go"
+assert_not_contains "越界測試檔不進越界檔" "$(printf '%s\n' "$SC" | sed -n '/越界檔/,/未動/p')" "other/z_test.go"
+assert_not_contains "範圍節之後的 later/never.go 不算範圍項" "$SC" "later/never.go"
+assert_not_contains "範圍節之前的 outside/before.go 不算範圍項" "$SC" "outside/before.go"
+assert_not_contains "含空白或括號的 code 不當路徑" "$SC" "scope-from"
+assert_eq "exit 0" 0 "$RC"
+run
+assert_not_contains "未給 --scope-from → 沒有範圍對照段" "$OUT" "## 範圍對照"
+
+new_repo; put svc/a.go 'package s'; commit_all
+printf '## 範圍\n\n只動 `svc/*.go` 與 `svc/a.go`。\n' > "$BRIEF"
+run --scope-from "$BRIEF"
+assert_contains "glob 涵蓋 → 越界檔無" "$(section 範圍對照)" "越界檔：無"
+assert_contains "兩項都有動 → 未動項無" "$(section 範圍對照)" "未動的範圍項：無"
+printf '## 範圍\n\n只動 `a.go`。\n' > "$BRIEF"
+run --scope-from "$BRIEF"
+assert_contains "不含斜線的項比對檔名" "$(section 範圍對照)" "越界檔：無"
+printf '## 範圍\n\n只動 `svc`。\n' > "$BRIEF"
+run --scope-from "$BRIEF"
+assert_contains "無斜線無副檔名的字不是路徑項" "$(section 範圍對照)" "範圍節沒有路徑形式的 inline code 項"
+
+printf '# brief\n\n## 目標\n\n改 `svc/a.go`。\n' > "$BRIEF"
+run --scope-from "$BRIEF"
+assert_contains "找不到範圍節 → 明確訊息" "$(section 範圍對照)" "找不到範圍節"
+assert_not_contains "找不到範圍節 → 不當成全部越界" "$(section 範圍對照)" "svc/a.go"
+assert_eq "找不到範圍節 → exit 0" 0 "$RC"
+printf '## 範圍\n\n沒有任何 code。\n\n## 其他\n' > "$BRIEF"
+run --scope-from "$BRIEF"
+assert_contains "範圍節無路徑項 → 明確訊息" "$(section 範圍對照)" "範圍節沒有路徑形式的 inline code 項"
+assert_not_contains "範圍節無路徑項 → 不當成全部越界" "$(section 範圍對照)" "svc/a.go"
+run --scope-from "$TMP/no-such-brief.md"
+assert_eq "brief 檔不存在 → exit 2" 2 "$RC"
+
+echo "--- --scope-from：--json 與紀錄 ---"
+new_repo; fresh_state; put svc/a.go 'package s'; put svc/b.go 'package s'; commit_all
+printf '## 範圍\n\n只動 `svc/a.go`、`svc/c.go`。\n' > "$BRIEF"
+OUT="$("$DIFF_SURFACE" --repo "$REPO" --base base --json --scope-from "$BRIEF" --record 2>/dev/null)"
+assert_eq "--json scope_check.out_of_scope" "svc/b.go" \
+  "$(printf '%s' "$OUT" | python3 -I -c 'import json,sys; print(",".join(json.load(sys.stdin)["scope_check"]["out_of_scope"]["items"]))')"
+assert_eq "--json scope_check.unused_items" "svc/c.go" \
+  "$(printf '%s' "$OUT" | python3 -I -c 'import json,sys; print(",".join(json.load(sys.stdin)["scope_check"]["unused_items"]["items"]))')"
+assert_eq "record.scope_check.out_of_scope" "svc/b.go" "$(json_field "$(rec_file "$REPO")" '",".join(d["scope_check"]["out_of_scope"]["items"])')"
+unset DIFF_SURFACE_STATE
+
+echo "--- 測試弱化訊號：註解行、改名、舊檔行號、JS 誤中 ---"
+new_repo; put svc/a_test.go "$GO_TESTS"; commit_all; mark_base
+put svc/a_test.go "$(printf '%s\n' "$GO_TESTS" | sed 's|require.NoError(t, h())|// require.NoError(t, h())|')"; commit_all; run
+assert_contains "把斷言註解掉 → -1/+0" "$(section 測試弱化訊號)" "svc/a_test.go -1/+0"
+new_repo; put svc/a_test.go "$GO_TESTS"; commit_all; mark_base
+put svc/a_test.go "$(printf '%s\n' "$GO_TESTS" | sed 's|^func TestB|// func TestB|')"; commit_all; run
+assert_contains "把 func TestB 註解掉 → 列名" "$(section 測試弱化訊號)" "svc/a_test.go:9 TestB"
+new_repo; put svc/a_test.go "$GO_TESTS"; commit_all; mark_base
+put svc/a_test.go "$(printf '%s\n' "$GO_TESTS" | sed 's|^func TestA(t \*testing.T) {|func TestA(t *testing.T) {\
+	// t.Skip("x")|')"; commit_all; run
+assert_eq "新增的註解行裡的 t.Skip( 不算 skip" "無" "$(section 測試弱化訊號)"
+new_repo; put svc/a_test.go "$GO_TESTS"; commit_all; mark_base
+put svc/a_test.go "package s
+import \"testing\"
+$(printf '%s\n' "$GO_TESTS" | sed -n '2,8p')"; commit_all; run
+assert_contains "刪除行記舊檔行號（前面插入行不影響）" "$(section 測試弱化訊號)" "svc/a_test.go:9 TestB"
+new_repo; put svc/a_test.go "$GO_TESTS"; commit_all; mark_base
+put svc/a_test.go "$(printf '%s\n' "$GO_TESTS" | sed -n '1,8p')"
+put svc/b_test.go 'package s
+func TestB(t *testing.T) {
+	require.NoError(t, h())
+}'; commit_all; run
+assert_contains "搬移：來源檔逐檔淨減" "$(section 測試弱化訊號)" "svc/a_test.go -1/+0"
+assert_contains "搬移：合計 -1/+1 可辨為改名" "$(section 測試弱化訊號)" "所有測試檔合計 -1/+1"
+new_repo; put svc/a_test.go "$GO_TESTS"; commit_all; run
+assert_not_contains "只新增測試檔且無訊號 → 沒有合計行" "$(section 測試弱化訊號)" "合計"
+new_repo; put web/a.spec.ts "const ok = /re/.test('a')
+it('keeps', () => {})"; commit_all; mark_base
+put web/a.spec.ts "it('keeps', () => {})"; commit_all; run
+assert_eq "JS：/re/.test('a') 不當成測試名" "無" "$(section 測試弱化訊號)"
+new_repo; put web/a.spec.ts "obj.it('hidden', () => {})
+test('real', () => {})"; commit_all; mark_base
+put web/a.spec.ts "const x = 1"; commit_all; run
+assert_contains "JS：獨立的 test( 仍被抓到" "$(section 測試弱化訊號)" "web/a.spec.ts:2 real"
+assert_not_contains "JS：obj.it( 不當成測試名" "$(section 測試弱化訊號)" "hidden"
+
+echo "--- 紀錄大小：最壞情況仍被 reviewer_gate 收下 ---"
+HOOK_GATE="$(cd "$(dirname "$0")/../.." && pwd)/hooks/reviewer_gate.py"
+gate_reads() { # gate_reads <紀錄檔>：reviewer_gate 的 read_record 是否收下
+  python3 -I -B -c '
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("reviewer_gate", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+module.read_record(sys.argv[2])
+print("accepted")' "$HOOK_GATE" "$1" 2>&1 | tail -n 1
+}
+new_repo; fresh_state
+python3 -I -B - "$REPO" <<'PY'
+import os, subprocess, sys
+repo = sys.argv[1]
+deep = os.path.join(*["d" * 100, "e" * 100])
+longname = "T" * 400
+for i in range(30):
+    d = os.path.join(repo, deep, f"p{i}")
+    os.makedirs(d, exist_ok=True)
+    body = "package s\n" + "".join(f"func Test{longname}{j}(t *testing.T) {{\n\tassert.Equal(t, 1, 1)\n}}\n" for j in range(3))
+    open(os.path.join(d, "x_test.go"), "w").write(body)
+subprocess.run(["git", "-C", repo, "add", "-A"], check=True)
+subprocess.run(["git", "-C", repo, "commit", "-q", "-m", "tests"], check=True)
+subprocess.run(["git", "-C", repo, "tag", "-f", "base"], check=True, capture_output=True)
+for i in range(30):
+    d = os.path.join(repo, deep, f"p{i}")
+    body = "package s\n" + "".join(f"func Keep{j}(t *testing.T) {{\n\tt.Skip(\"{'z' * 400}\")\n}}\n" for j in range(3))
+    open(os.path.join(d, "x_test.go"), "w").write(body)
+    open(os.path.join(d, "y.go"), "w").write("package s\n")
+subprocess.run(["git", "-C", repo, "add", "-A"], check=True)
+subprocess.run(["git", "-C", repo, "commit", "-q", "-m", "weaken"], check=True)
+scope = "## 範圍\n\n" + "".join(f"`{'q' * 100}/{'r' * 100}/f{i}.go`\n" for i in range(400))
+open(os.path.join(repo, "..", "worst-brief.md"), "w").write(scope)
+PY
+run --record --scope-from "$TMP/worst-brief.md"
+REC="$(rec_file "$REPO")"
+assert_eq "最壞情況 exit 0" 0 "$RC"
+assert_eq "最壞情況紀錄 ≤ 64KB" 1 "$(python3 -I -c 'import sys; print(int(len(open(sys.argv[1], encoding="utf-8").read()) <= 65536))' "$REC")"
+assert_eq "最壞情況紀錄被 reviewer_gate 收下" "accepted" "$(gate_reads "$REC")"
+assert_eq "最壞情況計數是全量（刪除的測試 90 個）" 90 "$(json_field "$REC" 'd["test_weakening"]["deleted_tests"]["count"]')"
+assert_eq "最壞情況字串欄位被截斷（≤120 字）" 1 "$(json_field "$REC" 'int(all(len(i["name"]) <= 120 and len(i["file"]) <= 120 for i in d["test_weakening"]["deleted_tests"]["items"]))')"
+assert_eq "scope_check.patterns 也有上限" 20 "$(json_field "$REC" 'len(d["scope_check"]["patterns"]["items"])')"
+
+DS_MODULE='
+import importlib.machinery, importlib.util, sys
+sys.dont_write_bytecode = True
+loader = importlib.machinery.SourceFileLoader("ds", sys.argv[1])
+ds = importlib.util.module_from_spec(importlib.util.spec_from_loader("ds", loader))
+loader.exec_module(ds)
+'
+assert_eq "序列化超限 → 降級只留 count" "ok" "$(python3 -I -B -c "$DS_MODULE"'
+block = {"count": 3000, "items": ["x" * 100] * 3000, "more": 0}
+record = {"repo": "/r", "test_weakening": {"added_skips": block}, "scope_check": {"patterns": block}}
+out = __import__("json").loads(ds.serialize_record(record))
+assert len(ds.serialize_record(record)) <= ds.RECORD_MAX_CHARS
+assert out["test_weakening"]["added_skips"] == {"count": 3000, "items": [], "more": 3000}
+assert out["scope_check"]["patterns"]["items"] == []
+print("ok")' "$DIFF_SURFACE")"
+assert_eq "降級後仍超限 → 拒寫（ValueError）" "raised" "$(python3 -I -B -c "$DS_MODULE"'
+record = {"repo": "x" * 70000, "test_weakening": {}, "scope_check": None}
+try:
+    ds.serialize_record(record)
+except ValueError:
+    print("raised")' "$DIFF_SURFACE")"
+
+echo "--- --scope-from：範圍項過濾與標題 ---"
+new_repo; put svc/a.go 'package s'; put svc/b.go 'package s'; put docs/x.md 'x'; commit_all
+printf '## 範圍\n\n動 `svc/a.go`。\n先讀 `hooks/x.py`，只讀不改。\n`other/y.go` 唯讀。\n不碰 `other/z.go`。\n' > "$BRIEF"
+run --scope-from "$BRIEF"
+assert_contains "只讀／唯讀／不改／不碰同行的 code 不收" "$(section 範圍對照)" "（範圍項 1 個）"
+assert_not_contains "只讀的項不進未動的範圍項" "$(section 範圍對照)" "hooks/x.py"
+printf '## 範圍\n\n動 `svc/a.go`、`*.md`、`*.zzz`。\n' > "$BRIEF"
+run --scope-from "$BRIEF"
+assert_not_contains "不含斜線的 glob 用於比對越界" "$(printf '%s\n' "$(section 範圍對照)" | sed -n '/越界檔/,/未動/p')" "docs/x.md"
+assert_contains "越界仍列出沒被 glob 涵蓋的檔" "$(section 範圍對照)" "svc/b.go"
+assert_not_contains "不含斜線的 glob 不列入未動的範圍項" "$(section 範圍對照)" "*.zzz"
+ABS_REPO="$(cd "$REPO" && pwd -P)"
+printf '## 範圍\n\n動 `%s/svc/a.go`，另有 `/etc/hosts`。\n' "$ABS_REPO" > "$BRIEF"
+run --scope-from "$BRIEF"
+assert_contains "repo 根下的絕對路徑剝前綴後收，其餘絕對路徑不收" "$(section 範圍對照)" "（範圍項 1 個）"
+assert_contains "絕對路徑項生效 → svc/b.go 越界" "$(section 範圍對照)" "svc/b.go"
+assert_not_contains "絕對路徑項生效 → svc/a.go 不越界" "$(printf '%s\n' "$(section 範圍對照)" | sed -n '/越界檔/,/未動/p')" "svc/a.go"
+printf '## 範圍外\n\n`svc/a.go`\n' > "$BRIEF"
+run --scope-from "$BRIEF"
+assert_contains "## 範圍外 不是範圍節" "$(section 範圍對照)" "找不到範圍節"
+printf '## 範圍（只動這些）\n\n`svc/a.go`\n' > "$BRIEF"
+run --scope-from "$BRIEF"
+assert_contains "## 範圍（…）全形括號是範圍節" "$(section 範圍對照)" "（範圍項 1 個）"
+printf '## 範圍(只動這些)\n\n`svc/a.go`\n' > "$BRIEF"
+run --scope-from "$BRIEF"
+assert_contains "## 範圍(…) 半形括號是範圍節" "$(section 範圍對照)" "（範圍項 1 個）"
+cat > "$BRIEF" <<'EOF'
+## 目標
+
+```
+## 範圍
+`svc/a.go`
+```
+EOF
+run --scope-from "$BRIEF"
+assert_contains "code fence 內的 ## 範圍 不是標題" "$(section 範圍對照)" "找不到範圍節"
+cat > "$BRIEF" <<'EOF'
+## 範圍
+
+動 `svc/a.go`。
+
+```
+## 假標題 `svc/ghost.go`
+```
+
+動 `svc/b.go`。
+
+## 其他
+EOF
+run --scope-from "$BRIEF"
+assert_contains "fence 內的 ## 不結束範圍節、fence 內 code 不收" "$(section 範圍對照)" "（範圍項 2 個）"
+assert_not_contains "fence 內的 ghost 不是範圍項" "$(section 範圍對照)" "ghost"
 unset DIFF_SURFACE_STATE
 
 echo "TOTAL: $((PASS_COUNT + FAIL_COUNT))  PASS: $PASS_COUNT  FAIL: $FAIL_COUNT"

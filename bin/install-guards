@@ -68,7 +68,7 @@ DROP_IN_NAME = "50-mike-guards.json"
 DROP_IN_LABEL = f"managed-settings.d/{DROP_IN_NAME}"
 DROP_IN_ENV = {"CLAUDE_CODE_SHELL_PREFIX": ""}
 GUARD_FILES = ("hooks/bash_guard.py", "hooks/file_guard.py", "hooks/remote_access_guard.py", "hooks/reviewer_gate.py",
-               "hooks/approval.py", "bin/gate-evidence", "bin/push-plan", "bin/verify-run")
+               "hooks/approval.py", "hooks/push_command.py", "bin/gate-evidence", "bin/push-plan", "bin/verify-run")
 GUARD_DIRS = tuple(sorted({os.path.dirname(rel) for rel in GUARD_FILES}))
 TREE_MODE = "40000"
 REGULAR_BLOB_MODES = ("100644", "100755")

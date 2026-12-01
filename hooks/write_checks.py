@@ -6,8 +6,8 @@
   設定檔 ${WRITE_CHECKS_DIR:-~/.claude/checks}/<key>/write-checks.json
   key＝主 checkout 目錄名去前導「.」（由 `git rev-parse --path-format=absolute --git-common-dir` 求得，
   所以同一 repo 的所有 worktree 共用一份設定）。設定檔不存在 → 直接 exit 0，不跑任何東西。
-  規則與設定刻意放在本機、不進公司 repo；寫入 checks 根（含下述狀態檔）由 file_guard／bash_guard 轉 ask
-  （新增自動執行入口需 Mike 確認）。
+  規則與設定刻意放在本機、不進公司 repo；寫入 checks 根（含下述狀態檔）由 file_guard／bash_guard deny
+  （Edit／Write 可經問卷核准，Bash 寫入不可核准；新增自動執行入口需 Mike 確認）。
 
 設定的信任條件（不符 → 不跑任何 check，systemMessage「write_checks：<key> 設定檔權限不安全，已略過（<細節>）」）：
   checks 根目錄、設定所在目錄與設定檔都不是 symlink、owner 都是本人 uid、都不是 group／world 可寫。

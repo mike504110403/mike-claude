@@ -84,6 +84,22 @@ def approval_cases(home):
     check(approve_offered(GUARD, notebook, env) == ("allow", ""), "NotebookEdit 寫受保護路徑 → 可核准，核准後 allow")
     checks_write = file_payload(home, "Write", os.path.join(claude, "checks", "k", "verify.json"), content="{}")
     check(approve_offered(GUARD, checks_write, env) == ("allow", ""), "寫 checks（CHECKS_DENIAL）→ 可核准，核准後 allow")
+    for target in (os.path.join(home, ".gitconfig"), os.path.join(home, ".config", "git", "config"),
+                   os.path.join(home, ".GitConfig")):
+        gitconfig = file_payload(home, "Write", target, content="[alias]\n  x = !sh\n")
+        verdict, reason = guard(gitconfig)
+        check(verdict == "deny" and "全域 git 設定" in reason.split("\n")[0],
+              f"Write 寫 {target} → deny（got {verdict}, {reason!r}）")
+        check(approve_offered(GUARD, gitconfig, env) == ("allow", ""), f"Write 寫 {target} → 可核准，核准後 allow")
+    for target in (os.path.join(claude, "HOOKS", "x.py"), os.path.join(claude, "Settings.JSON")):
+        verdict, reason = guard(file_payload(home, "Write", target, content="x"))
+        check(verdict == "deny" and PROTECTED_REASON in reason, f"大小寫不同的受保護路徑 {target} → deny（got {reason!r}）")
+    check(guard(file_payload(home, "Write", os.path.join(home, ".config", "git", "ignore"), content="x"))[0] == "allow",
+          "~/.config/git 下的其他檔照常可寫")
+    for target in (os.path.join(claude, ".git", "HEAD"), os.path.join(claude, ".git", "refs", "heads", "main"),
+                   os.path.join(claude, ".git", "packed-refs")):
+        verdict, reason = guard(file_payload(home, "Write", target, content="x"))
+        check(verdict == "deny" and PROTECTED_REASON in reason, f"Write 寫主 checkout 的 git ref {target} → deny（got {reason!r}）")
 
     for payload, label in (
             (file_payload(home, "Write", transcript, content="{}\n"), "Write 寫 projects 下的 abc.jsonl"),
@@ -207,7 +223,7 @@ def main():
                             (os.path.join(home, ".claude", "hooksfoo", "x.py"), "前綴相同的 hooksfoo"),
                             (os.path.join(home, ".claude", "settings.json.bak"), "settings.json.bak"),
                             (os.path.join(home, ".claude", "statements", "x"), "前綴相同的 statements"),
-                            (os.path.join(home, ".claude", ".git", "HEAD"), ".git 其他檔"),
+                            (os.path.join(home, ".claude", ".git", "description"), ".git 其他檔"),
                             (os.path.join(home, ".claude", "skills", "hooks", "x.py"), "其他目錄下的 hooks"),
                             (os.path.join(home, "mike-claude-feature-x", "hooks", "bash_guard.py"), "worktree 的 hooks"),
                             (os.path.join(home, "mike-claude-feature-x", "settings.json"), "worktree 的 settings.json"),

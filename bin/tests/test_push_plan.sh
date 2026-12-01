@@ -302,6 +302,18 @@ assert_eq "21 一致 exit 0" 0 $?
 assert_contains "21 \\r 留在同一行" "$OUT" "$(git -C "$A" log -1 --format=%h HEAD~1) evil"$'\r'"forged one"
 assert_contains "21 U+2028 留在同一行" "$OUT" "$(git -C "$A" log -1 --format=%h HEAD) evil"$' '"forged two"
 
+# ---------- 22. 主 checkout 路徑含空白：建議指令的 -C 路徑加引號，一般路徑不加 ----------
+new_fixture "c22 spaced"
+commit "$A" one
+OUT="$("$PUSH_PLAN" snapshot --repo "$A" --no-fetch 2>&1)"
+assert_eq "22 snapshot exit 0" 0 $?
+LAST="$(printf '%s\n' "$OUT" | tail -n 1)"
+assert_eq "22 建議指令 -C 路徑加單引號" "git -C '$(physical_path "$A")' push origin $(git -C "$A" rev-parse dev):dev" "$LAST"
+new_fixture c22plain
+commit "$A" one
+LAST="$("$PUSH_PLAN" snapshot --repo "$A" --no-fetch 2>&1 | tail -n 1)"
+assert_eq "22 一般路徑不加引號" "git -C $(physical_path "$A") push origin $(git -C "$A" rev-parse dev):dev" "$LAST"
+
 # ---------- --help ----------
 OUT="$("$PUSH_PLAN" --help 2>&1)"
 assert_eq "help exit 0" 0 $?

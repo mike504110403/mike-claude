@@ -25,7 +25,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 WORKTREE = os.path.dirname(os.path.dirname(HERE))
 INSTALLER = os.path.join(WORKTREE, "bin", "install-guards")
 GUARD_FILES = ("hooks/bash_guard.py", "hooks/file_guard.py", "hooks/remote_access_guard.py", "hooks/reviewer_gate.py",
-               "hooks/approval.py", "bin/gate-evidence", "bin/push-plan", "bin/verify-run")
+               "hooks/approval.py", "hooks/push_command.py", "bin/gate-evidence", "bin/push-plan", "bin/verify-run")
 HOOK_PYTHON = "/Library/Developer/CommandLineTools/usr/bin/python3"
 SUDO = "/usr/bin/sudo"
 TERMINAL_PROMPT = "請 Mike 在終端機（cmux 另開 terminal pane 或 Terminal.app）執行："

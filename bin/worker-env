@@ -1,0 +1,177 @@
+#!/bin/bash
+# worker-env — 產生可直接貼進 brief 的 PATH 句，取代憑記憶寫死 node 版本。
+#
+# 用法：worker-env <repo> [tool…]
+#
+# node 版本來源：<repo>/.nvmrc 第一行；沒有則 <repo>/package.json 的 engines.node。只比 major：
+#   22、v22.20.0、22.x、^22.1.0、~22.1.0、=22      同 major 的最高已安裝版
+#   >=N                                            已安裝且 major >= N 的最高版
+#   >N                                             已安裝且 major > N 的最高版（npm 的 >20 即 >=21.0.0）
+#   <N、<=N                                        上界，可與 >= 並用（>=18 <21），空白分隔為 AND
+#   A || B                                         各段任一可滿足者中最高版
+#   *、x                                           任何已安裝版
+# 要求了版本但本機沒有符合的 → stdout 不印、stderr 指名、exit 1（不為了 tool 換 major）；有下界或同 major
+# 要求時提示 nvm install，只有上界（<N、<=N）時只說本機未安裝符合版本。
+# 沒有版本要求，或寫法判不出（lts/*、node、18 - 20 等）→ stderr 警告並說明；有指定 tool 時挑已安裝版本中
+# bin 備齊所有 tool 的最高版，都沒有（或沒指定 tool）則最高版。
+# node 版本都從 $HOME/.nvm/versions/node/ 挑。
+#
+# stdout 一行：export PATH=$HOME/.nvm/versions/node/<版本>/bin:/usr/local/bin:/opt/homebrew/bin:$PATH
+# 每個 tool 在固定基底 <node bin>:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin 下 command -v 檢查
+# （不含呼叫端 PATH，避免在 brief 的環境找不到卻誤判通過）；任一找不到 → stdout 不印、stderr 指名、exit 1。
+# exit：0 成功；1 找不到 tool、沒有任何已安裝的 node、或要求的版本未安裝；2 參數錯。
+# 已知限制：engines 的 npm 範圍語法只支援上列子集；版本比對只看 major。
+set -u
+
+if [ $# -lt 1 ] || [ ! -d "$1" ]; then
+  echo "用法：worker-env <repo> [tool…]（<repo> 必須是存在的目錄）" >&2
+  exit 2
+fi
+repo="$1"; shift
+
+node_root="$HOME/.nvm/versions/node"
+
+installed=$(ls "$node_root" 2>/dev/null | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' |
+  sort -t. -k1.2,1n -k2,2n -k3,3n)
+if [ -z "$installed" ]; then
+  echo "worker-env: $node_root 下沒有已安裝的 node 版本" >&2
+  exit 1
+fi
+
+fixed_path() { printf '%s:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin' "$1"; }
+
+tools_present() {
+  local node_bin="$1" tool
+  shift
+  for tool in "$@"; do
+    PATH="$(fixed_path "$node_bin")" command -v "$tool" >/dev/null 2>&1 || return 1
+  done
+}
+
+selection=$(python3 - "$repo" "$installed" <<'PY'
+import json
+import os
+import re
+import sys
+
+repo, installed_arg = sys.argv[1], sys.argv[2]
+installed = [(tuple(int(n) for n in v[1:].split(".")), v) for v in installed_arg.split()]
+
+COMPARATOR = re.compile(r"\s*(>=|<=|>|<|\^|~|=)?\s*v?(\d+|x|\*)(?:\.(?:\d+|x|\*))*\s*")
+
+
+def read_requirement():
+    nvmrc = os.path.join(repo, ".nvmrc")
+    if os.path.isfile(nvmrc):
+        with open(nvmrc, encoding="utf-8", errors="replace") as fh:
+            return ".nvmrc", fh.readline().strip()
+    package = os.path.join(repo, "package.json")
+    if os.path.isfile(package):
+        try:
+            with open(package, encoding="utf-8") as fh:
+                node = json.load(fh).get("engines", {}).get("node", "")
+        except (OSError, ValueError, AttributeError):
+            node = ""
+        return "package.json engines.node", node.strip() if isinstance(node, str) else ""
+    return "", ""
+
+
+def parse_clause(clause):
+    text, pos, comparators = clause.strip(), 0, []
+    while pos < len(text):
+        m = COMPARATOR.match(text, pos)
+        if not m or m.end() == pos:
+            return None
+        major = None if m.group(2) in ("x", "*") else int(m.group(2))
+        comparators.append((m.group(1) or "=", major))
+        pos = m.end()
+    return comparators or None
+
+
+def satisfies(major, comparators):
+    for op, bound in comparators:
+        if bound is None:
+            continue
+        if op == ">=" and major < bound:
+            return False
+        if op == ">" and major <= bound:
+            return False
+        if op == "<" and major >= bound:
+            return False
+        if op == "<=" and major > bound:
+            return False
+        if op in ("^", "~", "=") and major != bound:
+            return False
+    return True
+
+
+def emit(status, payload):
+    print("%s\t%s" % (status, payload))
+    sys.exit(0)
+
+
+source, wanted = read_requirement()
+if not wanted:
+    emit("NONE", "%s 沒有可解析的 node 版本（.nvmrc／engines.node）" % repo)
+
+clauses = [parse_clause(part) for part in wanted.split("||")]
+if any(clause is None for clause in clauses):
+    emit("NONE", "%s 的「%s」無法判定要裝哪個 node 版本" % (source, wanted))
+
+best = None
+for comparators in clauses:
+    candidates = [v for v in installed if satisfies(v[0][0], comparators)]
+    if candidates and (best is None or max(candidates) > best):
+        best = max(candidates)
+if best is not None:
+    emit("OK", best[1])
+
+simple = len(clauses) == 1 and len(clauses[0]) == 1 and clauses[0][0][0] in ("^", "~", "=") \
+    and clauses[0][0][1] is not None
+display = str(clauses[0][0][1]) if simple else wanted
+installable = [
+    bound + 1 if op == ">" else bound
+    for comparators in clauses for op, bound in comparators
+    if op not in ("<", "<=") and bound is not None
+]
+if installable:
+    emit("MISSING", "%s 要求 node %s，本機未安裝；請先 nvm install %s" % (source, display, installable[0]))
+emit("MISSING", "%s 要求 node %s，本機未安裝符合版本" % (source, display))
+PY
+)
+
+status="${selection%%$'\t'*}"
+payload="${selection#*$'\t'}"
+case "$status" in
+  OK)
+    chosen="$payload"
+    ;;
+  NONE)
+    chosen=$(printf '%s\n' "$installed" | tail -1)
+    for version in $installed; do
+      if tools_present "$node_root/$version/bin" "$@"; then chosen="$version"; fi
+    done
+    echo "worker-env: ${payload}；選用 ${chosen}（已安裝版本中備齊指定 tool 的最高版，都沒有則最高版）" >&2
+    ;;
+  MISSING)
+    echo "worker-env: $payload" >&2
+    exit 1
+    ;;
+  *)
+    echo "worker-env: 版本判定失敗（python 沒有回傳結果）" >&2
+    exit 1
+    ;;
+esac
+
+node_bin="$node_root/$chosen/bin"
+
+missing=0
+for tool in "$@"; do
+  if ! tools_present "$node_bin" "$tool"; then
+    echo "worker-env: 在 $chosen 的 PATH 下找不到 $tool" >&2
+    missing=1
+  fi
+done
+[ "$missing" -eq 0 ] || exit 1
+
+echo "export PATH=\$HOME/.nvm/versions/node/$chosen/bin:/usr/local/bin:/opt/homebrew/bin:\$PATH"

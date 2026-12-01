@@ -20,11 +20,17 @@ push 證據齊且組得出快照 push 指令、migration（核准不綁定 migra
 file_guard.TRANSCRIPT_NEXT_STEP。
 
 解析：main 開頭解析一次（Parsed）。先依引號狀態去掉 `#` 註解，再以 shlex 切 token，以 `;`、`&&`、`|`、換行、括號
-切段並逐段追 `cd`／`pushd`（`popd`、`cd -`、含變數 → 工作目錄無法判定）。段首的 shell 保留字（RESERVED_HEADS）、賦值
+切段並逐段追 `cd`／`pushd`／`popd`／`chdir`（cd_target 判不出的：`popd`、`cd -`、`[+-]N`、兩個以上運算元、含變數、
+glob 或大括號、`~` 的特殊形式、指令提到 CDPATH／cdable_vars 時的裸相對路徑、轉交指令之後的 cd；只認小寫 builtin 寫法，
+`CD`、`/usr/bin/cd` 不換目錄）。工作目錄（settle_segments）：只有頂層、之前全以 `&&` 串接、整條沒有頂層以外 cd 的段收斂成
+單一 cwd；其餘段的 cwds 是「payload cwd ∪ 整條指令任何地方 cd 的目標」，判不出的放 None。引號外緊貼在字後面的 `(`
+（zsh 群組、glob qualifier、extglob）→ 整條改看字面。export／`declare -x`／`set -a` 後的裸賦值與 `env -S` 字串裡的
+賦值併進 git 段。走 PATH 的指令名（git、轉交指令、WRITERS、直譯器等，含 zsh 的 `=git`）與 git 子命令不分大小寫比對
+（macOS 檔案系統不分大小寫）；`git-<子命令>` 直接執行也算 git。段首的 shell 保留字（RESERVED_HEADS）、賦值
 與轉交指令（FORWARDERS：sudo、env、timeout、xargs、ssh 等，以及 npx、pnpm／yarn／npm exec、bun／deno run、uv／poetry
 run、bundle exec、dotenv、op／doppler／infisical／railway run、aws-vault／direnv exec 等 launcher；依選項 arity 剝掉，
-`env -C`／`sudo -D`／`uv --directory` 更新工作目錄）剝掉。命令替換的工作目錄取所在指令的工作目錄，指令內有換目錄時
-判不出，改走無法判定的退路。`sh -c`、`eval`、`env -S`、`echo …`／`cat <<E` 餵給從 stdin
+`env -C`／`sudo -D`／`uv --directory` 更新工作目錄；zsh 的 `noglob`／`nocorrect`／`-`、`xcrun`、`arch`、`script`
+也算）剝掉。`sh -c`、`eval`、`echo …`／`cat <<E` 餵給從 stdin
 讀指令的 shell、餵給 shell 的 heredoc、ssh／watch 轉交的字串、`find` 的每個 `-exec` 子句（引號外跳脫或加引號的 `;`、`(`、`)` 先換成佔位字，find 整段不斷），以及原始指令裡會被執行的
 `$(…)` 與反引號（依引號狀態抽取：單引號內與跳脫的不算，雙引號內照算）遞迴展開；超過 NESTING_DEPTH 層或切不開的內層
 改看字面。轉交執行的段（runs_here=False：find 的 `-exec` 子句、xargs／ssh／watch 之後的指令與其巢狀內層）在多段指令裡
@@ -35,23 +41,39 @@ deny 類別（排在既有 ask 之前；寫入與 migration 兩類在單純唯�
    `git` 或相對的受保護名稱 → deny。
 2. `gate-evidence waive`：剝殼後指令頭（直譯器則取第一個引數）basename 符合 `gate-evid*` 且接 `waive`。
 3. 主 checkout 的 git：目標 repo 是 ~/.claude（samefile）時，子命令只放行 MAIN_CHECKOUT_ALLOWED（`config` 只放行
-   `--get` 系列），且不得帶 `--output`、`-c`／`--config-env`／`--exec-path`、EXEC_ENVIRONMENT 賦值、EXEC_OPTIONS 與
-   SHORT_EXEC_OPTIONS；push 交給第 4 類。`-C`、`--git-dir`、`--work-tree`、GIT_DIR／GIT_WORK_TREE 都算目標。
-   目標在 ~/.claude 之下但 git 判不出 toplevel → 視為主 checkout；目標無法判定或切不開 → 指令字面含 `.claude` 或
-   payload cwd 在 ~/.claude 之下才算。merge 的 reason 附合併閘門判定。
+   讀取：`--get*`、`-l`／`--list`、`get`、`list`、只給 key），且不得帶 `--output`、`-c`／`--config-env`／`--exec-path`、EXEC_ENVIRONMENT 賦值、EXEC_OPTIONS 與
+   SHORT_EXEC_OPTIONS；白名單內的 fetch／branch／worktree／reflog 另不得是 moves_refs 的形式（`--update-head-ok`、
+   帶 `:` 的 refspec、branch 的強制／改名／upstream、worktree add -B／-f、reflog expire／delete）；push 交給第 4 類。
+   `-C`、`--git-dir`、`--work-tree`、GIT_DIR／GIT_WORK_TREE／GIT_COMMON_DIR／GIT_INDEX_FILE 都算目標，沒帶絕對路徑時
+   對每個可能的工作目錄判。目標在 ~/.claude 之下但 git 判不出 toplevel → 視為主 checkout；目標無法判定 → 一律視為可能
+   是主 checkout（標題寫 repo 判不出，下一步請大腦改用字面路徑重寫）；切不開的字面含 git（OPAQUE_GIT）→ deny、不可核准。
+   linked worktree（common dir 是 ~/.claude/.git）只放行 LINKED_WORKTREE_ALLOWED（動目前分支與唯讀類，且不是 moves_refs、
+   強制 checkout、stash 變更、worktree add 不帶 -b 的形式），其餘一律 REF_MOVE；它的 HEAD 停在主線時整套主 checkout
+   規則都適用。merge 的 reason 附合併閘門判定。
+3b. git 的設定注入與會執行的字串（任何 repo，不可核准，git_hazard）：`-c`（含 clone 的 `-c`）的鍵不在 SAFE_CONFIG_KEY、
+   任何 `--config-env`、git 段（含 export 併入的）帶 GIT_CONFIG_*／HOME／XDG_CONFIG_HOME 賦值 → CONFIG_INJECTION；
+   EXEC_STRING_OPTIONS、rebase／difftool -x、clone／ls-remote -u、grep -O、submodule foreach、bisect run、filter-branch 的
+   filter、clone／init --template，與 GIT_EXEC_ENV（任何段）、PAGER／EDITOR／VISUAL（git 段）的賦值或 export（值恰為
+   空字串、true、:、cat 除外）→ GIT_EXEC_DENIAL；`git config` 寫入的鍵不在 SAFE_CONFIG_KEY（長選項依唯一前綴展開，認不得的
+   當判不出）→ CONFIG_UNSAFE_KEY。
 4. push：git（含轉交）子命令是 push、`-c alias.*` 的值含 push、`git subtree push`、`gh repo create --push`、段首是
    `$…`／反引號且接 push（切不開時字面同時含 git 與 push）→ deny，任何 repo、任何形式。只有一個 push、整條以 `&&`
    串接、至多開頭一個 cd、push 前沒有移動 HEAD 的 git 時才跑 push 閘門（repo 取 GitCall），否則標無法判定。證據齊且
    快照一致附快照的 hash 指令給 Mike；快照後分支前進請大腦先回報差異；沒快照或無法判定請大腦先盤點；其餘請大腦先
    補證據。只是字面提到（commit 訊息、grep 引數、heredoc 內文）→ 其他 deny 類別都沒中時 ask。
-5. 寫入受保護路徑（file_guard.protected_kind：~/.claude 的 GUARDED_NAMES 與 checks）：重導向目標（含 `>&` 檔名）、
-   WRITERS 表各指令的目的端（cp／install／mv／ln 另算「目的端是目錄時每個來源落下的位置」）、`sed -i`／`gsed -i`／
-   `perl -i`、git 的 `--output`、archive、`config -f`、clone 與 worktree add 目標、GIT_TRACE* 與 GOBIN 指到的路徑、
-   pip 的 `--target`。整棵目錄的寫入（遞迴複製、mv、解壓、patch、ln）目標是受保護根的上層也算。相對路徑對該段的
-   工作目錄解析；glob 不展開，逐層 fnmatch 受保護根（`*` 不配 `.` 開頭）。目標含變數或工作目錄無法判定 → 路徑含
-   受保護名稱，且指令字面含 `.claude` 或 payload cwd 在 ~/.claude 之下才算。python／perl／ruby／node 的 `-c`／`-e`
+5. 寫入受保護路徑（file_guard.protected_kind：~/.claude 的 GUARDED_NAMES 與 checks、全域 git 設定 GIT_CONFIG_FILES）：
+   重導向目標（含 `>&` 檔名）、
+   WRITERS 表各指令的目的端（cp／install／mv／ln 另算「目的端是目錄時每個來源落下的位置」，來源結尾帶 `/` 時落在目的端
+   本身；rmdir 與 `rm -r` 當整棵目錄）、`sed -i`／`gsed -i`／`perl -i`、git 的 `--output`、archive、clone 與 worktree add 目標、GIT_TRACE*
+   與 GOBIN 指到的路徑、pip 的 `--target`。寫入的 `git config` 的目標：`-f`／GIT_CONFIG → 該檔；`--global` →
+   GIT_CONFIG_FILES；GIT_COMMON_DIR → `<值>/config`；預設／`--local`／`--worktree` → repo 的 git common dir 下的 config
+   （linked worktree 回到主 repo）；`--system` 或判不出 → deny（CONFIG_UNDETERMINED）。整棵目錄的寫入（遞迴複製、mv、
+   解壓、patch、ln）目標是受保護根的上層也算。相對路徑對該段每個可能的工作目錄解析；大括號照 shell 展開後逐一判。
+   判不出 → deny（UNDETERMINED_WRITE，下一步請大腦改用字面路徑重寫）：大括號展不開（超過 BRACE_LIMIT 個、字太長、認不得
+   的範圍）、`~` 的特殊形式、工作目錄判不出的相對路徑。含變數或反引號的目標：路徑含受保護名稱或 gitconfig 字樣，或變數前的固定前綴可能落在受保護根下
+   才算。glob 不展開，逐層 fnmatch 受保護根（`*` 不配 `.` 開頭）。python／perl／ruby／node 的 `-c`／`-e`
    與餵給它們的 heredoc、awk 程式：提到受保護路徑（或同時含 `.claude` 與受保護名稱）且有寫入字樣即算。切不開 →
-   字面提到受保護路徑且含寫入字樣即算。讀檔與執行受保護路徑下的程式不算寫入。
+   有寫入字樣即算（提到受保護路徑時用受保護路徑的標題，否則判不出）。讀檔與執行受保護路徑下的程式不算寫入。
 6. migration（R16）：帶命令替換的段一律看；賦值是執行類環境變數（EXEC_ENVIRONMENT），或名稱／值提到 migration
    且帶套用動詞（MIGRATION_VERBS）或 migrate 動作字的段一律看；其餘豁免只有三類——唯讀、編輯、檔案操作、cd、diff、不帶覆寫設定的
    git、不帶 `-exec` 類旗標的 `go test|build|vet`；測試或檢查的執行（pytest、`python -m pytest|unittest`、`node --test`、
@@ -87,12 +109,20 @@ push 閘門判定順序：gate-evidence 先、push-plan 後，任一階段判缺
 3. 兩階段都沒判缺 → 有無法判定就「無法判定」，否則「證據齊」。
 
 已知漏抓：git alias 以外的包一層（script、alias、函式）、xargs 餵入的目標、直譯器或 script 檔案內的寫入與 push、
-大括號展開、symlink 以外的間接（hard link、bind mount）、子殼 `(cd x)` 後的工作目錄（照 cd 之後算）、cd 失敗的分支、
+symlink 以外的間接（hard link、bind mount）、同一條指令先建 symlink 再經它寫入或操作 git、
 heredoc 解析變體（註解內的 `<<`、半引號分隔字）、`supabase db $CMD` 與 `s$(echo upa)base db push`、
-`echo push | xargs supabase db`、`docker exec`／`kubectl exec` 轉交、`python3 -m py_compile` 寫 `__pycache__`。
+`echo push | xargs supabase db`、`docker exec`／`kubectl exec` 轉交、`python3 -m py_compile` 寫 `__pycache__`、
+shell 啟動檔或 snapshot 裡 export 的 CDPATH（指令字面看不到）、zsh `setopt autocd` 後以目錄名換目錄、inline 程式在工作
+目錄判不出時只看字面、repo 自身 local config 既有的 `!` alias、主 checkout 白名單內的 hash-object／update-index／
+`commit --amend` 可不碰工作樹做出 main commit（Mike 裁示維持，部署前以 install-guards diff 為關卡）。
+刻意構造的 shell 繞法不在防護範圍：守衛防手滑、提高門檻，不防對抗性 agent。代表例：HOME 改寫後的 `~`／cd、
+source／eval／`. /dev/stdin` 動態 cd、`$'…'` 寫入目標、動態組名的 CDPATH、換名或 symlink 的 git 執行檔、
+sandbox-exec／taskpolicy 包裝、`$'rm'` 硬擋、同一條指令內先寫 gitfile 或 worktree 管理檔再操作 git、bisect reset／
+rebase --continue 經改寫的狀態檔；另有已知誤擋：GIT_SSH_COMMAND 帶 ssh 選項、core.hooksPath。
 未涵蓋的 migration 工具：`prisma db push`、`typeorm migration:run`、`diesel migration run`、`dbmate up`。"""
 import enum
 import fnmatch
+import functools
 import glob
 import json
 import os
@@ -106,11 +136,12 @@ from typing import Callable, NamedTuple, Optional
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
-    from file_guard import (CLAUDE_HOME, PROTECTED_DENIAL, PROTECTED_NAMES, RESCUE, RESCUE_COMMAND, TRANSCRIPT_DENIAL,
-                            TRANSCRIPT_NEXT_STEP, TRANSCRIPT_SUFFIX, TRANSCRIPTS_ROOT, ProtectedRoot, deny_reason,
-                            mike_runs, protected_kind, protected_roots, respond, same_location, textually_under,
-                            under_root, writes_transcript)
+    from file_guard import (CLAUDE_HOME, GIT_CONFIG_FILES, PROTECTED_DENIAL, PROTECTED_NAMES, RESCUE, RESCUE_COMMAND,
+                            TRANSCRIPT_DENIAL, TRANSCRIPT_NEXT_STEP, TRANSCRIPT_SUFFIX, TRANSCRIPTS_ROOT, ProtectedRoot,
+                            deny_reason, existing_ancestors, mike_runs, protected_kind, protected_roots, respond,
+                            same_location, textually_under, under_root, writes_transcript)
     from approval import Denial, one_line, printable, settle, simple_command
+    from push_command import push_command
 except Exception as import_error:
     print(json.dumps({"hookSpecificOutput": {
         "hookEventName": "PreToolUse", "permissionDecision": "deny",
@@ -131,7 +162,8 @@ VAL = r"""(?:[^\s"']|"[^"\n]*"|'[^'\n]*')+"""
 VAL_OPTS = r"(?:-C|-c|--git-dir|--work-tree|--namespace|--config-env|--attr-source)"
 WORD_END = r"""(?=[\s;&|)<>'"\\`$]|$)"""
 GIT_GLOBAL = rf"(?:{SP}{VAL_OPTS}{SP}{VAL}|{SP}(?!{VAL_OPTS}(?:\s|\\\n|$))--?[A-Za-z][\w-]*(?:={VAL})?){{0,8}}"
-PUSH_RE = r"\bgit" + GIT_GLOBAL + SP + "push" + WORD_END
+GIT_WORD = r"\b(?i:git)"
+PUSH_RE = GIT_WORD + GIT_GLOBAL + SP + "push" + WORD_END
 FORCE_RE = PUSH_RE + r"(?:[^;&|\n]|\\\n)*(?:\s--force(?:-with-lease)?\b|\s-[A-Za-z0-9]*f[A-Za-z0-9]*" + WORD_END + r"|\s\+\S)"
 MAX_CMD = 8192
 NESTING_DEPTH = 3
@@ -149,6 +181,8 @@ PARTIAL_NOTE = "（上列只是違規的那一段；其餘段未判定）"
 WAIVE_DENIAL = "gate-evidence waive 是略過閘門，一律由 Mike 執行"
 MIGRATION_DENIAL = "全域規則：DB migration 一律由 Mike 執行"
 MAIN_CHECKOUT_HEADLINE = "主 checkout（{}）的 git {}：{}，一律由 Mike 執行"
+UNRESOLVED_REPO_HEADLINE = "repo 判不出（可能是主 checkout）的 git {}：{}"
+REWRITE_LITERALLY = "請大腦改用絕對路徑（git 用絕對路徑的 -C）或 cd <字面路徑> && 重寫後再跑；Mike 不必執行"
 TOO_LONG_HEADLINE = "超長指令（超過 {} 字元）命中 deny 類別關鍵字「{}」，hook 無法判定"
 CRASH_HEADLINE = "bash_guard 無法判定（{}）"
 TIMEOUT_HEADLINE = "bash_guard 逾時（超過 {} 秒）"
@@ -177,9 +211,76 @@ GIT_TRACE = re.compile(r"GIT_TRACE\w*")
 HEAD_MOVING = frozenset({"commit", "switch", "checkout", "merge", "rebase", "pull", "reset", "am", "cherry-pick",
                          "revert", "stash", "update-ref"})
 RESERVED_HEADS = frozenset({"if", "then", "else", "elif", "do", "while", "until", "!", "{"})
-CD_HEADS = frozenset({"cd", "pushd", "popd"})
+CD_HEADS = frozenset({"cd", "pushd", "popd", "chdir"})
+CD_OPTION = re.compile(r"-[LPeq@s]+")
+DIRECTORY_STACK = re.compile(r"[+-]\d+")
 CONFIG_WRITES = frozenset({"--add", "--replace-all", "--edit", "-e", "--rename-section", "--remove-section"})
-GIT_SUBCOMMAND_TEXT = re.compile(r"\bgit(?:\s+-[^\s]+(?:\s+[^\s-][^\s]*)?)*\s+([a-z][a-z-]*)")
+CONFIG_WRITE_ACTIONS = frozenset({"set", "unset", "rename-section", "remove-section", "edit"})
+CONFIG_READ_ACTIONS = frozenset({"get", "list"})
+CONFIG_LISTS = frozenset({"-l", "--list"})
+CONFIG_VALUE_OPTIONS = frozenset({"-f", "--file", "--blob", "--type", "--default", "--comment", "--value", "--url"})
+CONFIG_UNDETERMINED = "git config 寫入目標判不出（--system、repo 判不出或找不到 git 目錄）"
+CONFIG_INJECTION = ("git 臨時設定可執行任意指令（`-c` 只放行安全白名單鍵；`--config-env`、GIT_CONFIG_GLOBAL／SYSTEM／COUNT／"
+                    "KEY_*／VALUE_*／PARAMETERS 一律擋），一律由 Mike 執行")
+SAFE_CONFIG_KEY = re.compile(r"(?:color|advice|log|status)\..+|core\.(?:quotepath|abbrev|safecrlf|autocrlf|filemode)|"
+                             r"user\.(?:name|email)|format\.pretty|diff\.(?:noprefix|renames)|merge\.(?:conflictstyle|ff)|"
+                             r"init\.defaultbranch|pull\.(?:rebase|ff)|push\.default|gc\.auto|maintenance\.auto|"
+                             r"protocol\.version|(?:commit|tag)\.gpgsign|rebase\.(?:autosquash|autostash)|fetch\.prune",
+                             re.IGNORECASE)
+CONFIG_UNSAFE_KEY = "git config 寫入的鍵不在安全白名單（能執行指令或改 git 行為），一律由 Mike 執行"
+CONFIG_LONG_OPTIONS = ("--global", "--system", "--local", "--worktree", "--file", "--blob", "--get", "--get-all",
+                       "--get-regexp", "--get-urlmatch", "--replace-all", "--add", "--unset", "--unset-all",
+                       "--rename-section", "--remove-section", "--list", "--edit", "--get-color", "--get-colorbool",
+                       "--type", "--no-type", "--bool", "--int", "--bool-or-int", "--bool-or-str", "--path",
+                       "--expiry-date", "--null", "--name-only", "--includes", "--no-includes", "--show-origin",
+                       "--show-scope", "--default", "--fixed-value", "--value", "--comment", "--all", "--regexp",
+                       "--url")
+CONFIG_INJECTION_ENV = re.compile(r"GIT_CONFIG_(?:GLOBAL|SYSTEM|COUNT|PARAMETERS|KEY_\w+|VALUE_\w+)|HOME|XDG_CONFIG_HOME")
+EXPORTERS = frozenset({"export", "declare", "typeset", "readonly", "local"})
+GIT_EXEC_DENIAL = "git 會執行此字串（exec 類選項或 GIT_SSH／PAGER／EDITOR 等環境變數），一律由 Mike 執行"
+GIT_EXEC_ENV = re.compile(r"GIT_EXTERNAL_DIFF|GIT_SSH|GIT_SSH_COMMAND|GIT_PAGER|GIT_EDITOR|GIT_ASKPASS|SSH_ASKPASS|"
+                          r"GIT_PROXY_COMMAND|GIT_SEQUENCE_EDITOR")
+SHELL_EXEC_ENV = re.compile(r"PAGER|EDITOR|VISUAL")
+SAFE_EXEC_VALUES = frozenset({"", "true", ":", "cat"})
+EXEC_STRING_OPTIONS = ("--upload-pack", "--receive-pack", "--exec", "--extcmd", "--open-files-in-pager", "--to-cmd",
+                       "--cc-cmd", "--header-cmd")
+EXEC_STRING_SHORT = {"clone": "u", "ls-remote": "u", "rebase": "x", "difftool": "x", "grep": "O"}
+EXEC_FILTER = re.compile(r"--(?:env|tree|index|parent|msg|commit|tag-name)-filter|--setup")
+GIT_DASH = re.compile(r"git-([a-z][a-z0-9-]*)")
+GIT_LOCATION_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE")
+REF_COMMANDS = frozenset({"update-ref", "symbolic-ref", "tag", "replace"})
+LINKED_WORKTREE_ALLOWED = frozenset({
+    "commit", "merge", "rebase", "reset", "cherry-pick", "revert", "am", "checkout", "switch", "branch", "fetch", "pull",
+    "add", "rm", "mv", "restore", "stash", "worktree", "log", "diff", "show", "status", "blame", "ls-files", "rev-parse",
+    "ls-remote", "merge-base", "cat-file", "for-each-ref", "config", "rev-list", "ls-tree", "grep", "reflog", "show-ref",
+    "describe", "shortlog", "check-ignore"})
+REMOTE_WRITES = frozenset({"set-url", "add", "remove", "rm", "rename", "set-head", "set-branches", "prune"})
+BRANCH_MOVES = ("--force", "--move", "--copy", "--set-upstream-to", "--unset-upstream", "--edit-description")
+BRANCH_MOVE_SHORT = re.compile(r"-[A-Za-z]*[fmMcCu][A-Za-z]*")
+CHECKOUT_FORCE_CREATE = ("--force-create", "--ignore-other-worktrees")
+REFLOG_WRITES = frozenset({"expire", "delete", "drop"})
+UNDETERMINED_WRITE = "寫入目標判不出（大括號展不開、工作目錄判不出或 ~ 的特殊形式）"
+GLOB_PAREN_BEFORE = re.compile(r"[\w/.~*?\]@!+-]")
+DYNAMIC_EXPORT = re.compile(r"\b(?:export|declare|typeset|readonly|local)\b[^;&|\n]*?\s[^\s=]*\$[^\s=]*=")
+CD_WORD = re.compile(r"\b(?:cd|pushd|popd|chdir)\b")
+CWD_CANDIDATE_LIMIT = 16
+RM_RF_BLOCK = "硬擋：rm -rf 被全域規則禁止。請改用精確路徑逐一刪除，或請 Mike 手動執行。"
+FORCE_PUSH_BLOCK = "硬擋：force push 被全域規則禁止。"
+ADD_ALL_BLOCK = "硬擋：git add . / -A 被禁止，請逐一指定要加入的檔案。"
+BRANCH_D_BLOCK = "硬擋：git branch -D 被禁止——分支未完全合併就先查明差在哪些 commit，清理只用 -d（/feature-flow）。"
+WORKTREE_FORCE_BLOCK = "硬擋：git worktree remove --force 被禁止——先查明未 commit 改動是什麼再處置（/feature-flow）。"
+CLEAN_BLOCK = "硬擋：git clean -f/-d/-x 會洗掉未 commit 與 untracked 改動。先 git status 查明，逐一處置。"
+STASH_BLOCK = ("硬擋：git stash 變更操作被禁止（堆疊跨 worktree 共用，pop 會彈出別人的 WIP）。暫存改動用 cp 備份；取舊版用 "
+               "git show <ref>:<path>；baseline 比對用 git diff <ref>。")
+OPAQUE_GIT = re.compile(r"(?<![\w-])git(?!\w)", re.IGNORECASE)
+OPAQUE_GIT_DENIAL = "切不開的指令含 git（判不出目標 repo 與選項），一律由 Mike 執行"
+CDPATH_EXEMPT = re.compile(r"[/~]|\$(?:HOME|\{HOME\})(?:/|$)|\.\.?(?:/|$)")
+BRACE_LIMIT = 64
+BRACE_WORD_LIMIT = 512
+BRACE_SEQUENCE = re.compile(r"(-?\d+|.)\.\.(-?\d+|.)(?:\.\.(-?\d+))?", re.DOTALL)
+TILDE_FORM = re.compile(r"~(?!/|$)")
+ABSOLUTE_LEAD = re.compile(r"[/~$`]")
+BRACE_DEPTH = {"{": 1, "}": -1}
 GIT_VALUE_OPTIONS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--attr-source"})
 PUSH_SUBCOMMAND = re.compile(r"\$?push(?:\$.*)?", re.DOTALL)
 SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
@@ -200,6 +301,7 @@ FIND_NAME_TESTS = frozenset({"-name", "-iname", "-path", "-ipath", "-wholename"}
 IN_PLACE = {"sed": re.compile(r"-[A-Za-z]*[iI]|--in-place\b"), "gsed": re.compile(r"-[A-Za-z]*[iI]|--in-place\b"),
             "perl": re.compile(r"-[A-Za-z]*i")}
 RECURSIVE = re.compile(r"-[A-Za-z]*[Rra][A-Za-z]*|--recursive|--archive")
+RM_OPTIONS = re.compile(r"\b(?i:rm)((?:\s+-[^\s;&|()<>]*)+)")
 COPY_VALUE_OPTIONS = frozenset({"-t", "--target-directory", "-S", "--suffix"})
 RSYNC_VALUE_OPTIONS = frozenset({"-e", "--rsh", "-f", "--filter", "--exclude", "--include", "--exclude-from",
                                  "--include-from", "--files-from", "-T", "--temp-dir", "--log-file", "-B", "--block-size",
@@ -219,6 +321,7 @@ PROTECTED_WORD = re.compile(rf"(?<![\w.-])(?:{NAMES_RE})(?![\w-])", re.IGNORECAS
 TRANSCRIPT_TEXT = re.compile(r"\.claude/+projects(?![\w.-])", re.IGNORECASE)
 PROJECTS_WORD = re.compile(r"(?<![\w.-])projects(?![\w-])", re.IGNORECASE)
 PROJECTS_COMPONENT = re.compile(r"(?:^|/)projects(?:/|$)", re.IGNORECASE)
+GIT_CONFIG_TEXT = re.compile(r"\.gitconfig(?![\w.-])|\.config/+git/+config(?![\w.-])", re.IGNORECASE)
 GUARD_NAME = "bash_guard"
 TOO_LONG_KEYWORDS = re.compile(r"\.claude|waive|migrat|alembic|flyway|goose|supabase|psql|mysql|mariadb", re.IGNORECASE)
 HEREDOC = re.compile(r"(?<!<)<<(?!<)(-?)\s*(['\"]?)([A-Za-z_][\w.-]*)\2")
@@ -291,13 +394,14 @@ class Forwarder(NamedTuple):
     script_options: frozenset = frozenset()
     runs_here: bool = True
     subcommands: frozenset = frozenset()
+    split_options: frozenset = frozenset()
 
 
 FORWARDERS = {
     "sudo": Forwarder(frozenset({"-u", "-g", "-h", "-p", "-C", "-D", "--chdir", "-r", "-t", "-U", "-T"}),
                       chdir_options=frozenset({"-D", "--chdir"})),
     "env": Forwarder(frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}),
-                     chdir_options=frozenset({"-C", "--chdir"}), script_options=frozenset({"-S", "--split-string"})),
+                     chdir_options=frozenset({"-C", "--chdir"}), split_options=frozenset({"-S", "--split-string"})),
     "nice": Forwarder(frozenset({"-n", "--adjustment"})),
     "timeout": Forwarder(frozenset({"-s", "--signal", "-k", "--kill-after"}), positionals=1),
     "xargs": Forwarder(frozenset({"-I", "-J", "-n", "-L", "-P", "-s", "-d", "-E", "-a"}), runs_here=False),
@@ -342,6 +446,12 @@ FORWARDERS = {
     "nohup": Forwarder(),
     "time": Forwarder(),
     "builtin": Forwarder(),
+    "noglob": Forwarder(),
+    "nocorrect": Forwarder(),
+    "-": Forwarder(),
+    "xcrun": Forwarder(frozenset({"-sdk", "--sdk", "-toolchain", "--toolchain"})),
+    "arch": Forwarder(frozenset({"-arch", "-e", "-d"})),
+    "script": Forwarder(frozenset({"-t"}), positionals=1),
 }
 
 
@@ -355,7 +465,8 @@ class Evidence(enum.Enum):
 class Breach(enum.Enum):
     SUBCOMMAND = "子命令不在白名單"
     WRITE_FLAG = "帶寫檔旗標 --output"
-    CONFIG_WRITE = "config 不是讀取（只放行 --get 系列）"
+    CONFIG_WRITE = "config 不是讀取（讀取限 --get*、-l／--list、get、list、只給 key）"
+    REF_MOVE = "會改主 repo 共用的 ref（linked worktree 與主 checkout 共用 refs）"
     CONFIG_OVERRIDE = "帶 -c／--config-env 或 GIT_CONFIG_*／GIT_EDITOR 等環境變數，可改寫 git 執行的程式"
     EXEC_OPTION = "帶 --upload-pack／--receive-pack／--exec／--ext-diff，會執行外部程式"
 
@@ -823,9 +934,8 @@ def snapshot_push_command(repo, remote, pairs, budget):
     """組不出來回 None。"""
     try:
         main = main_checkout_of(repo, budget)
-        quoted_remote = shlex.quote(one_line(remote))
-        return " && ".join(f"git -C {shlex.quote(main)} push {quoted_remote} {resolve_commit(repo, src, budget)}:"
-                           f"{shlex.quote(one_line(destination_branch(repo, dst, budget)))}"
+        return " && ".join(push_command(main, one_line(remote), resolve_commit(repo, src, budget),
+                                        one_line(destination_branch(repo, dst, budget)))
                            for src, dst in pairs or [("HEAD", "HEAD")])
     except Exception:
         return None
@@ -907,11 +1017,6 @@ def is_claude_home(cwd):
     return bool(cwd) and os.path.realpath(cwd) == os.path.realpath(CLAUDE_HOME)
 
 
-def may_be_main_checkout(text, cwd):
-    """目標無法判定時的退路：指令字面含 `.claude`，或 payload cwd 在 ~/.claude 之下。"""
-    return ".claude" in text.casefold() or (bool(cwd) and textually_under(cwd, CLAUDE_HOME))
-
-
 def nested_tokens(cmd, depth=NESTING_DEPTH):
     tokens = shell_tokens(cmd)
     if tokens is None:
@@ -989,7 +1094,7 @@ def command_head(text):
     words = [w for w in (w.strip("(\"'") for w in text.split()) if w]
     unwrapped = unwrap(words, None)
     if unwrapped.words:
-        return Head(os.path.basename(unwrapped.words[0]), unwrapped.runs_here)
+        return Head(command_name(unwrapped.words[0]), unwrapped.runs_here)
     return Head("sh" if unwrapped.forwarded is not None else "", unwrapped.runs_here)
 
 
@@ -1086,15 +1191,104 @@ class Segment(NamedTuple):
     forwarded: Optional[str]
     nested: bool = False
     runs_here: bool = True
+    wrapped: bool = False
+    cwds: tuple = ()
 
 
 def resolve_word(word, base):
-    """`~`、`$HOME` 一律展開；含其他變數、反引號或 `{}`、相對路徑缺 base → None。不做 normpath：`..` 交給 realpath。"""
+    """`~`、`$HOME` 一律展開；含其他變數、反引號、`{}` 或會展開的大括號、相對路徑缺 base → None。不做 normpath：`..` 交給
+    realpath。"""
+    if TILDE_FORM.match(word):
+        return None
     expanded = os.path.expanduser(re.sub(r"^\$(?:HOME|\{HOME\})(?=/|$)", "~", word))
-    if re.search(r"[$`]|\{\}", expanded):
+    if re.search(r"[$`]|\{\}", expanded) or brace_expansions(word) != (word,):
         return None
     path = expanded if os.path.isabs(expanded) else os.path.join(base, expanded) if base else None
     return path.rstrip("/") or "/" if path else None
+
+
+def resolve_directory(word, base):
+    """cd 與 `-C` 這類目錄目標：glob 判不出（shell 展開後才知道進哪裡）。"""
+    return None if glob.has_magic(word) else resolve_word(word, base)
+
+
+class BraceUndetermined(Exception):
+    pass
+
+
+def closing_brace(word, start):
+    depth = 0
+    for i in range(start, len(word)):
+        depth += BRACE_DEPTH.get(word[i], 0)
+        if depth == 0:
+            return i
+    return None
+
+
+def top_level_alternatives(body):
+    parts, depth, start = [], 0, 0
+    for i, char in enumerate(body):
+        depth += BRACE_DEPTH.get(char, 0)
+        if char == "," and depth == 0:
+            parts.append(body[start:i])
+            start = i + 1
+    return parts + [body[start:]] if parts else None
+
+
+def brace_sequence(body):
+    """`{x..y[..n]}`：兩端都是整數照數字展開；兩端都是單一字元照 zsh 以字元碼展開（含 `{l..9}` 這類混合）；其他含 `..`
+    的形狀認不得，判不出。"""
+    if ".." not in body:
+        return None
+    found = BRACE_SEQUENCE.fullmatch(body)
+    if not found:
+        raise BraceUndetermined
+    first, last = found.group(1), found.group(2)
+    numeric = all(re.fullmatch(r"-?\d+", s) for s in (first, last))
+    if not numeric and (len(first) != 1 or len(last) != 1):
+        raise BraceUndetermined
+    start, stop = (int(first), int(last)) if numeric else (ord(first), ord(last))
+    step = abs(int(found.group(3) or 1)) or 1
+    if abs(stop - start) // step >= BRACE_LIMIT:
+        raise BraceUndetermined
+    direction = step if stop >= start else -step
+    values = range(start, stop + (1 if direction > 0 else -1), direction)
+    if not numeric:
+        return [chr(v) for v in values]
+    width = max(len(first), len(last)) if any(re.match(r"-?0\d", s) for s in (first, last)) else 0
+    return [str(v).zfill(width) for v in values]
+
+
+def first_expansion(word):
+    for start in (i for i, char in enumerate(word) if char == "{" and word[i - 1:i] != "$"):
+        end = closing_brace(word, start)
+        body = word[start + 1:end] if end is not None else ""
+        choices = end is not None and (top_level_alternatives(body) or brace_sequence(body))
+        if choices:
+            return [word[:start] + choice + word[end + 1:] for choice in choices]
+    return None
+
+
+@functools.lru_cache(maxsize=1024)
+def brace_expansions(word):
+    """shell 的大括號展開（`{a,b}`、`{x..y[..n]}`，可巢狀），回 tuple；結果超過 BRACE_LIMIT 個、字太長、大括號太多或
+    認不得的範圍 → None（判不出）。shlex 已去掉引號，引號內的大括號也照展開（只會多判）。"""
+    if "{" not in word:
+        return (word,)
+    if len(word) > BRACE_WORD_LIMIT or word.count("{") > BRACE_LIMIT:
+        return None
+    pending, done = [word], []
+    try:
+        while pending:
+            current = pending.pop()
+            expanded = first_expansion(current)
+            pending += expanded or []
+            done += [] if expanded else [current]
+            if len(pending) + len(done) > BRACE_LIMIT:
+                return None
+    except BraceUndetermined:
+        return None
+    return tuple(done)
 
 
 def quote_word(word):
@@ -1130,11 +1324,15 @@ class Unwrapped(NamedTuple):
     forwarded: Optional[str]
     cwd: Optional[str]
     runs_here: bool
+    wrapped: bool
 
 
 def unwrap(words, cwd):
-    """段首的保留字、賦值與轉交指令剝掉；轉交指令的換目錄選項更新工作目錄，`env -S` 與 ssh／watch 的字串另判。"""
-    assigns, forwarded, runs_here = {}, None, True
+    """段首的保留字、賦值與轉交指令剝掉；轉交指令的換目錄選項更新工作目錄，`env -S` 的字串拆開接回指令前，ssh／watch
+    的字串另判。
+    轉交指令名不分大小寫（macOS 檔案系統不分大小寫）；大小寫不同的寫法找到的是 PATH 上的外部程式而非 builtin，之後的
+    指令不在本 shell 跑（runs_here=False）。wrapped：剝過任何轉交指令。"""
+    assigns, forwarded, runs_here, wrapped = {}, None, True, False
     while words:
         if words[0] in RESERVED_HEADS:
             words = words[1:]
@@ -1144,7 +1342,8 @@ def unwrap(words, cwd):
             assigns[name] = value
             words = words[1:]
             continue
-        spec = FORWARDERS.get(os.path.basename(words[0]))
+        forwarder = os.path.basename(words[0])
+        spec = FORWARDERS.get(command_name(words[0]))
         if spec is None:
             break
         options = split_options(words[1:], spec.value_options)
@@ -1154,19 +1353,25 @@ def unwrap(words, cwd):
                 break
             after = split_options(rest[1:], spec.value_options)
             found, rest = found + after.found, after.rest
+        split = []
         for name, value in found:
             if name in spec.chdir_options:
-                cwd = resolve_word(value, cwd) if value else None
+                cwd = resolve_directory(value, cwd) if value else None
             if name in spec.script_options:
                 forwarded = value
+            if name in spec.split_options:
+                tokens = shell_tokens(value)
+                split += tokens if tokens is not None else []
+                forwarded = forwarded if tokens is not None else value
         words = rest[spec.positionals:]
-        words = words[1:] if words[:1] == ["--"] else words
-        runs_here = runs_here and spec.runs_here
+        words = split + (words[1:] if words[:1] == ["--"] else words)
+        runs_here = runs_here and spec.runs_here and forwarder in FORWARDERS
+        wrapped = True
         if spec.command_flag and words[:1] == [spec.command_flag]:
-            return Unwrapped(assigns, [], words[1] if len(words) > 1 else "", cwd, runs_here)
+            return Unwrapped(assigns, [], words[1] if len(words) > 1 else "", cwd, runs_here, wrapped)
         if spec.through_shell:
             forwarded = " ".join(words)
-    return Unwrapped(assigns, words, forwarded, cwd, runs_here)
+    return Unwrapped(assigns, words, forwarded, cwd, runs_here, wrapped)
 
 
 def without_reserved(tokens):
@@ -1189,21 +1394,44 @@ def make_segment(cwd, tokens, runs_here=True):
     source = " ".join(t if is_punct(t) else ESCAPED_SOURCE.get(t) or quote_word(t) for t in spoken)
     unwrapped = unwrap(words, cwd)
     return Segment(unwrapped.cwd, unwrapped.assigns, unwrapped.words, redirects, source, unwrapped.forwarded,
-                   runs_here=runs_here and unwrapped.runs_here)
+                   runs_here=runs_here and unwrapped.runs_here, wrapped=unwrapped.wrapped)
+
+
+def command_name(word):
+    """走 PATH 找的外部指令：macOS 檔案系統不分大小寫，`GIT`、`/usr/bin/Git` 都是 git；zsh 的 `=git` 展開成 git 的路徑。"""
+    return os.path.basename(word[1:] if word.startswith("=") else word).casefold()
 
 
 def head_of(segment):
-    return os.path.basename(segment.words[0].lstrip("`")) if segment.words else ""
+    return command_name(segment.words[0].lstrip("`")) if segment.words else ""
 
 
-def directory_after(segment):
-    head, args = head_of(segment), [w for w in segment.words[1:] if not w.startswith("-")]
-    if head == "popd":
-        return None
-    if head not in ("cd", "pushd"):
+def changes_directory(segment):
+    """只有本 shell 的 builtin 會換目錄：`CD`、`/usr/bin/cd` 是外部程式，跑完目錄不變。"""
+    return bool(segment.words) and segment.words[0] in CD_HEADS
+
+
+def blind_cd(segment):
+    """轉交指令之後的 cd：`command`／`builtin`／`time` 會換目錄、`env`／`sudo` 不會，不逐一判，一律當目錄判不出。"""
+    return changes_directory(segment) and segment.wrapped
+
+
+def searches_cdpath(target):
+    return not CDPATH_EXEMPT.match(target)
+
+
+def cd_operands(segment):
+    args = segment.words[1:]
+    while args and CD_OPTION.fullmatch(args[0]):
+        args = args[1:]
+    return args[1:] if args[:1] == ["--"] else args
+
+
+def directory_after(segment, cdpath):
+    if not changes_directory(segment):
         return segment.cwd
-    target = args[0] if args else "~"
-    return None if target == "-" else resolve_word(target, segment.cwd)
+    target = cd_target(segment, cdpath)
+    return None if target is None else resolve_directory(target, segment.cwd)
 
 
 def is_separator(token):
@@ -1219,7 +1447,7 @@ class Split(NamedTuple):
     separators: list
 
 
-def split_segments(cmd, cwd, separator=is_separator):
+def split_segments(cmd, cwd, separator=is_separator, cdpath=False):
     """切段並追 cd；shlex 切不開回 None。separators[i] 是 segments[i] 之後的分隔字。"""
     tokens = shell_tokens(escape_punctuation(cmd.replace("\\\n", "")), newline_separates=True)
     if tokens is None:
@@ -1234,7 +1462,7 @@ def split_segments(cmd, cwd, separator=is_separator):
             segment = make_segment(here, current)
             segments.append(segment)
             separators.append(token)
-            here = directory_after(segment)
+            here = directory_after(segment, cdpath)
         elif separators:
             separators[-1] += token
         current = []
@@ -1475,9 +1703,9 @@ class Expansion(NamedTuple):
     opaque: list
 
 
-def segments_of(parts, cwd, depth):
+def segments_of(parts, cwd, depth, cdpath):
     """所有段（含遞迴展開）；本層切不開回 None。內層切不開或超過深度的腳本收進 opaque，改看字面。"""
-    split = split_segments(parts.bare, cwd)
+    split = split_segments(parts.bare, cwd, cdpath=cdpath)
     if split is None:
         return None
     found = expand_all_top(split.segments)
@@ -1489,7 +1717,7 @@ def segments_of(parts, cwd, depth):
         [Script(doc.body, cwd, doc.runs_here) for doc in parts.fed if doc.receiver in SHELLS or doc.evaluated]
     opaque = []
     for script in nested:
-        inner = segments_of(heredocs(script.text), script.cwd, depth - 1) if depth > 1 else None
+        inner = segments_of(heredocs(script.text), script.cwd, depth - 1, cdpath) if depth > 1 else None
         if inner is None:
             opaque.append(script.text)
             continue
@@ -1509,16 +1737,123 @@ class Parsed(NamedTuple):
     pipelines: list
     single: bool
     opaque: list
+    exported: dict
 
 
 def parse(cmd, cwd):
     parts = heredocs(cmd)
-    expansion = segments_of(parts, cwd, NESTING_DEPTH)
+    cdpath = mentions_cdpath(cmd)
+    expansion = None if glob_paren(parts.bare) else segments_of(parts, cwd, NESTING_DEPTH, cdpath)
     if expansion is None:
-        return Parsed(cmd, cwd, parts, False, [], [], [], [], False, [parts.bare])
-    single = "\n" not in cmd and len(expansion.top) == 1
-    return Parsed(cmd, cwd, parts, True, expansion.top, expansion.separators, expansion.segments,
-                  pipelines(parts.bare) or [], single, expansion.opaque)
+        return Parsed(cmd, cwd, parts, False, [], [], [], [], False, [parts.bare], {})
+    exported = exported_variables(expansion.segments)
+    settled = settle_segments(expansion, cwd, cdpath, exported)
+    top, segments = [settled[id(s)] for s in expansion.top], [settled[id(s)] for s in expansion.segments]
+    single = "\n" not in cmd and len(top) == 1
+    return Parsed(cmd, cwd, parts, True, top, expansion.separators, segments, pipelines(parts.bare) or [], single,
+                  expansion.opaque, exported)
+
+
+def mentions_cdpath(text):
+    """CDPATH（或 cdable_vars）會讓裸相對路徑的 cd 換到別處；去引號、反斜線與底線後比對，export 動態組名稱也算。"""
+    folded = re.sub(r"[\"'\\_]", "", text).casefold()
+    return "cdpath" in folded or "cdablevars" in folded or bool(DYNAMIC_EXPORT.search(text))
+
+
+def glob_paren(text):
+    """引號外、緊貼在字後面的 `(`（zsh 的 `(a|b)`、glob qualifier、extglob）：shlex 會把它切成分隔字，路徑判錯，整條
+    改看字面；`name()` 函式定義除外。"""
+    plain = {piece.start for piece in ShellScan(text) if piece.kind is Live.PLAIN}
+    return any(text[i] == "(" and i - 1 in plain and GLOB_PAREN_BEFORE.match(text[i - 1]) and
+               not text.startswith("()", i) for i in plain)
+
+
+def cd_target(segment, cdpath):
+    """cd 類段要去的地方，回原字（相對路徑留給呼叫端對各候選目錄解析）。判不出回 None：轉交後的 cd、`popd`、無引數的
+    `pushd`、`cd -`、目錄堆疊的 `[+-]N`、兩個以上運算元（zsh 字串替換）、glob，以及指令提到 CDPATH／cdable_vars
+    時的裸相對路徑。"""
+    given = cd_operands(segment)
+    target = given[0] if given else "~"
+    undetermined = blind_cd(segment) or segment.words[0] == "popd" or (segment.words[0] == "pushd" and not given) or \
+        len(given) > 1 or target == "-" or DIRECTORY_STACK.fullmatch(target) or (cdpath and searches_cdpath(target)) or \
+        glob.has_magic(target)
+    return None if undetermined else target
+
+
+def possible_cwds(cwd, expansion, cdpath):
+    """整條指令可能的工作目錄：payload cwd 加上任何地方（巢狀、函式、子殼、條件）的 cd 目標；相對目標對已知候選
+    逐一解析，走兩輪涵蓋迴圈與後定義的函式。判不出的放 None。"""
+    found = {resolve_word(cwd, None) if cwd else None}
+    if any(CD_WORD.search(text) for text in expansion.opaque):
+        found.add(None)
+    targets = [cd_target(segment, cdpath) for segment in expansion.segments if changes_directory(segment)]
+    for _ in range(2):
+        for target in targets:
+            found |= {None} if target is None else {resolve_directory(target, base) for base in list(found)}
+    return found if len(found) <= CWD_CANDIDATE_LIMIT else found | {None}
+
+
+def converged(expansion):
+    """工作目錄收斂成單一的頂層段：之前全以 `&&` 串接，且整條指令沒有頂層以外的 cd。shlex 把 `$(`、`<(` 的括號切成
+    分隔字，替換內文的段與括號不算。"""
+    if any(segment.nested and changes_directory(segment) for segment in expansion.segments) or \
+            any(CD_WORD.search(text) for text in expansion.opaque):
+        return set()
+    ids, depth = set(), 0
+    for segment, separator in zip(expansion.top, expansion.separators + [""]):
+        ids |= {id(segment)} if depth == 0 else set()
+        if separator == "(" and segment.source.endswith(("$", "<", ">")):
+            depth += 1
+            continue
+        rest = separator.lstrip(")") if depth else separator
+        depth = max(depth - (len(separator) - len(rest)), 0)
+        if depth == 0 and rest not in ("&&", ""):
+            break
+    return ids
+
+
+def settle_segments(expansion, cwd, cdpath, exported):
+    """每段補上可能的工作目錄（cwds）；不收斂的段 cwd 改 None。export 的變數併進 git 段的賦值。"""
+    candidates, settled_ids = possible_cwds(cwd, expansion, cdpath), converged(expansion)
+    result = {}
+    for segment in expansion.segments:
+        done = id(segment) in settled_ids
+        assigns = {**exported, **segment.assigns} if is_git(segment) else segment.assigns
+        result[id(segment)] = segment._replace(cwd=segment.cwd if done else None, assigns=assigns,
+                                               cwds=(segment.cwd,) if done else tuple(candidates))
+    return result
+
+
+def exported_variables(segments):
+    """export／declare -x／readonly -x 等，以及 `set -a`／`setopt allexport` 之後的裸賦值；判不出順序，整條指令共用。
+    export 只給名稱、值又不在本指令的賦值裡（`read`、`typeset` 以外的來源）時記成 `$名稱`：位置判不出、執行字串不安全。"""
+    exported, shell, allexport = {}, {}, False
+    for segment in segments:
+        words = segment.words
+        if not words:
+            shell.update(segment.assigns)
+            exported.update(segment.assigns if allexport else {})
+            continue
+        head, args = words[0], words[1:]
+        if head in ("set", "setopt", "unsetopt"):
+            allexport = toggles_allexport(head, args, allexport)
+        elif head in EXPORTERS:
+            exports = head == "export" or any(a.startswith("-") and "x" in a for a in args)
+            for name, has_value, value in (a.partition("=") for a in args if not a.startswith(("-", "+"))):
+                known = value if has_value else shell.get(name, f"${name}")
+                shell[name] = known
+                exported.update({name: known} if exports else {})
+    return exported
+
+
+def toggles_allexport(head, args, current):
+    names = [re.sub(r"_", "", a).casefold() for a in args]
+    if head == "set":
+        on = any(re.fullmatch(r"-[A-Za-z]*a[A-Za-z]*", a) for a in args) or ["-o", "allexport"] == names[:2]
+        off = any(re.fullmatch(r"\+[A-Za-z]*a[A-Za-z]*", a) for a in args) or ["+o", "allexport"] == names[:2]
+    else:
+        on, off = head == "setopt" and "allexport" in names, head == "unsetopt" and "allexport" in names
+    return True if on else False if off else current
 
 
 def top_index(parsed, segment):
@@ -1527,13 +1862,13 @@ def top_index(parsed, segment):
 
 def and_chain(parsed, index):
     """全條只以 && 串接，且 cd 至多一個、只在開頭（cd 失敗時後面都不會跑）。"""
-    cds = [i for i, s in enumerate(parsed.top) if head_of(s) in CD_HEADS]
+    cds = [i for i, s in enumerate(parsed.top) if changes_directory(s)]
     return all(sep == "&&" for sep in parsed.separators) and cds in ([], [0]) and index not in cds
 
 
 def leading_cd_then(parsed, subcommand):
     """`[cd <path> &&] git … <subcommand> …` 的 GitCall；其他形狀回 None。"""
-    shape = len(parsed.top) == 1 or (len(parsed.top) == 2 and head_of(parsed.top[0]) in CD_HEADS)
+    shape = len(parsed.top) == 1 or (len(parsed.top) == 2 and changes_directory(parsed.top[0]))
     if not parsed.parsable or not shape or not and_chain(parsed, len(parsed.top) - 1):
         return None
     segment = parsed.top[-1]
@@ -1555,7 +1890,7 @@ def handoff(parsed, segment):
     if segment is None or not segment.runs_here or segment.cwd is None or any("<<" in r.op for r in segment.redirects):
         return [MIKE_REVIEW]
     index = top_index(parsed, segment)
-    others_only_cd = index is not None and all(head_of(s) in CD_HEADS for i, s in enumerate(parsed.top) if i != index)
+    others_only_cd = index is not None and all(changes_directory(s) for i, s in enumerate(parsed.top) if i != index)
     return [mike_runs(mike_command(segment.source, segment.cwd))] + ([] if others_only_cd else [PARTIAL_NOTE])
 
 
@@ -1573,32 +1908,96 @@ class GitCall(NamedTuple):
     overrides: bool
 
 
+def is_git(segment):
+    head = head_of(segment)
+    return head == "git" or bool(GIT_DASH.fullmatch(head))
+
+
 def git_call(segment):
-    if head_of(segment) != "git":
+    """git 段（含 `git-<子命令>` 直接執行）；repo 對每個可能的工作目錄解析，`-C`、`--git-dir`、`--work-tree` 與
+    GIT_DIR／GIT_WORK_TREE／GIT_COMMON_DIR／GIT_INDEX_FILE 都算目標。"""
+    if not is_git(segment):
         return None
-    repo, words = segment.cwd, segment.words[1:]
-    extra = [segment.assigns[name] for name in ("GIT_DIR", "GIT_WORK_TREE") if name in segment.assigns]
+    dashed = GIT_DASH.fullmatch(head_of(segment))
+    words = ([dashed.group(1)] if dashed else []) + segment.words[1:]
+    repos = list(segment.cwds or (segment.cwd,))
+    extra = [segment.assigns[name] for name in GIT_LOCATION_ENV if name in segment.assigns]
     configs, overrides = [], any(EXEC_ENVIRONMENT.fullmatch(name) for name in segment.assigns)
     while words and words[0].startswith("-"):
         option, has_value, value = words.pop(0).partition("=")
         if option in GIT_VALUE_OPTIONS and not has_value:
             value = words.pop(0) if words else ""
-        if option == "-C":
-            repo = resolve_word(value, repo) if value else repo
+        if option == "-C" and value:
+            repos = [resolve_directory(value, repo) for repo in repos]
         elif option in ("--git-dir", "--work-tree"):
             extra.append(value)
         elif option in ("-c", "--config-env"):
-            configs.append(value)
+            configs.append((option, value))
             overrides = True
         elif option == "--exec-path" and has_value:
             overrides = True
-    repos = [repo] + [resolve_word(path, repo) for path in extra]
-    subcommand = re.sub(r"[`)]+$", "", words[0]) if words else ""
-    return GitCall(subcommand, words[1:], [r for r in repos if r], any(r is None for r in repos), configs, overrides)
+    repos += [resolve_directory(path, repo) for path in extra for repo in repos]
+    subcommand = re.sub(r"[`)]+$", "", words[0]).casefold() if words else ""
+    known = list(dict.fromkeys(r for r in repos if r))
+    return GitCall(subcommand, words[1:], known, any(r is None for r in repos), configs, overrides)
 
 
 def aliases_push(call):
-    return any(config.casefold().startswith("alias.") and "push" in config for config in call.configs)
+    return any(value.casefold().startswith("alias.") and "push" in value for _, value in call.configs)
+
+
+def unsafe_config(option, value):
+    """能執行指令的設定鍵太多（core.pager、include.path、diff.*.textconv、alias.* …），`-c` 只放行 SAFE_CONFIG_KEY；
+    `--config-env` 的值在環境變數裡看不到，一律不放行。"""
+    return option == "--config-env" or not SAFE_CONFIG_KEY.fullmatch(value.partition("=")[0])
+
+
+def injects_config(call, segment):
+    """git 臨時設定注入：白名單外的 `-c`（含 clone 的 `-c`／`--config`）、任何 `--config-env`，或 git 段（含 export
+    併入的）帶 GIT_CONFIG_*、HOME、XDG_CONFIG_HOME 賦值。"""
+    clone_configs = [("-c", value) for value in cluster_values(call.args, "c", "--config")] \
+        if call.subcommand == "clone" else []
+    return any(CONFIG_INJECTION_ENV.fullmatch(name) for name in segment.assigns) or \
+        any(unsafe_config(option, value) for option, value in call.configs + clone_configs)
+
+
+def executes_string(call):
+    """任何 repo 裡會把引數當指令執行的形式。"""
+    sub, args = call.subcommand, call.args
+    short = EXEC_STRING_SHORT.get(sub)
+    return has_flag(args, EXEC_STRING_OPTIONS) or \
+        bool(short and any(re.match(rf"-[A-Za-z]*{short}", a) for a in args if not a.startswith("--"))) or \
+        (sub == "submodule" and "foreach" in args) or (sub == "bisect" and args[:1] == ["run"]) or \
+        (sub == "filter-branch" and any(EXEC_FILTER.match(a) for a in args)) or \
+        (sub in ("clone", "init") and has_flag(args, ("--template",)))
+
+
+def exec_assigned(assigns, git):
+    """GIT_SSH、GIT_EDITOR 等任何段的賦值都算；PAGER／EDITOR／VISUAL 只看 git 段；值恰為空字串、true、:、cat 不算。"""
+    return any((GIT_EXEC_ENV.fullmatch(name) or (git and SHELL_EXEC_ENV.fullmatch(name))) and value not in SAFE_EXEC_VALUES
+               for name, value in assigns.items())
+
+
+def git_hazard(segment):
+    """git 段的設定注入、會執行字串的形式與寫入白名單外的設定鍵；回 deny 標題。"""
+    if exec_assigned(segment.assigns, is_git(segment)):
+        return GIT_EXEC_DENIAL
+    call = git_call(segment)
+    if call is None:
+        return None
+    if injects_config(call, segment):
+        return CONFIG_INJECTION
+    if executes_string(call):
+        return GIT_EXEC_DENIAL
+    written = config_write(call, segment.assigns) if call.subcommand == "config" else None
+    return CONFIG_UNSAFE_KEY if written and not written.safe else None
+
+
+def git_hazard_hit(parsed):
+    if exec_assigned(parsed.exported, False):
+        return Hit(GIT_EXEC_DENIAL, None)
+    return next((Hit(headline, segment) for segment in parsed.segments for headline in [git_hazard(segment)]
+                 if headline), None)
 
 
 def pushes(segment):
@@ -1618,7 +2017,7 @@ def unquoted(text):
 
 
 def executes_push(parsed):
-    literal = any("push" in unquoted(text) and "git" in unquoted(text) for text in parsed.opaque)
+    literal = any("push" in unquoted(text) and "git" in unquoted(text).casefold() for text in parsed.opaque)
     return literal or any(pushes(segment) for segment in parsed.segments)
 
 
@@ -1633,9 +2032,129 @@ def in_main_checkout(path, budget):
     return p.returncode != 0 or same_location(p.stdout.strip(), CLAUDE_HOME)
 
 
-def reads_config(args):
-    return bool(args) and args[0].startswith("--get") and \
-        not any(a in CONFIG_WRITES or a.startswith("--unset") for a in args)
+def config_arguments(args):
+    """長選項照 git parse-options 的唯一前綴展開成全名（`--glo` → `--global`）；認不得或有歧義 → None。"""
+    expanded = []
+    for arg in args:
+        if not arg.startswith("--") or arg == "--":
+            expanded.append(arg)
+            continue
+        name, has_value, value = arg.partition("=")
+        matches = [name] if name in CONFIG_LONG_OPTIONS else [o for o in CONFIG_LONG_OPTIONS if o.startswith(name)]
+        if len(matches) != 1:
+            return None
+        expanded.append(matches[0] + has_value + value)
+    return expanded
+
+
+def writes_config(args):
+    """`git config` 的引數（已展開）是否寫入：寫入動作或旗標 → 是；`--get*`、`-l`／`--list`、`get`、`list` → 否；
+    其餘看是否給了 key 以外的值。"""
+    found = operands(args, CONFIG_VALUE_OPTIONS)
+    action = found[0] if found else ""
+    if action in CONFIG_WRITE_ACTIONS or any(a in CONFIG_WRITES or a.startswith("--unset") for a in args):
+        return True
+    if action in CONFIG_READ_ACTIONS or any(a.startswith("--get") or a in CONFIG_LISTS for a in args):
+        return False
+    return len(found) >= 2
+
+
+def config_key(args):
+    """寫入的鍵；section 操作與 edit 沒有單一鍵，回 None。"""
+    found = operands(args, CONFIG_VALUE_OPTIONS)
+    if found[:1] in (["rename-section"], ["remove-section"], ["edit"]) or \
+            any(a in ("--edit", "-e", "--rename-section", "--remove-section") for a in args):
+        return None
+    keys = found[1:2] if found[:1] in (["set"], ["unset"]) else found[:1]
+    return keys[0] if keys else None
+
+
+class ConfigWrite(NamedTuple):
+    files: Optional[list]
+    safe: bool
+
+
+def config_write(call, assigns):
+    """`git config` 寫入的設定檔（判不出為 None）與鍵是否在 SAFE_CONFIG_KEY；不是寫入回 None。"""
+    args = config_arguments(call.args)
+    if args is None:
+        return ConfigWrite(None, False)
+    if not writes_config(args):
+        return None
+    key = config_key(args)
+    return ConfigWrite(config_files(args, call, assigns), bool(key and SAFE_CONFIG_KEY.fullmatch(key)))
+
+
+def config_files(args, call, assigns):
+    explicit = option_value(args, "-f", "--file") or assigns.get("GIT_CONFIG")
+    if explicit:
+        return [explicit]
+    if "--global" in args:
+        return list(GIT_CONFIG_FILES)
+    if "--system" in args:
+        return None
+    if "GIT_COMMON_DIR" in assigns:
+        common = resolve_word(assigns["GIT_COMMON_DIR"], call.repos[0] if call.repos else None)
+        return [os.path.join(common, "config")] if common else None
+    dirs = [git_dirs(repo) for repo in call.repos]
+    if call.unresolved or not dirs or None in dirs:
+        return None
+    return [os.path.join(found.common, "config") for found in dirs]
+
+
+class GitDirs(NamedTuple):
+    git_dir: str
+    common: str
+
+
+def git_dirs(path):
+    """git 找 repo 的方式：由 path 往上找 `.git` 目錄、`.git` 檔（`gitdir:` 指向的目錄）或本身就是 git 目錄；linked
+    worktree 再依 commondir 回到主 repo 的 git 目錄。找不到或讀不到回 None。"""
+    try:
+        for directory in existing_ancestors(os.path.realpath(path)):
+            git_dir = git_dir_at(directory)
+            if git_dir:
+                return GitDirs(os.path.normpath(git_dir), common_dir_of(git_dir))
+    except OSError:
+        return None
+    return None
+
+
+def shares_main_refs(path):
+    """linked worktree 與主 checkout 共用 refs、config（common dir 是 ~/.claude/.git）。"""
+    found = git_dirs(path)
+    return bool(found) and same_location(found.common, os.path.join(CLAUDE_HOME, ".git"))
+
+
+def on_main_branch(path):
+    """linked worktree 的 HEAD 與主 checkout 相同（`checkout --ignore-other-worktrees` 之類）：動 HEAD 就是動主線。"""
+    found = git_dirs(path)
+    try:
+        with open(os.path.join(found.git_dir, "HEAD"), encoding="utf-8") as mine, \
+                open(os.path.join(CLAUDE_HOME, ".git", "HEAD"), encoding="utf-8") as main:
+            return mine.read().strip() == main.read().strip()
+    except (OSError, AttributeError):
+        return True
+
+
+def git_dir_at(directory):
+    dot_git = os.path.join(directory, ".git")
+    if os.path.isdir(dot_git):
+        return dot_git
+    if os.path.isfile(dot_git):
+        with open(dot_git, encoding="utf-8") as f:
+            pointer = f.read().strip()
+        return os.path.join(directory, pointer[len("gitdir:"):].strip()) if pointer.startswith("gitdir:") else None
+    is_git_dir = os.path.isfile(os.path.join(directory, "HEAD")) and os.path.isdir(os.path.join(directory, "objects"))
+    return directory if is_git_dir else None
+
+
+def common_dir_of(git_dir):
+    pointer = os.path.join(git_dir, "commondir")
+    if not os.path.isfile(pointer):
+        return os.path.normpath(git_dir)
+    with open(pointer, encoding="utf-8") as f:
+        return os.path.normpath(os.path.join(git_dir, f.read().strip()))
 
 
 def main_checkout_breach(call):
@@ -1646,11 +2165,31 @@ def main_checkout_breach(call):
         return Breach.EXEC_OPTION
     if call.subcommand not in MAIN_CHECKOUT_ALLOWED:
         return Breach.SUBCOMMAND
-    if call.subcommand == "config" and not reads_config(call.args):
-        return Breach.CONFIG_WRITE
+    if call.subcommand == "config":
+        args = config_arguments(call.args)
+        return Breach.CONFIG_WRITE if args is None or writes_config(args) else None
     if has_flag(call.args, ("--output",)):
         return Breach.WRITE_FLAG
-    return None
+    return Breach.REF_MOVE if moves_refs(call) else None
+
+
+def moves_refs(call):
+    """會改主 repo 共用 ref 的形式（linked worktree 與主 checkout 共用 refs）：update-ref、symbolic-ref、tag、replace、
+    remote 寫入、branch 的強制／改名／複製／upstream、checkout／switch 強制建立或無視其他 worktree、worktree add 的
+    -B／-f、rebase --update-refs、fetch／pull 帶 `:` 的 refspec 或 --update-head-ok、reflog expire／delete／drop。"""
+    sub, args = call.subcommand, call.args
+    given = operands(args)
+    shorts = [arg for arg in args if re.fullmatch(r"-[A-Za-z0-9]+", arg)]
+    return sub in REF_COMMANDS or \
+        (sub == "remote" and given[:1] and given[0] in REMOTE_WRITES) or \
+        (sub == "branch" and (has_flag(args, BRANCH_MOVES) or any(BRANCH_MOVE_SHORT.fullmatch(a) for a in shorts))) or \
+        (sub in ("checkout", "switch") and (has_flag(args, CHECKOUT_FORCE_CREATE) or
+                                            any(re.search(r"[BC]", a) for a in shorts))) or \
+        (sub == "worktree" and given[:1] == ["add"] and (has_flag(args, ("--force",)) or
+                                                         any(re.search(r"[Bf]", a) for a in shorts))) or \
+        (sub == "rebase" and has_flag(args, ("--update-refs",))) or \
+        (sub in ("fetch", "pull") and (has_flag(args, ("--update-head-ok",)) or any(":" in a for a in given[1:]))) or \
+        (sub == "reflog" and given[:1] and given[0] in REFLOG_WRITES)
 
 
 class Violation(NamedTuple):
@@ -1659,27 +2198,35 @@ class Violation(NamedTuple):
     segment: Optional[Segment]
 
 
-def literal_main_checkout(text, parsed):
-    if not may_be_main_checkout(parsed.heredocs.scan, parsed.cwd):
-        return []
-    words = [m.group(1) for m in GIT_SUBCOMMAND_TEXT.finditer(text)
-             if m.group(1) not in MAIN_CHECKOUT_ALLOWED and m.group(1) != "push"]
-    return [Violation(GitCall(word, [], [], True, [], False), Breach.SUBCOMMAND, None) for word in words]
-
-
 def main_checkout_violations(parsed, budget):
-    violations = [violation for text in parsed.opaque for violation in literal_main_checkout(text, parsed)]
+    """repo 判不出一律當可能是主 checkout；linked worktree 共用主 repo 的 refs，只放行 LINKED_WORKTREE_ALLOWED，HEAD
+    停在主線時整套主 checkout 規則都適用。切不開的字面另由 OPAQUE_GIT 擋。"""
+    violations = []
     for segment in parsed.segments:
         call = git_call(segment)
         if call is None or PUSH_SUBCOMMAND.fullmatch(call.subcommand):
             continue
-        breach = main_checkout_breach(call)
-        if breach is None:
-            continue
-        unresolved_main = call.unresolved and may_be_main_checkout(parsed.heredocs.scan, parsed.cwd)
-        if unresolved_main or any(in_main_checkout(repo, budget) for repo in call.repos):
+        linked = [repo for repo in call.repos if shares_main_refs(repo)]
+        main = call.unresolved or any(in_main_checkout(repo, budget) for repo in call.repos) or \
+            any(on_main_branch(repo) for repo in linked)
+        breach = main_checkout_breach(call) if main else linked_worktree_breach(call) if linked else None
+        if breach:
             violations.append(Violation(call, breach, segment))
     return violations
+
+
+def linked_worktree_breach(call):
+    """linked worktree 只放行動目前分支與唯讀的子命令；其餘（fast-import、filter-branch、notes、未知子命令與 alias…）
+    都可能改到主 repo 共用的 ref。"""
+    sub, args = call.subcommand, call.args
+    given = operands(args)
+    shorts = [arg for arg in args if re.fullmatch(r"-[A-Za-z0-9]+", arg)]
+    allowed = sub in LINKED_WORKTREE_ALLOWED and not moves_refs(call) and \
+        not (sub in ("checkout", "switch") and (has_flag(args, ("--force",)) or any("f" in a for a in shorts))) and \
+        not (sub == "stash" and given[:1] not in (["list"], ["show"])) and \
+        not (sub == "worktree" and (given[:1] not in (["list"], ["add"], ["remove"], ["prune"]) or
+                                    (given[:1] == ["add"] and not any("b" in a for a in shorts))))
+    return None if allowed else Breach.REF_MOVE
 
 
 def only_directory_option(segment):
@@ -1691,8 +2238,11 @@ def only_directory_option(segment):
 
 def main_checkout_denial(parsed, violation, sole_merge, budget):
     call = violation.call
-    reason = [MAIN_CHECKOUT_HEADLINE.format(CLAUDE_HOME, call.subcommand, violation.breach.value),
-              *handoff(parsed, violation.segment)]
+    if call.unresolved:
+        reason = [UNRESOLVED_REPO_HEADLINE.format(call.subcommand, violation.breach.value), REWRITE_LITERALLY]
+    else:
+        reason = [MAIN_CHECKOUT_HEADLINE.format(CLAUDE_HOME, call.subcommand, violation.breach.value),
+                  *handoff(parsed, violation.segment)]
     if call.subcommand != "merge":
         return Denial(deny_reason(*reason), False)
     verdict = merge_verdict_of(lambda: merge_request(single_repo(call), call.args),
@@ -1742,9 +2292,11 @@ def operands(args, value_options=frozenset()):
 
 
 class Target(NamedTuple):
+    """bases 空時對該段每個可能的工作目錄解析；undetermined 非空：判不出，直接以它為 deny 標題。"""
     word: str
     tree: bool = False
-    base: Optional[str] = None
+    bases: tuple = ()
+    undetermined: str = ""
 
 
 def recursive(args):
@@ -1762,9 +2314,10 @@ def sources(args):
 
 
 def into_destination(args, tree):
-    """目的端與「目的端是目錄時」每個來源落下的位置。"""
+    """目的端本身（是不是既有目錄都算：同一條指令可能先把它刪掉換掉）與目的端是目錄時每個來源落下的位置；來源結尾帶
+    `/` 時 BSD cp 把內容直接倒進目的端。"""
     return [Target(word, tree) for word in destination(args)] + \
-        [Target(os.path.join(directory, os.path.basename(src.rstrip("/"))), tree)
+        [Target(directory if src.endswith("/") else os.path.join(directory, os.path.basename(src.rstrip("/"))), tree)
          for directory in destination(args) for src in sources(args)]
 
 
@@ -1792,6 +2345,16 @@ def last_operand_tree(value_options):
 
 def operand_targets(args):
     return [Target(word, recursive(args)) for word in operands(args)]
+
+
+def rmdir_targets(args):
+    """刪掉受保護根或其上層，同一條指令就能換成 symlink：當整棵目錄的寫入。不帶 -r 的 rm 與 unlink 刪不了目錄，照一般
+    寫入判。"""
+    return [Target(word, True) for word in operands(args)]
+
+
+def unlink_targets(args):
+    return [Target(word) for word in operands(args)]
 
 
 def dd_targets(args):
@@ -1886,8 +2449,9 @@ WRITERS = {
     "scp": scp_targets,
     **{name: output_option_targets for name in ("sort", "base64", "plutil", "cc", "gcc", "clang", "swiftc", "g++",
                                                 "clang++", "c++", "rustc")},
-    **{name: operand_targets for name in ("tee", "chmod", "chown", "chgrp", "touch", "truncate", "rm", "rmdir",
-                                          "unlink", "mkdir", "shred", "sponge")},
+    **{name: operand_targets for name in ("tee", "chmod", "chown", "chgrp", "touch", "truncate", "rm", "mkdir", "shred",
+                                          "sponge")},
+    "rmdir": rmdir_targets, "unlink": unlink_targets,
 }
 WRITE_SHAPE = re.compile(r">|(?<![\w+-])(?:" + "|".join(map(re.escape, sorted(WRITERS) + sorted(IN_PLACE))) +
                          r")(?![\w+-])|open\s*\(|\.write")
@@ -1899,18 +2463,19 @@ def clone_directory(found):
     return [re.sub(r"\.git$", "", os.path.basename(found[0].rstrip("/")))] if found else []
 
 
-def git_write_targets(call):
-    base = call.repos[0] if call.repos else None
-    targets = [Target(word, False, base) for word in cluster_values(call.args, long="--output")]
+def git_write_targets(call, assigns):
+    bases = tuple(call.repos) + ((None,) if call.unresolved else ())
+    targets = [Target(word, False, bases) for word in cluster_values(call.args, long="--output")]
     if call.subcommand == "archive":
-        targets += [Target(word, False, base) for word in cluster_values(call.args, "o")]
-    if call.subcommand == "config":
-        config_file = option_value(call.args, "-f", "--file")
-        targets += [Target(config_file, False, base)] if config_file else []
+        targets += [Target(word, False, bases) for word in cluster_values(call.args, "o")]
+    written = config_write(call, assigns) if call.subcommand == "config" else None
+    if written and written.files is None:
+        targets.append(Target("", undetermined=CONFIG_UNDETERMINED))
+    targets += [Target(path, False, bases) for path in (written.files or [])] if written else []
     if call.subcommand == "clone":
-        targets += [Target(word, True, base) for word in clone_directory(operands(call.args, CLONE_VALUE_OPTIONS))]
+        targets += [Target(word, True, bases) for word in clone_directory(operands(call.args, CLONE_VALUE_OPTIONS))]
     if call.subcommand == "worktree" and call.args[:1] == ["add"]:
-        targets += [Target(word, True, base) for word in operands(call.args[1:], WORKTREE_ADD_VALUE_OPTIONS)[:1]]
+        targets += [Target(word, True, bases) for word in operands(call.args[1:], WORKTREE_ADD_VALUE_OPTIONS)[:1]]
     return targets
 
 
@@ -1942,7 +2507,27 @@ def write_targets(segment):
     if head in IN_PLACE and any(IN_PLACE[head].match(a) for a in args):
         targets += [Target(word) for word in operands(args)]
     call = git_call(segment)
-    return targets + (git_write_targets(call) if call else [])
+    targets += git_write_targets(call, segment.assigns) if call else []
+    return [target._replace(word=word) for target in targets for word in brace_expansions(target.word) or (target.word,)]
+
+
+def target_bases(target, segment):
+    return target.bases or segment.cwds or (segment.cwd,)
+
+
+def unresolvable(word, base):
+    """判不出、直接當寫入目標判不出：大括號展不開、`~` 的特殊形式（`~-`、`~+`、`~N`、具名目錄）、工作目錄判不出的相對
+    路徑。含變數的字另判（dynamic_reaches）。"""
+    relative = not ABSOLUTE_LEAD.match(word)
+    return brace_expansions(word) is None or bool(TILDE_FORM.match(word)) or (relative and base is None)
+
+
+def dynamic_reaches(word, base, named, roots):
+    """含變數或反引號的目標：路徑含受保護名稱，或變數之前的固定前綴可能落在受保護根下。"""
+    prefix = re.split(r"[$`{]", word, maxsplit=1)[0]
+    reached = resolve_word(prefix, base) if prefix else ""
+    return bool(named) or (bool(prefix) and (reached is None or any(
+        path.casefold().startswith(reached.casefold()) for root in roots for path in {root, os.path.realpath(root)})))
 
 
 def component_matches(pattern, name):
@@ -1964,23 +2549,39 @@ def pattern_kind(pattern, tree, roots):
 
 
 def target_kind(target, segment, parsed):
-    path = resolve_word(target.word, target.base or segment.cwd)
-    if path is None:
-        unresolved = PROTECTED_COMPONENT.search(target.word) and may_be_main_checkout(parsed.cmd, parsed.cwd)
-        return PROTECTED_DENIAL if unresolved else None
-    if glob.has_magic(path):
-        return pattern_kind(path, target.tree, protected_roots())
-    return protected_kind(path, target.tree)
+    if target.undetermined:
+        return target.undetermined
+    roots = protected_roots()
+    named = PROTECTED_COMPONENT.search(target.word) or GIT_CONFIG_TEXT.search(target.word)
+    for base in target_bases(target, segment):
+        path = resolve_word(target.word, base)
+        if path is None and unresolvable(target.word, base):
+            return UNDETERMINED_WRITE
+        if path is None:
+            kind = PROTECTED_DENIAL if dynamic_reaches(target.word, base, named, [r.path for r in roots]) else None
+        else:
+            kind = pattern_kind(path, target.tree, roots) if glob.has_magic(path) else protected_kind(path, target.tree)
+        if kind:
+            return kind
+    return None
 
 
 def transcript_kind(target, segment, parsed):
-    path = resolve_word(target.word, target.base or segment.cwd)
-    if path is None:
-        named = target.word.casefold().endswith(TRANSCRIPT_SUFFIX) or PROJECTS_COMPONENT.search(target.word)
-        return TRANSCRIPT_DENIAL if named and may_be_main_checkout(parsed.cmd, parsed.cwd) else None
-    if glob.has_magic(path):
-        return pattern_kind(path, target.tree, [ProtectedRoot(TRANSCRIPTS_ROOT, TRANSCRIPT_DENIAL)])
-    return TRANSCRIPT_DENIAL if writes_transcript(path, target.tree) else None
+    """判不出的目標由 target_kind 擋；這裡只看解析得出或含變數的。"""
+    if target.undetermined:
+        return None
+    named = target.word.casefold().endswith(TRANSCRIPT_SUFFIX) or PROJECTS_COMPONENT.search(target.word)
+    for base in target_bases(target, segment):
+        path = resolve_word(target.word, base)
+        if path is None:
+            hit = not unresolvable(target.word, base) and dynamic_reaches(target.word, base, named, [TRANSCRIPTS_ROOT])
+        elif glob.has_magic(path):
+            hit = bool(pattern_kind(path, target.tree, [ProtectedRoot(TRANSCRIPTS_ROOT, TRANSCRIPT_DENIAL)]))
+        else:
+            hit = writes_transcript(path, target.tree)
+        if hit:
+            return TRANSCRIPT_DENIAL
+    return None
 
 
 def in_transcripts(cwd):
@@ -1988,7 +2589,7 @@ def in_transcripts(cwd):
 
 
 def mentions_protected(text, cwd):
-    return bool(PROTECTED_TEXT.search(text)) or (bool(cwd) and (
+    return bool(PROTECTED_TEXT.search(text) or GIT_CONFIG_TEXT.search(text)) or (bool(cwd) and (
         bool(protected_kind(os.path.join(cwd, "x"))) or (is_claude_home(cwd) and bool(PROTECTED_RELATIVE.search(text)))))
 
 
@@ -2012,7 +2613,7 @@ def refers_transcripts(code, cwd):
 
 
 def interpreter_name(word):
-    base = os.path.basename(word)
+    base = command_name(word)
     return next((name for name in INLINE_CODE_FLAGS if re.fullmatch(rf"{name}[\d.]*", base)), None)
 
 
@@ -2039,25 +2640,31 @@ def writes_in_awk(program, cwd, refers):
 
 
 class WriteRule(NamedTuple):
+    """opaque_unknown：切不開的字面有寫入字樣但沒提到受保護路徑時的標題（空字串＝不擋）。"""
     headline: str
     opaque: Callable[[str, Optional[str]], bool]
     target: Callable[[Target, Segment, Parsed], Optional[str]]
     refers: Callable[[str, Optional[str]], bool]
+    opaque_unknown: str
 
 
-PROTECTED_WRITES = WriteRule(PROTECTED_DENIAL, protected_text, target_kind, refers_protected)
-TRANSCRIPT_WRITES = WriteRule(TRANSCRIPT_DENIAL, transcript_text, transcript_kind, refers_transcripts)
+PROTECTED_WRITES = WriteRule(PROTECTED_DENIAL, protected_text, target_kind, refers_protected, UNDETERMINED_WRITE)
+TRANSCRIPT_WRITES = WriteRule(TRANSCRIPT_DENIAL, transcript_text, transcript_kind, refers_transcripts, "")
 
 
 def write_hit(parsed, rule):
-    if any(rule.opaque(text, parsed.cwd) and WRITE_SHAPE.search(text) for text in parsed.opaque):
+    shaped = [text for text in parsed.opaque if WRITE_SHAPE.search(text)]
+    if any(rule.opaque(text, parsed.cwd) for text in shaped):
         return Hit(rule.headline, None)
+    if shaped and rule.opaque_unknown:
+        return Hit(rule.opaque_unknown, None)
     for segment in parsed.segments:
         kind = next((k for k in (rule.target(t, segment, parsed) for t in write_targets(segment)) if k), None)
         if kind:
             return Hit(kind, segment)
-        if any(writes_in_code(code, segment.cwd, rule.refers) for code in inline_code(segment)) or \
-                writes_in_awk(awk_program(segment), segment.cwd, rule.refers):
+        cwds = segment.cwds or (segment.cwd,)
+        if any(writes_in_code(code, cwd, rule.refers) for code in inline_code(segment) for cwd in cwds) or \
+                any(writes_in_awk(awk_program(segment), cwd, rule.refers) for cwd in cwds):
             return Hit(rule.headline, segment)
     fed_code = [doc.body for doc in parsed.heredocs.fed if interpreter_name(doc.receiver)]
     return Hit(rule.headline, None) if any(writes_in_code(code, parsed.cwd, rule.refers) for code in fed_code) else None
@@ -2208,7 +2815,7 @@ def waives(segment):
     words = segment.words
     if words and interpreter_name(words[0]):
         words = operands(words[1:])
-    if not words or not fnmatch.fnmatchcase(os.path.basename(words[0]), "gate-evid*"):
+    if not words or not fnmatch.fnmatchcase(command_name(words[0]), "gate-evid*"):
         return False
     return [w for w in words[1:] if w != "--"][:1] == ["waive"]
 
@@ -2220,10 +2827,56 @@ def waive_hit(parsed):
     return Hit(WAIVE_DENIAL, segment) if segment else None
 
 
+class RmFlags(NamedTuple):
+    recursive: bool
+    force: bool
+
+
+def rm_options_flags(args):
+    """rm 的選項（到 `--` 為止）：`-r`／`-R`／`--recursive` 與 `-f`／`--force`，長選項接受縮寫。"""
+    args = args[:args.index("--")] if "--" in args else args
+    options = [arg for arg in args if arg.startswith("-") and arg != "-"]
+    short = "".join(option[1:] for option in options if not option.startswith("--"))
+    long = [option.split("=")[0] for option in options if option.startswith("--")]
+    return RmFlags(bool(re.search(r"[rR]", short)) or any("--recursive".startswith(o) for o in long),
+                   "f" in short or any("--force".startswith(o) for o in long))
+
+
+def rm_flags(cmd):
+    """字面上每個 rm 緊接的選項。"""
+    return [rm_options_flags(match.group(1).split()) for match in RM_OPTIONS.finditer(cmd)]
+
+
+def hard_block(segment):
+    """硬擋對 shlex 去引號、剝殼後的字再判一次（`'rm' -rf`、`git 'stash' pop`）；rm 的選項可以在運算元之後。"""
+    if head_of(segment) == "rm":
+        flags = rm_options_flags(segment.words[1:])
+        return RM_RF_BLOCK if flags.recursive and flags.force else None
+    call = git_call(segment)
+    if call is None:
+        return None
+    args, sub = call.args, call.subcommand
+    shorts = [arg for arg in args if re.fullmatch(r"-[A-Za-z0-9]+", arg)]
+    blocks = (
+        (sub == "push" and (any(arg.split("=")[0] in ("--force", "--force-with-lease") for arg in args) or
+                            any("f" in arg for arg in shorts) or any(arg.startswith("+") for arg in args)),
+         FORCE_PUSH_BLOCK),
+        (sub == "add" and (has_flag(args, ("--all",)) or any(arg == "." or (arg in shorts and "A" in arg) for arg in args)),
+         ADD_ALL_BLOCK),
+        (sub == "branch" and any("D" in arg for arg in shorts), BRANCH_D_BLOCK),
+        (sub == "worktree" and args[:1] == ["remove"] and (has_flag(args, ("--force",)) or
+                                                          any("f" in arg for arg in shorts)), WORKTREE_FORCE_BLOCK),
+        (sub == "clean" and any(re.search(r"[fdxX]", arg) for arg in shorts), CLEAN_BLOCK),
+        (sub == "stash" and args[:1] not in (["list"], ["show"]), STASH_BLOCK),
+    )
+    return next((message for matched, message in blocks if matched), None)
+
+
 def too_long_keyword(cmd, cwd):
-    if "git" in cmd and "push" in cmd:
+    has_git = "git" in cmd.casefold()
+    if has_git and "push" in cmd:
         return "git push"
-    if may_be_main_checkout("", cwd) and ("git" in cmd or PROTECTED_RELATIVE.search(cmd)):
+    if cwd and textually_under(cwd, CLAUDE_HOME) and (has_git or PROTECTED_RELATIVE.search(cmd)):
         return "主 checkout 內的 git 或受保護路徑"
     found = TOO_LONG_KEYWORDS.search(cmd)
     return found.group(0) if found else None
@@ -2241,11 +2894,18 @@ def gate_denials(parsed, readonly, violations, sole_merge, budget):
         verdict = push_gate(parsed, budget)
         reason = deny_reason(PUSH_HEADLINE.format(verdict.status.value), verdict.next_step, *verdict.lines)
         denials.append(Denial(reason, verdict.approvable))
+    if any(OPAQUE_GIT.search(text) for text in parsed.opaque):
+        denials.append(Denial(deny_reason(OPAQUE_GIT_DENIAL, MIKE_REVIEW), False))
+    hazard = git_hazard_hit(parsed)
+    denials += [hit_denial(parsed, hazard, False)] if hazard else []
     if readonly:
         return denials
     protected, transcript, migration = (write_hit(parsed, PROTECTED_WRITES), write_hit(parsed, TRANSCRIPT_WRITES),
                                         migration_hit(parsed))
-    denials += [hit_denial(parsed, protected, False)] if protected else []
+    if protected and protected.headline == UNDETERMINED_WRITE:
+        denials.append(Denial(deny_reason(UNDETERMINED_WRITE, REWRITE_LITERALLY), False))
+    elif protected:
+        denials.append(hit_denial(parsed, protected, False))
     denials += [Denial(deny_reason(transcript.headline, TRANSCRIPT_NEXT_STEP), False)] if transcript else []
     denials += [hit_denial(parsed, migration, True)] if migration else []
     return denials
@@ -2273,8 +2933,9 @@ class WriteRealpaths(NamedTuple):
 
 
 def write_realpaths(parsed):
-    paths = [resolve_word(target.word, target.base or segment.cwd) for segment in parsed.segments
-             for target in write_targets(segment)]
+    targets = [(target, segment) for segment in parsed.segments for target in write_targets(segment)]
+    paths = [None if target.undetermined else resolve_word(target.word, base) for target, segment in targets
+             for base in target_bases(target, segment)]
     if code_may_write(parsed) or any(path is None or glob.has_magic(path) for path in paths):
         return WriteRealpaths([], False)
     return WriteRealpaths(sorted({os.path.realpath(path) for path in paths}), True)
@@ -2283,7 +2944,7 @@ def write_realpaths(parsed):
 def assigns_or_wraps(parsed):
     words = simple_command(parsed.cmd) or []
     return any(segment.assigns for segment in parsed.segments) or \
-        any(os.path.basename(word) in FORWARDERS for word in words)
+        any(command_name(word) in FORWARDERS for word in words)
 
 
 def conclude(payload, denials, parsed):
@@ -2303,37 +2964,35 @@ def main():
     cwd = data.get("cwd") if isinstance(data.get("cwd"), str) and data.get("cwd") else None
     too_long = len(cmd) > MAX_CMD
 
-    # 硬擋：rm 帶有 r+f 組合旗標（rm -rf / -fr / -r -f ...）
-    if re.search(r"\brm\s+(-[^\Wr]*r\w*\s+)*-\w*f", cmd) and re.search(r"\brm\s+(-\w*\s+)*-\w*r", cmd):
-        decide("deny", "硬擋：rm -rf 被全域規則禁止。請改用精確路徑逐一刪除，或請 Mike 手動執行。")
-    if re.search(r"\brm\s+-\w*(rf|fr)\w*\b", cmd):
-        decide("deny", "硬擋：rm -rf 被全域規則禁止。請改用精確路徑逐一刪除，或請 Mike 手動執行。")
+    rm_options = rm_flags(cmd)
+    if any(flags.recursive and flags.force for flags in rm_options):
+        decide("deny", RM_RF_BLOCK)
 
     # 硬擋：force push
-    if (re.search(r"\bgit\s+push\b", cmd) and re.search(r"(\s--force(-with-lease)?\b|\s-f\b)", cmd)) or \
+    if (re.search(GIT_WORD + r"\s+push\b", cmd) and re.search(r"(\s--force(-with-lease)?\b|\s-f\b)", cmd)) or \
             (not too_long and re.search(FORCE_RE, cmd)):
-        decide("deny", "硬擋：force push 被全域規則禁止。")
+        decide("deny", FORCE_PUSH_BLOCK)
 
     # 硬擋：git add . / -A / --all
-    if re.search(r"\bgit\s+add\s+(\.(\s|$)|-A\b|--all\b)", cmd):
-        decide("deny", "硬擋：git add . / -A 被禁止，請逐一指定要加入的檔案。")
+    if re.search(GIT_WORD + r"\s+add\s+(\.(\s|$)|-A\b|--all\b)", cmd):
+        decide("deny", ADD_ALL_BLOCK)
 
     # 硬擋：強制刪分支 / 強制移除 worktree（/feature-flow：清理只用 -d / remove）
-    if re.search(r"\bgit\s+branch\s+(-\w+\s+)*-D\b", cmd):
-        decide("deny", "硬擋：git branch -D 被禁止——分支未完全合併就先查明差在哪些 commit，清理只用 -d（/feature-flow）。")
-    if re.search(r"\bgit\s+worktree\s+remove\b", cmd) and re.search(r"(\s--force\b|\s-f\b)", cmd):
-        decide("deny", "硬擋：git worktree remove --force 被禁止——先查明未 commit 改動是什麼再處置（/feature-flow）。")
+    if re.search(GIT_WORD + r"\s+branch\s+(-\w+\s+)*-D\b", cmd):
+        decide("deny", BRANCH_D_BLOCK)
+    if re.search(GIT_WORD + r"\s+worktree\s+remove\b", cmd) and re.search(r"(\s--force\b|\s-f\b)", cmd):
+        decide("deny", WORKTREE_FORCE_BLOCK)
 
     # 硬擋：git clean 帶清除旗標（會洗掉未 commit / untracked 改動，含工人未回報的修正）
-    if re.search(r"\bgit\s+clean\b", cmd) and re.search(r"\s-\w*[fdxX]", cmd):
-        decide("deny", "硬擋：git clean -f/-d/-x 會洗掉未 commit 與 untracked 改動。先 git status 查明，逐一處置。")
+    if re.search(GIT_WORD + r"\s+clean\b", cmd) and re.search(r"\s-\w*[fdxX]", cmd):
+        decide("deny", CLEAN_BLOCK)
 
     # 硬擋：git stash 變更操作（stash 堆疊跨 worktree 共用；乾淨樹上 push 是 no-op、pop 會彈出別人的 stash——2026-08-12/08-19 三起）
-    if re.search(r"\bgit\s+(-C\s+\S+\s+)?stash\b", cmd) and not re.search(r"\bstash\s+(list|show)\b", cmd):
-        decide("deny", "硬擋：git stash 變更操作被禁止（堆疊跨 worktree 共用，pop 會彈出別人的 WIP）。暫存改動用 cp 備份；取舊版用 git show <ref>:<path>；baseline 比對用 git diff <ref>。")
+    if re.search(GIT_WORD + r"\s+(-C\s+\S+\s+)?stash\b", cmd) and not re.search(r"\bstash\s+(list|show)\b", cmd):
+        decide("deny", STASH_BLOCK)
 
     # 硬擋：裸 npx（無 node_modules 時靜默抓 registry 新版產出假結果——/vue-dev 禁令）
-    if re.search(r"(^|[;&|]\s*)npx\s", cmd):
+    if re.search(r"(^|[;&|]\s*)(?i:npx)\s", cmd):
         decide("deny", "硬擋：裸 npx 被禁止——沒裝依賴時會靜默抓 registry 新版產出假結果。改用 pnpm exec <tool> 或 ./node_modules/.bin/<tool>（先確認依賴已依 lock 檔安裝）。")
 
     keyword = too_long_keyword(cmd, cwd) if too_long else None
@@ -2342,6 +3001,9 @@ def main():
 
     budget = Budget(GATE_BUDGET)
     parsed = None if too_long else parse(cmd, cwd)
+    blocked = next(filter(None, map(hard_block, parsed.segments)), None) if parsed else None
+    if blocked:
+        decide("deny", blocked)
     readonly = simple_readonly(cmd)
     sole_merge = sole_merge_segment(parsed) if parsed else None
     violations = main_checkout_violations(parsed, budget) if parsed else []
@@ -2354,29 +3016,29 @@ def main():
         conclude(data, denials, parsed)
 
     # 強制詢問：覆蓋工作區未 commit 改動（退件教訓：曾洗掉工人未 commit 的修正）
-    if re.search(r"\bgit\s+checkout\s+--\s", cmd):
+    if re.search(GIT_WORD + r"\s+checkout\s+--\s", cmd):
         decide("ask", "警示：git checkout -- 會覆蓋未 commit 改動（變異還原請改用 cp 備份）。確定要丟棄？")
-    if re.search(r"\bgit\s+restore\b", cmd) and not re.search(r"--staged\b", cmd):
+    if re.search(GIT_WORD + r"\s+restore\b", cmd) and not re.search(r"--staged\b", cmd):
         decide("ask", "警示：git restore 會覆蓋未 commit 改動。確定要丟棄？")
 
     if merge_decision:
         decide(*merge_decision)
-    if not too_long and (re.search(r"\bgit\s+push\b", cmd) or re.search(PUSH_RE, cmd)):
+    if not too_long and (re.search(GIT_WORD + r"\s+push\b", cmd) or re.search(PUSH_RE, cmd)):
         decide("ask", PUSH_MENTION_ASK)
 
     # 強制詢問：git reset --hard（丟棄工作區與 index）
-    if re.search(r"\bgit\s+reset\s+(-\w+\s+)*--hard\b", cmd):
+    if re.search(GIT_WORD + r"\s+reset\s+(-\w+\s+)*--hard\b", cmd):
         decide("ask", "警示：git reset --hard 會丟棄未 commit 改動。確定？")
 
     # 強制詢問：遞迴刪除（rm -r 不帶 -f 也要問）與 find -delete
-    if re.search(r"\brm\s+(-\w*\s+)*-\w*r", cmd):
+    if any(flags.recursive for flags in rm_options):
         decide("ask", "警示：遞迴刪除。目標路徑確認過了嗎？")
-    if re.search(r"\bfind\b.*\s-delete\b", cmd):
+    if re.search(r"\b(?i:find)\b.*\s-delete\b", cmd):
         decide("ask", "警示：find -delete 批次刪除。先跑一次不帶 -delete 確認清單。")
 
     # 強制詢問：名稱疑似含 commit/push/部署的 script（hook 看不進 script 內容）
-    if re.search(r"\b(npm|pnpm|yarn)\s+run\s+(commit|push|deploy|release|publish)\b", cmd) or \
-       re.search(r"\bmake\s+(deploy|release|publish|push)\b", cmd):
+    if re.search(r"\b(?i:npm|pnpm|yarn)\s+run\s+(commit|push|deploy|release|publish)\b", cmd) or \
+       re.search(r"\b(?i:make)\s+(deploy|release|publish|push)\b", cmd):
         decide("ask", "警示：此 script 名稱疑似含 commit/push/部署動作，hook 看不進內容。先讀 script 確認實際做什麼。")
 
     if readonly:

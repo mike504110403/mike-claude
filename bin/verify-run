@@ -3,7 +3,7 @@
 
 Usage:
   verify-run --repo <path> [--key <name>] [--config <file>] [--only <name>[,<name>]]
-             [--base <ref>] [--out <dir>] [--record]
+             [--base <ref>] [--baseline-ref <ref>] [--out <dir>] [--record]
   verify-run --check-record --repo <path> --ref <branch|hash> [--key <name>] [--config <file>]
 
 Config file (JSON), default ${VERIFY_RUN_CHECKS:-$HOME/.claude/checks}/<key>/verify.json.
@@ -13,7 +13,8 @@ the main checkout). --config overrides the lookup.
   {"commands": [{"name": "unit", "cmd": "go test -v ./...", "cwd": ".", "kind": "go",
                  "env": {"X_DSN": "..."},
                  "known_fail": ["^TestFlaky$", {"re": "^TestTwice$", "count": 1}],
-                 "fail_pattern": "^FAIL (.*)", "done_pattern": "^== done ==", "note": "..."}]}
+                 "fail_pattern": "^FAIL (.*)", "done_pattern": "^== done ==",
+                 "skip_allow": ["^TestNeedsDB$"], "timeout": 600, "note": "..."}]}
 
 commands must be non-empty; name matches [A-Za-z0-9_][A-Za-z0-9_.-]*. kind is go | vue-tsc |
 generic (default generic). cwd is relative to --repo. env is merged into the current
@@ -23,9 +24,16 @@ string absorbs any number of occurrences, {"re", "count"} absorbs at most count 
 output line; its first capture group is the failed item (default: ^\\[FAIL\\]\\s*(.*)).
 done_pattern is a regex that must match some output line (re.search per line) whenever any
 failure was absorbed, proving the command ran to its end.
+skip_allow (kind go only) is a list of regexes matched with re.search against skipped test names:
+a skip that matches is a ruled-on legitimate skip (printed SKIP, never blocking); every other
+skip blocks the command (printed SKIP_FAIL). timeout is the per-command limit in seconds
+(positive integer, default 900): on expiry the whole process group is killed and the command
+counts as UNPARSED (killed) and blocks.
 
 Each command runs as bash -o pipefail -c with stdin closed; stdout+stderr go to
-<out>/<name>.log (--out default: a fresh tempfile.mkdtemp dir named verify-run-<key>-*).
+<out>/<name>.log (--out default: a fresh tempfile.mkdtemp dir named verify-run-<key>-*) and in its
+own process group, which is killed when the command ends. SIGTERM and SIGHUP end verify-run
+(exit 128+signal) after the same cleanup as SIGINT.
 --only selecting no command is an error.
 
 Failed items: go = "--- FAIL: <Test>" names (subtests included, as Test/sub) and
@@ -57,7 +65,9 @@ before it is detected); for kind go without done_pattern it is a line starting w
 there is [unlocated]; a vue-tsc crash that prints no "error TS" line goes undetected).
 Output lines: NEW_FAIL / KNOWN_FAIL / UNPARSED_FAIL <name> no_items exit=<n> log=<path>
 (non-zero exit with no failed item extracted) or UNPARSED_FAIL <name> incomplete (items
-absorbed but no completion marker) / SKIP (go "--- SKIP:") / NO_VERBOSE (go output is not
+absorbed but no completion marker) or UNPARSED_FAIL <name> killed exit=<n> timeout=<s>s (timeout
+expired) or UNPARSED_FAIL <name> baseline exit=<n> log=<path> (see --baseline-ref) /
+SKIP (go "--- SKIP:" matched by skip_allow) / SKIP_FAIL (go "--- SKIP:" not matched: blocks) / NO_VERBOSE (go output is not
 "go test -v" output: no "=== RUN" line at all, or an ok/FAIL package block without one, except
 "?", "[no tests to run]" and build/setup-failed blocks; counts as UNPARSED and fails the
 command) / MISSING_ENV.
@@ -67,8 +77,33 @@ _URL or _ADDR that neither any command's env nor the current environment provide
 never blocking.
 The last lines are a result table, one row per command
 "name | exit | NEW n | KNOWN n | UNPARSED n | SKIP n | log", and RESULT PASS or RESULT FAIL.
+When any SKIP_FAIL was printed, one line "SKIP_FAIL_TOTAL <n>" precedes the table.
 
-Exit codes: 0 all commands pass; 1 any command fails; 2 missing/invalid config or unexpected error.
+--baseline-ref <ref>: run the same commands once in a temporary detached worktree of <ref>
+(git worktree add --detach; always removed afterwards, also when the run fails) and treat head
+failures that the base run also had as KNOWN (a multiset: each base occurrence absorbs one head
+occurrence); only failures absent from base are NEW. Only absorbable items are subtracted:
+[build failed], [setup failed], [no result], [package failed], [no package result] and
+[unlocated] stay NEW even when base has them. known_fail still applies on top. A
+node_modules directory in --repo (or in a command's cwd) is mirrored into the base tree as a real
+directory holding symlinks to the head's top-level entries, except dot entries other than .bin,
+.pnpm, .modules.yaml and .package-lock.json (build caches such as .tmp, .cache, .vite stay out of
+head); a link that would land outside the base tree, or a change in the head node_modules
+first-level dot entry names and mtimes while the base ran (deeper writes are not detected), is a
+baseline fault (node_modules). When the base run of a command is UNPARSED (killed or timed out, non-zero
+exit with no failed item, items without completion marker, go output without -v, cwd missing
+at base; a head that adds test files base lacks can therefore make the baseline UNPARSED,
+which is fail-closed) that command prints
+UNPARSED_FAIL <name> baseline <reason> exit=<n|-> log=<path|-> and blocks: an unreadable base is
+never an empty set. A generic command needs done_pattern under --baseline-ref: without one a red
+base has no completion marker and is UNPARSED (fail-closed). A <ref> that is empty, does not
+resolve or has the same tree as HEAD, or a worktree that cannot be created, exits 2. Base logs go to
+<out>/baseline/. The line "BASELINE <commit> <ref>" is printed just before the result table so a
+baseline-relative PASS can be told apart from a plain one.
+Independent of --base (MISSING_ENV). Cannot be combined with --record or --check-record: a
+baseline-relative PASS is not merge-gate evidence.
+
+Exit codes: 0 all commands pass; 1 any command fails (SKIP_FAIL and timeouts included); 2 missing/invalid config or unexpected error.
 
 --record: HEAD, HEAD^{tree} and `git status --porcelain --untracked-files=all
 --ignore-submodules=none` of --repo are read before the commands run. A record is written only
@@ -96,9 +131,12 @@ import hashlib
 import json
 import os
 import re
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -107,6 +145,10 @@ from typing import Dict, List, Optional, Tuple
 
 KINDS = ("go", "vue-tsc", "generic")
 DEFAULT_PROTECTED_BRANCHES = ("main", "master", "dev")
+DEFAULT_TIMEOUT_SECONDS = 900
+CATCH_ALL = re.compile(r".*")
+NODE_MODULES_DOT_ALLOW = (".bin", ".pnpm", ".modules.yaml", ".package-lock.json")
+PROBE_TEST_NAMES = ("TestVerifyRunProbe7f3a9c", "TestZqProbe/sub_42", "ExampleProbe9b1")
 NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
 DEFAULT_FAIL_PATTERN = r"^\[FAIL\]\s*(.*)"
 ENV_NAME_LITERAL_RE = re.compile(r'"([A-Z0-9_]+_(?:DSN|URL|ADDR))"')
@@ -130,6 +172,9 @@ class Unparsed(Enum):
     NO_ITEMS = "no_items"
     INCOMPLETE = "incomplete"
     KILLED = "killed"
+    CWD_MISSING = "cwd_missing"
+    NO_VERBOSE = "no_verbose"
+    NODE_MODULES = "node_modules"
 
 
 @dataclass(eq=False)
@@ -170,6 +215,28 @@ class Command:
     known_fail: List[KnownRule]
     fail_pattern: re.Pattern
     done_pattern: Optional[re.Pattern]
+    skip_allow: List[re.Pattern]
+    timeout: int
+
+
+@dataclass
+class Execution:
+    exit_code: int
+    log: Path
+    text: str
+    timed_out: bool
+
+
+@dataclass
+class Baseline:
+    reason: Optional[Unparsed]
+    items: Counter = field(default_factory=Counter)
+    exit_code: Optional[int] = None
+    log: Optional[Path] = None
+
+    @property
+    def usable(self) -> bool:
+        return self.reason is None
 
 
 @dataclass
@@ -180,16 +247,19 @@ class Outcome:
     new: List[Failure] = field(default_factory=list)
     known: List[Failure] = field(default_factory=list)
     skips: List[str] = field(default_factory=list)
+    skip_fails: List[str] = field(default_factory=list)
     unparsed: Optional[Unparsed] = None
     no_verbose: bool = False
+    timed_out: bool = False
+    baseline_fault: Optional[Baseline] = None
 
     @property
     def unparsed_count(self) -> int:
-        return int(self.unparsed is not None) + int(self.no_verbose)
+        return int(self.unparsed is not None) + int(self.no_verbose) + int(self.baseline_fault is not None)
 
     @property
     def blocking(self) -> int:
-        return len(self.new) + self.unparsed_count
+        return len(self.new) + len(self.skip_fails) + self.unparsed_count
 
 
 def unique(items: List[str]) -> List[str]:
@@ -323,6 +393,28 @@ def parse_done_pattern(raw: dict, where: str) -> Optional[re.Pattern]:
     return compile_regex(raw["done_pattern"], where, re.M)
 
 
+def parse_skip_allow(raw: dict, kind: str, where: str) -> List[re.Pattern]:
+    if "skip_allow" not in raw:
+        return []
+    if kind != "go":
+        raise UsageError("%s: skip_allow is only valid for kind go" % where)
+    entries = raw["skip_allow"]
+    if not isinstance(entries, list):
+        raise UsageError("%s: skip_allow must be a list of regexes" % where)
+    patterns = [compile_regex(entry, where) for entry in entries]
+    for pattern in patterns:
+        if any(pattern.search(probe) for probe in PROBE_TEST_NAMES):
+            raise UsageError("%s: skip_allow regex %r matches an arbitrary test name; name the skipped tests" % (where, pattern.pattern))
+    return patterns
+
+
+def parse_timeout(raw: dict, where: str) -> int:
+    timeout = raw.get("timeout", DEFAULT_TIMEOUT_SECONDS)
+    if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
+        raise UsageError("%s: timeout must be a positive integer number of seconds, got %r" % (where, timeout))
+    return timeout
+
+
 def parse_command(raw: object) -> Command:
     if not isinstance(raw, dict) or not isinstance(raw.get("name"), str) or not isinstance(raw.get("cmd"), str):
         raise UsageError("each command needs string fields name and cmd: %r" % (raw,))
@@ -341,7 +433,8 @@ def parse_command(raw: object) -> Command:
         raise UsageError("%s: known_fail must be a list" % where)
     rules = [parse_known_rule(entry, where) for entry in known]
     return Command(name, raw["cmd"], raw.get("cwd", "."), kind, env, rules,
-                   parse_fail_pattern(raw, kind, where), parse_done_pattern(raw, where))
+                   parse_fail_pattern(raw, kind, where), parse_done_pattern(raw, where),
+                   parse_skip_allow(raw, kind, where), parse_timeout(raw, where))
 
 
 @dataclass
@@ -421,13 +514,17 @@ def go_lacks_verbose(blocks: List[GoBlock]) -> bool:
 
 
 class Absorber:
-    def __init__(self, rules: List[KnownRule]):
+    def __init__(self, rules: List[KnownRule], baseline: Optional[Counter] = None):
         self.rules = rules
         self.budget = [rule.count for rule in rules]
+        self.baseline = Counter(baseline or {})
 
     def absorb(self, item: Failure) -> bool:
         if not item.absorbable:
             return False
+        if self.baseline[item.name] > 0:
+            self.baseline[item.name] -= 1
+            return True
         for index, rule in enumerate(self.rules):
             if rule.pattern.search(item.name) and (self.budget[index] is None or self.budget[index] > 0):
                 if self.budget[index] is not None:
@@ -504,31 +601,59 @@ def completed(command: Command, text: str) -> bool:
     return command.kind == "vue-tsc"
 
 
-def judge(command: Command, text: str, go_blocks: List[GoBlock], rules: List[KnownRule]):
-    absorber = Absorber(rules)
+def judge(command: Command, text: str, go_blocks: List[GoBlock], rules: List[KnownRule],
+          baseline: Optional[Counter]):
+    absorber = Absorber(rules, baseline)
     if command.kind == "go":
         return go_judge(go_blocks, absorber)
     items = tsc_failures(text) if command.kind == "vue-tsc" else generic_failures(text, command.fail_pattern)
     return classify(items, absorber)
 
 
-def run_command(command: Command, repo: Path, out_dir: Path) -> Outcome:
+def kill_group(pid: int) -> None:
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def execute(command: Command, repo: Path, out_dir: Path) -> Execution:
     log = out_dir / ("%s.log" % command.name)
     env = dict(os.environ, **command.env)
+    timed_out = False
     with open(log, "wb") as sink:
-        done = subprocess.run(
+        process = subprocess.Popen(
             ["bash", "-o", "pipefail", "-c", command.cmd], cwd=str(repo / command.cwd), env=env,
-            stdin=subprocess.DEVNULL, stdout=sink, stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL, stdout=sink, stderr=subprocess.STDOUT, start_new_session=True,
         )
-    text = log.read_text(encoding="utf-8", errors="replace")
-    outcome = Outcome(command, done.returncode, log)
+        try:
+            process.wait(timeout=command.timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+        finally:
+            kill_group(process.pid)
+            process.wait()
+    return Execution(process.returncode, log, log.read_text(encoding="utf-8", errors="replace"), timed_out)
+
+
+def skip_allowed(command: Command, name: str) -> bool:
+    return any(pattern.search(name) for pattern in command.skip_allow)
+
+
+def evaluate(command: Command, run: Execution, rules: List[KnownRule], baseline: Optional[Counter]) -> Outcome:
+    text = run.text
+    outcome = Outcome(command, run.exit_code, run.log, timed_out=run.timed_out)
     go_blocks = parse_go_blocks(text) if command.kind == "go" else []
     if command.kind == "go":
-        outcome.skips = unique(GO_SKIP_RE.findall(text))
+        skipped = unique(GO_SKIP_RE.findall(text))
+        outcome.skips = [name for name in skipped if skip_allowed(command, name)]
+        outcome.skip_fails = [name for name in skipped if not skip_allowed(command, name)]
         outcome.no_verbose = go_lacks_verbose(go_blocks)
-    if done.returncode != 0:
-        killed = done.returncode < 0 or done.returncode >= 128 or (command.kind == "go" and done.returncode != 1)
-        outcome.new, outcome.known = judge(command, text, go_blocks, [] if killed else command.known_fail)
+    if run.exit_code != 0:
+        killed = (run.timed_out or run.exit_code < 0 or run.exit_code >= 128
+                  or (command.kind == "go" and run.exit_code != 1))
+        outcome.new, outcome.known = judge(command, text, go_blocks, [] if killed else rules,
+                                           None if killed else baseline)
         if killed:
             outcome.unparsed = Unparsed.KILLED
         elif not outcome.new and not outcome.known:
@@ -536,6 +661,99 @@ def run_command(command: Command, repo: Path, out_dir: Path) -> Outcome:
         elif outcome.known and not completed(command, text):
             outcome.unparsed = Unparsed.INCOMPLETE
     return outcome
+
+
+def run_command(command: Command, repo: Path, out_dir: Path, baseline: Optional[Baseline] = None) -> Outcome:
+    usable = baseline is None or baseline.usable
+    items = baseline.items if baseline is not None and usable else None
+    outcome = evaluate(command, execute(command, repo, out_dir), command.known_fail, items)
+    if not usable:
+        outcome.baseline_fault = baseline
+    return outcome
+
+
+def dot_entries(repo: Path, relatives: List[str]) -> Dict[Tuple[str, str], int]:
+    state = {}
+    for relative in relatives:
+        root = repo / relative / "node_modules"
+        if root.is_dir():
+            for entry in os.scandir(root):
+                if entry.name.startswith("."):
+                    state[(relative, entry.name)] = entry.stat(follow_symlinks=False).st_mtime_ns
+    return state
+
+
+def command_dirs(command: Command) -> List[str]:
+    return unique([".", command.cwd])
+
+
+def baseline_of(command: Command, repo: Path, base_repo: Path, out_dir: Path, refused: set) -> Baseline:
+    if not (base_repo / command.cwd).is_dir():
+        return Baseline(Unparsed.CWD_MISSING)
+    if refused.intersection(command_dirs(command)):
+        return Baseline(Unparsed.NODE_MODULES)
+    before = dot_entries(repo, command_dirs(command))
+    run = execute(command, base_repo, out_dir)
+    if dot_entries(repo, command_dirs(command)) != before:
+        return Baseline(Unparsed.NODE_MODULES, exit_code=run.exit_code, log=run.log)
+    outcome = evaluate(command, run, [KnownRule(CATCH_ALL, None)], None)
+    reason = Unparsed.NO_VERBOSE if outcome.no_verbose else outcome.unparsed
+    if reason is not None:
+        return Baseline(reason, exit_code=run.exit_code, log=run.log)
+    return Baseline(None, Counter(item.name for item in outcome.new + outcome.known), run.exit_code, run.log)
+
+
+def is_inside(path: str, root: str) -> bool:
+    return path == root or path.startswith(root + os.sep)
+
+
+def link_node_modules(repo: Path, base_top: Path, base_repo: Path, commands: List[Command]) -> set:
+    refused = set()
+    real_top = os.path.realpath(base_top)
+    for relative in unique(["."] + [command.cwd for command in commands]):
+        source = repo / relative / "node_modules"
+        target = base_repo / relative / "node_modules"
+        if not source.is_dir() or not target.parent.is_dir():
+            continue
+        if not is_inside(os.path.realpath(target.parent), real_top) or not is_inside(os.path.realpath(target), real_top):
+            refused.add(relative)
+        elif not os.path.lexists(target):
+            target.mkdir()
+            for entry in source.iterdir():
+                if not entry.name.startswith(".") or entry.name in NODE_MODULES_DOT_ALLOW:
+                    (target / entry.name).symlink_to(entry)
+    return refused
+
+
+def warn_if_registered(repo: Path, path: str) -> None:
+    listing = subprocess.run(["git", "-C", str(repo), "worktree", "list", "--porcelain"],
+                             capture_output=True, text=True)
+    if "worktree %s" % path in listing.stdout.splitlines():
+        print("warning: baseline worktree not removed: %s" % path, file=sys.stderr)
+
+
+def run_baseline(repo: Path, ref: str, commands: List[Command], out_dir: Path) -> Tuple[str, Dict[str, Baseline]]:
+    top = Path(git_output(repo, "rev-parse", "--show-toplevel").strip()).resolve()
+    commit = git_output(repo, "rev-parse", "--verify", "%s^{commit}" % ref).strip()
+    if git_output(repo, "rev-parse", "--verify", "%s^{tree}" % commit).strip() == tree_state(repo).tree:
+        raise UsageError("--baseline-ref %s has the same tree as HEAD: a baseline equal to head proves nothing" % ref)
+    scratch = Path(tempfile.mkdtemp(prefix="verify-run-base-"))
+    base_top = scratch / "tree"
+    real_base = os.path.realpath(base_top)
+    try:
+        git_output(repo, "worktree", "add", "--detach", str(base_top), commit)
+        base_repo = base_top / repo.relative_to(top)
+        refused = link_node_modules(repo, base_top, base_repo, commands)
+        base_out = out_dir / "baseline"
+        base_out.mkdir(parents=True, exist_ok=True)
+        return commit, {command.name: baseline_of(command, repo, base_repo, base_out, refused)
+                        for command in commands}
+    finally:
+        # git worktree add locks the entry while it runs; an interrupt then needs a second --force to remove it
+        subprocess.run(["git", "-C", str(repo), "worktree", "remove", "--force", "--force", str(base_top)],
+                       capture_output=True, text=True)
+        shutil.rmtree(scratch, ignore_errors=True)
+        warn_if_registered(repo, real_base)
 
 
 def missing_env(repo: Path, base: str, provided: set) -> List[str]:
@@ -550,13 +768,15 @@ def missing_env(repo: Path, base: str, provided: set) -> List[str]:
     return lines
 
 
-def report(outcomes: List[Outcome]) -> None:
+def report(outcomes: List[Outcome], baseline_line: Optional[str] = None) -> None:
     for o in outcomes:
         name = o.command.name
         if o.no_verbose:
             print("NO_VERBOSE %s" % name)
         for skipped in o.skips:
             print("SKIP %s %s" % (name, skipped))
+        for skipped in o.skip_fails:
+            print("SKIP_FAIL %s %s" % (name, skipped))
         for item in o.known:
             print("KNOWN_FAIL %s %s" % (name, item.name))
         for item in o.new:
@@ -564,9 +784,19 @@ def report(outcomes: List[Outcome]) -> None:
         if o.unparsed is Unparsed.NO_ITEMS:
             print("UNPARSED_FAIL %s %s exit=%d log=%s" % (name, o.unparsed.value, o.exit_code, o.log))
         elif o.unparsed is Unparsed.KILLED:
-            print("UNPARSED_FAIL %s %s exit=%d" % (name, o.unparsed.value, o.exit_code))
+            limit = " timeout=%ds" % o.command.timeout if o.timed_out else ""
+            print("UNPARSED_FAIL %s %s exit=%d%s" % (name, o.unparsed.value, o.exit_code, limit))
         elif o.unparsed is Unparsed.INCOMPLETE:
             print("UNPARSED_FAIL %s %s" % (name, o.unparsed.value))
+        if o.baseline_fault:
+            fault = o.baseline_fault
+            exit_code = "-" if fault.exit_code is None else fault.exit_code
+            print("UNPARSED_FAIL %s baseline %s exit=%s log=%s" % (name, fault.reason.value, exit_code, fault.log or "-"))
+    skip_fail_total = sum(len(o.skip_fails) for o in outcomes)
+    if skip_fail_total:
+        print("SKIP_FAIL_TOTAL %d" % skip_fail_total)
+    if baseline_line:
+        print(baseline_line)
     for o in outcomes:
         print("%s | %d | NEW %d | KNOWN %d | UNPARSED %d | SKIP %d | %s" % (
             o.command.name, o.exit_code, len(o.new), len(o.known), o.unparsed_count, len(o.skips), o.log))
@@ -581,6 +811,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--config")
     parser.add_argument("--only")
     parser.add_argument("--base")
+    parser.add_argument("--baseline-ref")
     parser.add_argument("--out")
     parser.add_argument("--record", action="store_true")
     parser.add_argument("--check-record", action="store_true")
@@ -595,11 +826,22 @@ def validate_mode(args: argparse.Namespace) -> None:
         raise UsageError("--ref must not start with '-': %r" % args.ref)
     if not args.check_record and args.ref is not None:
         raise UsageError("--ref is only valid with --check-record")
+    if args.baseline_ref is not None:
+        if not args.baseline_ref or args.baseline_ref.startswith("-"):
+            raise UsageError("--baseline-ref must be non-empty and not start with '-': %r" % args.baseline_ref)
+        if args.record or args.check_record:
+            raise UsageError("--baseline-ref cannot be combined with --record or --check-record")
     if args.record and (args.only is not None or args.config is not None or args.key is not None):
         raise UsageError("--record runs the full default config: it cannot be combined with --only, --config or --key")
 
 
+def exit_on_signal(signum: int, frame: object) -> None:
+    raise SystemExit(128 + signum)
+
+
 def run(args: argparse.Namespace) -> int:
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, exit_on_signal)
     repo = Path(args.repo).resolve()
     key = args.key or default_key(repo)
     config = config_path(args, key)
@@ -611,10 +853,12 @@ def run(args: argparse.Namespace) -> int:
         provided = set(os.environ).union(*(command.env for command in configured))
         for line in missing_env(repo, args.base, provided):
             print(line)
+    base_commit, baselines = run_baseline(repo, args.baseline_ref, commands, out_dir) if args.baseline_ref else (None, {})
+    baseline_line = "BASELINE %s %s" % (base_commit, args.baseline_ref) if base_commit else None
     before = tree_state(repo) if args.record else None
     dirty_before = worktree_dirty(repo, "all") if args.record else False
-    outcomes = [run_command(command, repo, out_dir) for command in commands]
-    report(outcomes)
+    outcomes = [run_command(command, repo, out_dir, baselines.get(command.name)) for command in commands]
+    report(outcomes, baseline_line)
     passed = not any(o.blocking for o in outcomes)
     if args.record:
         reason = unrecordable_reason(passed, dirty_before, worktree_dirty(repo, "no"), before, tree_state(repo))

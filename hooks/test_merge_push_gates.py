@@ -5,6 +5,7 @@ VERIFY_RUN_EVIDENCE、VERIFY_RUN_CHECKS、PUSH_PLAN_STATE、GATE_EVIDENCE_DIR、
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -174,6 +175,48 @@ class MainCheckoutGate(FeatureBranchCase):
                             mike="hook 未逐段判定此指令，不附可複製指令：請 Mike 檢視原指令後自行以 `!` 執行")
         self.assertEqual(self.hook(f"cp /tmp/a {self.wt}/hooks/x.py"), ("allow", ""))
 
+    def test_config_writes_from_a_linked_worktree_land_in_the_main_git_dir(self):
+        for cmd in (f"git -C {self.wt} config user.name x", f"git -C {self.wt} config --local user.name x",
+                    f"git -C {self.wt} config --worktree user.name x", "git config set user.name x"):
+            decision, reason = self.hook(cmd, cwd=self.wt)
+            self.assertEqual(decision, "deny", (cmd, reason))
+            self.assertIn("受保護路徑", reason.split("\n")[0], cmd)
+        for cmd in (f"git -C {self.wt} config --get user.name", f"git -C {self.wt} config user.name", "git config -l"):
+            self.assertEqual(self.hook(cmd, cwd=self.wt), ("allow", ""), cmd)
+
+    def test_ref_moving_commands_in_a_linked_worktree_are_denied(self):
+        for cmd in ("git update-ref refs/heads/main HEAD", "git branch -f main HEAD", "git branch -m main x",
+                    "git branch --set-upstream-to=origin/main", "git symbolic-ref HEAD refs/heads/main",
+                    "git remote set-url origin /tmp/x", "git remote add evil /tmp/x", "git tag v1",
+                    "git checkout -B main", "git switch -C main", "git checkout --ignore-other-worktrees main",
+                    "git rebase --update-refs main", "git fetch . feature/x:main", "git fetch --update-head-ok origin",
+                    "git reflog expire --all", f"git -C {self.wt} worktree add -B main /tmp/y"):
+            decision, reason = self.hook(cmd, cwd=self.wt)
+            self.assertEqual(decision, "deny", (cmd, reason))
+        for cmd in ("git commit -qm x", "git reset --soft HEAD~1", "git checkout -b feature/y", "git status",
+                    "git fetch origin", "git branch -d feature/old", "git rebase main"):
+            self.assertEqual(self.hook(cmd, cwd=self.wt), ("allow", ""), cmd)
+
+    def test_a_linked_worktree_allows_only_current_branch_and_read_only_commands(self):
+        for cmd in ("git fast-import < /dev/null", "git filter-branch --prune-empty HEAD", "git notes add -m x",
+                    "git subtree split -P x", "git bundle unbundle /tmp/b", "git replay --onto main x",
+                    "git frobnicate", "git checkout -f feature/z", "git worktree add /tmp/z feature/z",
+                    "git update-index --cacheinfo 100644,0123456789012345678901234567890123456789,x"):
+            decision, reason = self.hook(cmd, cwd=self.wt)
+            self.assertEqual(decision, "deny", (cmd, reason))
+            self.assertIn("共用的 ref", reason.split("\n")[0], cmd)
+        for cmd in ("git revert --no-edit HEAD", "git cherry-pick x", "git am /tmp/x.patch", "git worktree list",
+                    "git worktree add -b wt/z /tmp/z", "git worktree prune", "git add a.txt", "git rm a.txt",
+                    "git mv a.txt b.txt", "git restore --staged a.txt", "git stash list", "git log -1", "git diff",
+                    "git show HEAD", "git merge-base HEAD main", "git switch feature/z", "git pull --ff-only"):
+            self.assertEqual(self.hook(cmd, cwd=self.wt), ("allow", ""), cmd)
+
+    def test_a_linked_worktree_on_the_main_branch_follows_main_checkout_rules(self):
+        git(self.wt, "checkout", "-q", "--ignore-other-worktrees", "main")
+        for cmd in ("git reset --soft HEAD~1", "git merge --ff-only feature/x", "git rebase feature/x"):
+            decision, reason = self.hook(cmd, cwd=self.wt)
+            self.assertEqual(decision, "deny", (cmd, reason))
+
 
 class MergeGate(FeatureBranchCase):
 
@@ -200,19 +243,21 @@ class MergeGate(FeatureBranchCase):
         self.assertMergeAsks("git merge feature/x", "merge commit")
         self.assertEqual(self.hook("git merge --ff-only feature/x"), ("allow", ""))
 
-    def test_tilde_resolves_and_unresolvable_paths_ask(self):
+    def test_tilde_resolves_and_unresolvable_paths_are_denied(self):
         self.record(self.wt)
         elsewhere = os.path.join(self.tmp, "plain")
         os.makedirs(elsewhere)
         for cmd in ("git -C ~/app merge feature/x", "cd ~/app && git merge feature/x"):
             self.assertEqual(self.hook(cmd, cwd=elsewhere), ("allow", ""), cmd)
-        for cmd in (f"cd {self.tmp}/no-such-dir && git merge feature/x", "cd - && git merge feature/x",
-                    "cd $W && git merge feature/x"):
-            self.assertMergeAsks(cmd, "無法判定", cwd=elsewhere)
+        self.assertMergeAsks(f"cd {self.tmp}/no-such-dir && git merge feature/x", "無法判定", cwd=elsewhere)
+        for cmd in ("cd - && git merge feature/x", "cd $W && git merge feature/x"):
+            decision, reason = self.hook(cmd, cwd=elsewhere)
+            self.assertEqual(decision, "deny", (cmd, reason))
+            self.assertIn("無法判定", reason, cmd)
 
-    def test_missing_payload_cwd_asks(self):
+    def test_missing_payload_cwd_is_denied_as_possibly_the_main_checkout(self):
         decision, reason = self.hook("git merge feature/x", with_cwd=False)
-        self.assertEqual(decision, "ask", reason)
+        self.assertEqual(decision, "deny", reason)
 
     def test_branch_spelled_as_full_ref_is_checked(self):
         for spelled in ("refs/heads/feature/x", "heads/feature/x"):
@@ -267,6 +312,17 @@ class MergeGate(FeatureBranchCase):
         self.commit(other, "b.txt", "worker")
         self.assertEqual(self.hook("git merge wt/z", cwd=self.wt), ("allow", ""))
 
+    def test_safe_config_writes_in_an_unprotected_repo_are_allowed(self):
+        for cmd in ("git config user.name y", f"git -C {self.wt} config --local user.email x@y", "git config unset user.name",
+                    "git config --local core.filemode false"):
+            self.assertEqual(self.hook(cmd, cwd=self.wt), ("allow", ""), cmd)
+
+    def test_unsafe_config_writes_in_any_repo_are_denied(self):
+        for cmd in ("git config alias.zz '!sh -c x'", "git config core.fsmonitor 'sh -c x'", "git config unset alias.zz",
+                    "git config --remove-section alias", "git config --edit", "git config remote.origin.url /tmp/x"):
+            decision, reason = self.hook(cmd, cwd=self.wt)
+            self.assertEqual(decision, "deny", (cmd, reason))
+
     def test_remote_tracking_ref_is_not_checked(self):
         self.assertEqual(self.hook("git merge --ff-only origin/main"), ("allow", ""))
 
@@ -294,16 +350,17 @@ class PushPlanGate(GateCase):
     def setUp(self):
         super().setUp()
         self.head = self.commit(self.repo, "a.txt", "pending")
+        self.repo_word = shlex.quote(self.repo)
 
     def snapshot(self, branch="main", repo=None):
         p = self.cli(PUSH_PLAN, "snapshot", "--repo", repo or self.repo, "--branch", branch, "--no-fetch")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
 
     def hash_push(self, branch="main"):
-        return f"請 Mike 在輸入框執行：! git -C {self.repo} push origin {git(self.repo, 'rev-parse', 'HEAD')}:{branch}"
+        return f"請 Mike 在輸入框執行：! git -C {self.repo_word} push origin {git(self.repo, 'rev-parse', 'HEAD')}:{branch}"
 
     def snapshot_hint(self, branch="main"):
-        return (f"請大腦先執行：~/.claude/bin/push-plan snapshot --repo {self.repo} --branch {branch}"
+        return (f"請大腦先執行：~/.claude/bin/push-plan snapshot --repo {self.repo_word} --branch {branch}"
                 "（盤點並回報 Mike 後再判定；Mike 不必執行）")
 
     def assertPushDenied(self, cmd, label, next_step, *words):
@@ -327,7 +384,7 @@ class PushPlanGate(GateCase):
         self.assertPushDenied(cmd, "無法判定", self.snapshot_hint(branch), word)
 
     def test_no_snapshot_is_denied_with_snapshot_hint(self):
-        self.assertDeniedByPushPlan(f"{PUSH} origin main", "push-plan snapshot", f"--repo {self.repo}",
+        self.assertDeniedByPushPlan(f"{PUSH} origin main", "push-plan snapshot", f"--repo {self.repo_word}",
                                     "--branch main")
 
     def test_matching_snapshot_is_not_blocked(self):
@@ -340,7 +397,7 @@ class PushPlanGate(GateCase):
         git(self.repo, "branch", "feat;id")
         decision, reason = self.hook(f"{PUSH} origin 'feat;id'")
         self.assertEqual(decision, "deny", reason)
-        self.assertIn(f"--repo {self.repo} --branch 'feat;id'", reason.split("\n")[1])
+        self.assertIn(f"--repo {self.repo_word} --branch 'feat;id'", reason.split("\n")[1])
 
     def test_missing_evidence_with_matching_snapshot_gets_no_hash_command(self):
         os.makedirs(os.path.join(self.repo, "db", "migrations"))
@@ -438,6 +495,7 @@ class PushPlanGate(GateCase):
         guard = shutil.copy(GUARD, os.path.join(tree, "hooks"))
         shutil.copy(FILE_GUARD, os.path.join(tree, "hooks"))
         shutil.copy(os.path.join(ROOT, "hooks", "approval.py"), os.path.join(tree, "hooks"))
+        shutil.copy(os.path.join(ROOT, "hooks", "push_command.py"), os.path.join(tree, "hooks"))
         shutil.copy(PUSH_PLAN, os.path.join(tree, "bin"))
         with open(os.path.join(tree, "bin", "gate-evidence"), "w") as f:
             f.write(script)
@@ -512,7 +570,7 @@ class PushPlanGate(GateCase):
 
     def test_snapshot_of_another_repo_with_the_same_name_asks(self):
         twin_root = os.path.join(self.tmp, "twin")
-        twin = os.path.join(twin_root, "app")
+        twin = os.path.join(twin_root, self.repo_name)
         os.makedirs(twin_root)
         subprocess.run(["git", "clone", "-q", self.bare, twin], check=True, capture_output=True)
         self.commit(twin, "t.txt", "twin pending")
@@ -527,10 +585,22 @@ class PushPlanGate(GateCase):
         self.assertIn("無法判定", reason)
         self.assertLess(self.elapsed, 9)
 
+    def test_suggested_command_from_snapshot_passes_the_gate(self):
+        p = self.cli(PUSH_PLAN, "snapshot", "--repo", self.repo, "--branch", "main", "--no-fetch")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        suggested = p.stdout.strip().split("\n")[-1]
+        self.assertEqual(suggested, self.hash_push().split("! ", 1)[1])
+        self.assertNotBlockedByPushPlan(suggested)
+        self.assertIn("快照一致（main）", self.hook(suggested, cwd=self.tmp)[1])
+
     def commit_on_branch(self, branch):
         side = os.path.join(self.tmp, "side-" + branch.replace("/", "_"))
         git(self.repo, "worktree", "add", "-q", side, branch)
         self.commit(side, "s.txt", "side work")
+
+
+class PushPlanGateWithSpacedPath(PushPlanGate):
+    repo_name = "my app"
 
 
 if __name__ == "__main__":

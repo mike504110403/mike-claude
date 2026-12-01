@@ -5,7 +5,7 @@
   push-plan snapshot --repo <路徑> [--remote origin] [--branch dev] [--no-fetch]
       先 git fetch <remote> <branch>（--no-fetch 跳過），列出 <remote_head>..<local_head> 的 commit，
       寫快照 ${PUSH_PLAN_STATE:-$HOME/.claude/state/push-plan}/<主checkout basename>-<branch>.json，
-      最後一行印建議 push 指令（以 local_head hash 當 src）。
+      最後一行印建議 push 指令（以 local_head hash 當 src；含空白等字元的路徑以 shlex.quote 加引號）。
   push-plan check --repo <路徑> [--branch dev] [--no-fetch] [--remote <r>] [--src <rev>]
       重新取 local_head 與 <remote>/<branch>，與快照比對；一致時印「快照一致（<branch>），待推 commit：」
       加上每顆待推 commit 的「%h %s」；有差異時印出
@@ -29,6 +29,9 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import NamedTuple
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "hooks"))
+from push_command import push_command  # noqa: E402
 
 EXIT_OK, EXIT_CHANGED, EXIT_ERROR, EXIT_NOTHING_TO_PUSH = 0, 1, 2, 3
 REQUIRED_FIELDS = ("repo", "remote", "branch", "local_head", "remote_head", "commits")
@@ -110,7 +113,7 @@ def cmd_snapshot(args):
     path.write_text(json.dumps(snapshot, ensure_ascii=False, indent=2) + "\n")
     for entry in pending:
         print(f"{entry.short} {entry.subject}")
-    print(f"git -C {main} push {args.remote} {local_head}:{args.branch}")
+    print(push_command(main, args.remote, local_head, args.branch))
     return EXIT_OK
 
 

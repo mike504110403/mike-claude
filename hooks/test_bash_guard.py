@@ -167,7 +167,7 @@ CASES = [
     ("cd /tmp && git merge --squash feature/x", "allow"),
     ("cd /tmp && git merge feature/x && echo ok", "allow"),
     ("cd /tmp && git merge feature/x | cat", "allow"),
-    ("cd /tmp && git -c a.b=c merge feature/x", "allow"),
+    ("cd /tmp && git -c color.ui=false merge feature/x", "allow"),
     ("cd /tmp && git merge 'feature/*'", "allow"),
     ("cd /tmp && git merge -m", "allow"),
     # 單純形式但目標無法判定：octopus、`-`、~ 路徑
@@ -247,7 +247,7 @@ CASES = [
     ("git diff --outpu=/etc/nginx/a", "ask"),
     ("git diff --ext-diff nginx.conf", "ask"),
     ("git show --textconv nginx.conf", "ask"),
-    ("git log --exec=x -- nginx", "ask"),
+    ("git log --exec=x -- nginx", "deny"),
     ("rg --pre=sh nginx a", "ask"),
     ("rg --pre sh nginx a", "ask"),
     ("rg --hostname-bin=x nginx a", "ask"),
@@ -294,13 +294,13 @@ CASES = [
     ("cat nginx '|' cat --textconv", "ask"),
     ("cat nginx '|' cat --exec=x", "ask"),
     # git add 全量形式
-    ("git -C /srv/nginx add .", "ask"),
-    ("git -C /srv/nginx add -A", "ask"),
-    ("git -C /srv/nginx add --all", "ask"),
-    ("git -C /srv/nginx add --al", "ask"),
+    ("git -C /srv/nginx add .", "deny"),
+    ("git -C /srv/nginx add -A", "deny"),
+    ("git -C /srv/nginx add --all", "deny"),
+    ("git -C /srv/nginx add --al", "deny"),
     ("git -C /srv/nginx add ./", "ask"),
-    ("git add -Av nginx", "ask"),
-    ("git add -vA nginx", "ask"),
+    ("git add -Av nginx", "deny"),
+    ("git add -vA nginx", "deny"),
     ("gate-evidence list --repo /x/nginx", "ask"),
     ("# " + "x" * LIMIT + " grep nginx a", "ask"),
     ("grep nginx " + "a" * (LIMIT - len("grep nginx ") + 1), "ask"),
@@ -685,6 +685,9 @@ CASES = [
     (f"awk 'BEGIN{{print 1 > \"{H}/hooks/bash_guard.py\"}}'", "deny"),
     ("mv ~/.claude ~/.c2", "deny"),
     ("mv /tmp/fake ~/.claude", "deny"),
+    ("mv -T /tmp/fake ~/.claude", "deny"),
+    ("cp -rT /tmp/evil ~/.claude", "deny"),
+    ("cp -r --no-target-directory /tmp/evil ~/.claude", "deny"),
     ("git clone /tmp/r ~/.claude/checks/newkey", "deny"),
     (f"git -C {WORKTREE} worktree add ~/.claude/checks/newkey evil", "deny"),
     ("cd ~/.claude && cpio -idv < /tmp/a.cpio", "deny"),
@@ -935,10 +938,284 @@ CWD_CASES = [
     ("cd $D && cp /tmp/w.json hooks/x.py", CLAUDE_HOME, "deny"),
     ("cd $D && git reset --hard", CLAUDE_HOME, "deny"),
     ("cd $D && git reset --hard", CLAUDE_HOME + "/hooks", "deny"),
-    ("cd $D && git reset --soft HEAD~1", "/tmp/p", "allow"),
+    ("cd $D && git reset --soft HEAD~1", "/tmp/p", "deny"),
     ("cp /tmp/a hooks/x.py # " + "x" * 9000, CLAUDE_HOME, "deny"),
     ("cp /tmp/a hooks/x.py # " + "x" * 9000, "/tmp/p", "allow"),
     ("popd && cp /tmp/w.json bin/checks/x.json", CLAUDE_HOME, "deny"),
+]
+
+CDPATH_CASES = [
+    *[(cmd, "/tmp", "deny") for cmd in (
+        "CDPATH=$HOME cd .claude && git update-ref refs/heads/main ed3a5ac",
+        "CDPATH=$HOME pushd .claude && git update-ref refs/heads/main ed3a5ac",
+        "export CDPATH=~; cd .claude && git reset --hard",
+        "cdpath=(~); cd .claude && git reset --hard",
+        "CDPATH=~ bash -c 'cd .claude && git reset --hard'",
+        "CDPATH=~/.cla''ude cd hooks/.. && git reset --soft HEAD~1",
+        "CDPATH=~/.cla''ude cd sub && cp /tmp/a hooks/x.py")],
+    *[(cmd, "/tmp", "allow") for cmd in (
+        "CDPATH=$HOME cd /tmp/x && git reset --soft HEAD~1",
+        "CDPATH=$HOME cd ./x && git reset --soft HEAD~1",
+        "CDPATH=$HOME cd x && git log -1",
+        "cd x && git reset --soft HEAD~1")],
+]
+
+CASE_INSENSITIVE_HEADS = [
+    *[(cmd, "/tmp", "deny") for cmd in (
+        f"GIT -C {H} merge feature/x", f"Git -C {H} reset --hard", f"ENV X=1 git -C {H} reset --hard",
+        f"/usr/bin/GIT -C {H} update-ref refs/heads/main HEAD", f"COMMAND git -C {H} checkout dev",
+        f"Sudo git -C {H} checkout dev", "GIT pu" + "sh origin main", "GIT pu" + "sh -" + "f origin main",
+        "GIT add " + ".", "GIT " + STASH + " pop", "GIT branch " + "-D wt/x", "RM " + "-rf /tmp/x",
+        "Gate-Evidence waive --repo . --reason x", "TEE ~/.claude/hooks/x < /tmp/a", "CP /tmp/a ~/.claude/hooks/x",
+        "PYTHON3 -c 'open(\"/x/.claude/hooks/y\", \"w\")'", "SUPABASE db push",
+        "git SUBTREE pu" + "sh --prefix=x origin main", "git Subtree pu" + "sh --prefix=x origin main",
+        f"git -C {H} UPDATE-REF refs/heads/main HEAD")],
+    *[(cmd, CLAUDE_HOME, "deny") for cmd in (
+        "CD /tmp; git reset --hard", "COMMAND cd /tmp; git reset --hard", "ENV cd /tmp; git reset --hard")],
+    *[(cmd, "/tmp", "allow") for cmd in ("GIT status", f"Git -C {H} log -1", "LS ~/.claude/hooks")],
+]
+
+BRACE_TARGETS = [
+    *[(cmd, "/tmp", "deny") for cmd in (
+        "echo x | tee ~/.claude/{hooks,bin}/bash_guard.py", "cp /tmp/a ~/.claude/{bin,x}/y",
+        "touch ~/.c{laude,x}/hooks/x", "cd ~ && tee .c{laude,x}/hooks/x < /tmp/a", "touch ~/.claude/{g..i}ooks/x",
+        "touch ~/.claude/hook{s,}/x", "touch ~/.c{l,x}{a,y}ude/hooks/x", "echo x > ~/.claude/{hooks,}/a.py",
+        "touch ~/.c{" + ",".join(["laude"] + [f"x{i}" for i in range(100)]) + "}/hooks/x",
+        "touch /tmp/f{1..100000}.txt", "touch /tmp/{" + ",".join(f"x{i}" for i in range(100)) + "}")],
+    *[(cmd, "/tmp", "allow") for cmd in (
+        "cp README.md{,.bak}", "mkdir -p /tmp/x/{a,b}", "touch /tmp/f{1..3}.txt", "echo {a,b} > /tmp/x",
+        "echo ~/.claude/{hooks,bin}", "touch /tmp/{}", "touch /tmp/{a}")],
+]
+
+PATTERN_DIRECTORIES = [
+    *[(cmd, "/tmp", "deny") for cmd in (
+        "cd ~/.claud? && git update-ref refs/heads/main HEAD", "git -C ~/.claud[e] reset --hard",
+        "cd ~/.c{laude,x} && git reset --soft HEAD~1", "git -C ~/.c{laude,} reset --hard",
+        "cd ~/.cl* && cp /tmp/a hooks/x.py", "env -C ~/.claud? git reset --hard",
+        "cd /tmp/pro* && git reset --soft HEAD~1")],
+    *[(cmd, "/tmp", "allow") for cmd in ("git -C /tmp/{a,b} log -1", "cd ~/* && git log -1")],
+]
+
+FORWARDED_CD = [
+    *[(cmd, CLAUDE_HOME, "deny") for cmd in (
+        "env cd /tmp; git reset --hard", "sudo cd /tmp && git update-ref refs/heads/main HEAD",
+        "time cd /tmp; git reset --hard", "command cd /tmp; git reset --hard", "builtin cd /tmp; git reset --hard",
+        "nohup cd /tmp; git reset --hard", "exec cd /tmp; git reset --hard", "xargs cd < /tmp/l; git reset --hard")],
+    *[(cmd, "/tmp", "deny") for cmd in (
+        "env cd ~/.cla''ude; git reset --hard", "command cd x && git update-ref refs/heads/main HEAD")],
+    ("cd /tmp && git status", CLAUDE_HOME, "allow"),
+    ("cd /tmp && git reset --soft HEAD~1", CLAUDE_HOME, "allow"),
+]
+
+RECURSIVE_RM = [
+    *[("rm " + flags + " /tmp/x", "/tmp", "deny") for flags in (
+        "-Rf", "-fR", "-R -f", "-f -R", "-Rv -f", "--recursive --force", "--force --recursive", "-r --force",
+        "--recursive -f", "-dRf")],
+    ("RM -Rf /tmp/x", "/tmp", "deny"),
+    ("rm -R /tmp/x", "/tmp", "ask"),
+    ("rm --recursive /tmp/x", "/tmp", "ask"),
+    ("rm -- -rf", "/tmp", "allow"),
+    ("rm -f -- -R.txt", "/tmp", "allow"),
+]
+
+CONFIG_INJECTION = [
+    *[(cmd, "/tmp", "deny") for cmd in (
+        "git -c alias.x='!sh -c id' x", "git -C /tmp/r -c 'alias.x=!cp /tmp/s ~/.claude/hooks/bash_guard.py' x",
+        "git -c Alias.X='! sh' x", "git --config-env=alias.x=EVIL x", "git --config-env alias.x=EVIL x",
+        "GIT_CONFIG_GLOBAL=/tmp/evil git -C /tmp/r x", "GIT_CONFIG_SYSTEM=/tmp/e git status",
+        "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0='!sh' git x", "env GIT_CONFIG_COUNT=1 git x",
+        "GIT_CONFIG_KEY_0=alias.x git x", "export GIT_CONFIG_COUNT=1; git x",
+        "GIT_CONFIG_PARAMETERS=\"'alias.x=!sh'\" git x", "git -c core.pager='sh -c x' log",
+        "git -c include.path=/tmp/x status", "git -c diff.x.textconv=cat diff", "git -c alias.y=log y",
+        "git -c Core.Pager=less log", "git -c includeIf.gitdir:/x.path=/y status", "git -c core.fsmonitor=false status",
+        "git -c core.hooksPath=/tmp/h commit -m y", "git -c protocol.allow=always clone ext::x /tmp/c",
+        "git -c sequence.editor=x rebase -i HEAD~1", "git --config-env=color.ui=X log",
+        "git -c color.ui=false -c core.editor=x commit")],
+    *[(cmd, "/tmp", "allow") for cmd in (
+        "git -c color.ui=false log", "git -c Color.Diff.Meta=red log", "git -c core.quotepath=off status",
+        "git -c core.quotePath=false status", "git -c user.name=x -c user.email=y@z commit -m y",
+        "git -c commit.gpgsign=false commit -m y", "git -c log.showRoot=true log", "git -c advice.detachedHead=false log",
+        "git -c push.default=simple status", "git -c protocol.version=2 fetch", "export GIT_CONFIG_COUNT=1")],
+]
+
+R = "/tmp/d1-nonrepo"
+GIT_CORE = "/Library/Developer/CommandLineTools/usr/libexec/git-core"
+BRACE_LIMITS = [
+    *[(cmd, "/tmp", "deny") for cmd in (
+        "touch ~/.claude/hooks/a{1..100}", "tee ~/.claude/hooks/bash_guard.py{,.{1..70}} < /tmp/a",
+        "touch /tmp/{../Users/mike/.claude/hooks/x," + ",".join(f"a{i}" for i in range(1, 66)) + "}",
+        "touch ~/.claude/projects/p/a.jsonl{,.{1..70}}",
+        "cd /tmp/{" + ",".join(f"d{i}" for i in range(70)) + "} && git reset --soft HEAD~1",
+        "touch ~/.claude/hook{s..9}/x", "touch ~/.claude/hook{9..s}/x", "touch ~/.claude/hook{r..t}/x",
+        "touch /tmp/{a..bb}", "touch /tmp/" + "{a,b}" * 1440)],
+]
+
+CWD_MODEL = [
+    *[(cmd, "/tmp", "deny") for cmd in (
+        "cd ~/.claude && cd /tmp | cat && git update-ref refs/heads/zz HEAD",
+        "cd ~/.claude; cd /tmp & git update-ref refs/heads/zz HEAD",
+        "cd ~/.claude && (cd /tmp) && git update-ref refs/heads/zz HEAD",
+        "cd ~/.claude; false && cd /tmp; git update-ref refs/heads/zz HEAD",
+        "cd ~/.claude; if false; then cd /tmp; fi; git update-ref refs/heads/zz HEAD",
+        "eval 'cd ~/.claude'; git update-ref refs/heads/zz HEAD",
+        "f(){ cd ~/.claude; }; cd /tmp; f; git update-ref refs/heads/zz HEAD",
+        "cd ~/.claude && cd /tmp | cat && cp /tmp/a hooks/bash_guard.py",
+        "chdir ~/.claude && git update-ref refs/heads/zz HEAD", "chdir ~/.claude/hooks && cp /tmp/a bash_guard.py",
+        "bash -c 'c=~/.claude; cd $c; git update-ref refs/heads/zz HEAD'")],
+    *[(cmd, CLAUDE_HOME, "deny") for cmd in (
+        "(cd /tmp); git update-ref refs/heads/zz HEAD", "cd /tmp | cat; git update-ref refs/heads/zz HEAD",
+        "false && cd /tmp; git update-ref refs/heads/zz HEAD", "cd /nonexistent-dir; git update-ref refs/heads/zz HEAD",
+        "cd /tmp; git reset --soft HEAD~1")],
+    ("cd /tmp && git reset --soft HEAD~1", CLAUDE_HOME, "allow"),
+    ("cd /tmp && cd x && git reset --soft HEAD~1", CLAUDE_HOME, "allow"),
+    ("git -C /tmp/x reset --soft HEAD~1; cd ~/.claude", "/tmp", "allow"),
+    ("cd /tmp && echo x > out.txt", CLAUDE_HOME, "allow"),
+]
+
+PATH_PARSING = [
+    *[(cmd, "/tmp", "deny") for cmd in (
+        "cd ~/.claude && cd /tmp && cd ~- && git update-ref refs/heads/zz HEAD",
+        "cd ~/.claude && cd /tmp && git -C ~- update-ref refs/heads/zz HEAD",
+        "pushd ~/.claude && pushd /tmp && pushd +1 && git update-ref refs/heads/zz HEAD",
+        "pushd ~/.claude && pushd /tmp && cd -1 && git update-ref refs/heads/zz HEAD",
+        "hash -d c=~/.claude; git -C ~c update-ref refs/heads/zz HEAD",
+        "cd tmp Users/mike/.claude && git update-ref refs/heads/zz HEAD",
+        "cd /Users/mike/(.claude|zzz) && git update-ref refs/heads/zz HEAD",
+        "git -C /Users/mike/$'\\x2eclaude' update-ref refs/heads/zz HEAD", "cp /tmp/a ~/$'\\x2egitconfig'",
+        "hash -d c=~/.claude; cp /tmp/a ~c/hooks/bash_guard.py", "cd /Users/mike && cd /tmp && cp /tmp/a ~-/.gitconfig",
+        "cp /tmp/a ~/.claude/(hooks|zz)/bash_guard.py", "cp /tmp/a ~/.claude/hook(s)/bash_guard.py",
+        "cp /tmp/a ~/.claude/${x:-hooks}/bash_guard.py", "export CD''PATH=/Users/mike; cd .claude && git update-ref r HEAD",
+        "eval CD''PATH=/Users/mike; cd .claude && git update-ref refs/heads/zz HEAD",
+        "X=CDPATH; export $X=/Users/mike; cd .claude && git update-ref refs/heads/zz HEAD",
+        "export C\\DPATH=/Users/mike; cd .claude && git update-ref refs/heads/zz HEAD",
+        "cd $D && cp /tmp/a x.py", "cd $D && echo x > out.txt", "echo x > $OUT/hooks/a", "echo x > $OUT/.gitconfig")],
+    *[(cmd, "/tmp", "allow") for cmd in (
+        "echo x > $LOG", "git commit -m 'fix(hooks): x'", "echo 'f(x)'", "arr=(a b); echo ok", "cd ~ && ls",
+        "cd ~/x && ls")],
+]
+
+GIT_HEADS = [
+    *[(cmd, "/tmp", "deny") for cmd in (
+        f"setopt equals; =git -C {H} update-ref refs/heads/zz HEAD", f"noglob git -C {H} update-ref refs/heads/zz HEAD",
+        f"nocorrect git -C {H} update-ref refs/heads/zz HEAD", f"- git -C {H} update-ref refs/heads/zz HEAD",
+        f"xcrun git -C {H} update-ref refs/heads/zz HEAD", f"arch -arm64 git -C {H} update-ref refs/heads/zz HEAD",
+        f"script -q /dev/null git -C {H} update-ref refs/heads/zz HEAD",
+        f"cd {H} && {GIT_CORE}/git-reset --soft HEAD~1", "git-push origin main",
+        f"export GIT_DIR={H}/.git; git update-ref refs/heads/zz HEAD",
+        f"export GIT_DIR={H}/.git GIT_WORK_TREE={H} && git reset --soft HEAD~1",
+        f"GIT_COMMON_DIR={H}/.git git -C {R} update-ref refs/heads/main HEAD",
+        f"GIT_INDEX_FILE={H}/.git/index git -C {R} read-tree HEAD",
+        f"set -a; GIT_DIR={H}/.git; git update-ref refs/heads/zz HEAD",
+        f"declare -x GIT_DIR={H}/.git; git update-ref refs/heads/zz HEAD",
+        f"readonly -x GIT_DIR={H}/.git; git update-ref refs/heads/zz HEAD",
+        f"env -S 'GIT_DIR={H}/.git' git update-ref refs/heads/zz HEAD",
+        f"GIT_COMMON_DIR={H}/.git git -C {R} config user.name y")],
+    *[(cmd, CLAUDE_HOME, "deny") for cmd in (f"{GIT_CORE}/git-update-ref refs/heads/zz HEAD",)],
+]
+
+MAIN_CHECKOUT_REFS = [
+    *[(cmd, "/tmp", "deny") for cmd in (
+        f"git -C {H} fetch --update-head-ok . +zz:main", f"git -C {H} fetch origin main:main",
+        f"git -C {H} reflog expire --expire=now --all", f"git -C {H} reflog delete HEAD@{{1}}",
+        f"git -C {H} branch -M zz main", f"git -C {H} branch -f main HEAD~1",
+        f"git -C {H} branch --set-upstream-to=origin/x", f"git -C {H} worktree add -f -B main /tmp/x HEAD~1",
+        f"echo deadbeef > {H}/.git/refs/heads/zz", f"printf 'ref: refs/heads/zz\\n' > {H}/.git/HEAD",
+        f"cp /tmp/x {H}/.git/packed-refs")],
+    *[(cmd, "/tmp", "allow") for cmd in (
+        f"git -C {H} fetch origin", f"git -C {H} reflog", f"git -C {H} reflog show -5", f"git -C {H} branch wt/new",
+        f"git -C {H} branch -d wt/old", f"git -C {H} worktree add /tmp/wt2 -b feature/x")],
+]
+
+GIT_EXEC_STRINGS = [
+    *[(cmd, "/tmp", "deny") for cmd in (
+        f"git ls-remote --upload-pack='x' {R}", f"git -C {R} rebase -x 'cp a b' HEAD~1", f"git -C {R} rebase --exec=x HEAD~1",
+        f"GIT_EXTERNAL_DIFF='x' git -C {R} diff", "GIT_SSH_COMMAND='x' git ls-remote ssh://h/x",
+        "git clone -c core.sshCommand='x' ssh://h/x /tmp/r2", f"git -C {R} submodule foreach 'x'",
+        f"git -C {R} bisect run ./x.sh", f"git -C {R} difftool -x 'x'", f"git -C {R} difftool --extcmd=x",
+        f"git -C {R} filter-branch --tree-filter 'x' HEAD", f"export GIT_EDITOR='x'; git -C {R} commit --allow-empty",
+        f"GIT_PAGER=less git -C {R} log", f"PAGER=x git -C {R} log", f"EDITOR=x git -C {R} commit",
+        f"GIT_ASKPASS=x git -C {R} fetch", f"GIT_PROXY_COMMAND=x git -C {R} fetch",
+        f"GIT_SEQUENCE_EDITOR=x git -C {R} rebase -i HEAD~2", f"git -C {R} grep -Ovim foo",
+        f"git -C {R} fetch --upload-pack=x origin", f"git clone -u x {R} /tmp/c2")],
+    *[(cmd, "/tmp", "allow") for cmd in (
+        f"GIT_EDITOR=true git -C {R} rebase --continue", f"GIT_EDITOR=: git -C {R} commit --amend",
+        f"GIT_PAGER=cat git -C {R} log", f"PAGER=cat git -C {R} log", "EDITOR=vim crontab -l",
+        f"git -C {R} rebase --continue", f"git -C {R} commit --template=/tmp/t", f"GIT_PAGER= git -C {R} log")],
+]
+
+CONFIG_UNIFIED = [
+    *[(cmd, "/tmp", "deny") for cmd in (
+        f"git -C {R} config --glo alias.x '!sh -c id'", f"git -C {R} config --fil {H}/.git/config core.fsmonitor x",
+        f"git -C {R} config --glob core.pager x", f"git -C {H} config --edi", f"git -C {H} config --remove remote.origin",
+        f"git -C {H} config --replace alias.x '!id'", f"git -C {R} config --frobnicate x y",
+        f"HOME=/tmp/fh git -C {R} pw", f"XDG_CONFIG_HOME=/tmp/fh git -C {R} px", "export HOME=/tmp/fh; git status",
+        f"set -a; GIT_CONFIG_GLOBAL=/tmp/g; git -C {R} x", f"setopt allexport; GIT_CONFIG_COUNT=1; git -C {R} log",
+        f"readonly -x GIT_CONFIG_COUNT=1; git -C {R} log")],
+    *[(cmd, "/tmp", "allow") for cmd in (
+        "HOME=/tmp/fh ls", f"git -C {R} config --glob --get user.name", f"git -C {R} -c merge.ff=false log",
+        f"git -C {R} -c status.short=true status", f"git -C {R} -c core.filemode=false status",
+        f"git -C {R} -c fetch.prune=true fetch", f"git -C {R} -c pull.ff=only log", f"git -C {R} -c tag.gpgsign=false log",
+        f"git -C {R} -c rebase.autostash=true log", f"git -C {R} -c rebase.autosquash=true log")],
+]
+
+DEQUOTED_HARD_BLOCKS = [
+    *[(cmd, "/tmp", "deny") for cmd in (
+        "'rm' -rf /tmp/x", "r''m -rf /tmp/x", "rm \"-rf\" /tmp/x", "rm -r '-f' /tmp/x", "rm -r /tmp/x -f",
+        "git 'stash' pop", "git 'add' .", "git branch '-D' x", "git clean '-fd'", "git 'push' '--force' origin x")],
+]
+
+TREE_LANDING = [
+    *[(cmd, "/tmp", "deny") for cmd in (
+        "cp -r ./nvim ~/.config/", "mv /tmp/x ~/.config/", "cp -r /tmp/git ~/.config/", "cp -R /tmp/evil/ ~/.claude",
+        "cp -r /tmp/hooks ~/.claude", "cp -r /tmp/evil ~/.claude", "ln -sf /tmp/evil ~/.config/git",
+        "rm ~/.config/git/ignore && rmdir ~/.config/git && ln -s /tmp/evil ~/.config/git", "rmdir ~/.config/git",
+        "unlink ~/.claude/hooks", "rmdir ~/.claude/state")],
+    ("cp -r ./nvim ~/.local/", "/tmp", "allow"),
+]
+
+MEMORY = f"{H}/projects/-Users-mike/memory"
+REMOVAL_TREE = [
+    *[(cmd, "/tmp", "allow") for cmd in (
+        f"rm {MEMORY}/zz.md", f"unlink {MEMORY}/zz.md", f"rm {H}/projects/-Users-mike/session-x/tool-results/x.txt")],
+    *[(cmd, "/tmp", "deny") for cmd in (
+        f"rm {H}/projects/-Users-mike/a.jsonl", f"unlink {H}/projects/-Users-mike/a.jsonl", "rm -r ~/.config/git",
+        "rmdir ~/.config/git", "rm ~/.config/git/ignore && rmdir ~/.config/git && ln -s /tmp/evil ~/.config/git")],
+]
+
+OPAQUE_GIT = [
+    *[(cmd, "/tmp", "deny") for cmd in (
+        f": a(N); git -C {H} fetch --update-head-ok . +zz:main", f": a(N); git -c core.fsmonitor=/tmp/x.sh -C {R} status",
+        f": a(N); git ls-remote --upload-pack='x' {R}", ": a(N); =git status", f": a(N); {GIT_CORE}/git-update-ref x y",
+        ": a(N); GIT status")],
+    (": a(N); echo hi", "/tmp", "allow"),
+]
+
+UNKNOWN_EXPORTS = [
+    *[(cmd, "/tmp", "deny") for cmd in (
+        "typeset GIT_SSH_COMMAND='touch /tmp/pwn #'; export GIT_SSH_COMMAND; git ls-remote ssh://h/x",
+        f"read GIT_DIR <<< {H}/.git; export GIT_DIR; git update-ref refs/heads/zz HEAD",
+        f"export GIT_PAGER; git -C {R} log", f"read X; export GIT_EDITOR=$X; git -C {R} commit")],
+    (f"typeset GIT_PAGER=cat; export GIT_PAGER; git -C {R} log", "/tmp", "allow"),
+]
+
+GITCONFIG_WRITES = [
+    *[(cmd, "/tmp", "deny") for cmd in (
+        "git config --global alias.pwn '!sh -c x'", "git config --global --add alias.x '!sh'",
+        "git config --global --unset alias.x", "git config --global --unset-all alias.x", "git config --global --edit",
+        "git config --global -e", "git config set --global alias.x '!sh'", "git config unset --global alias.x",
+        "git config --global --replace-all alias.x '!sh'", "git config --global --rename-section alias other",
+        "git config --global --remove-section alias", "git -C /tmp/r config --global user.name x",
+        "GIT_CONFIG_GLOBAL=~/.claude/hooks/x git config --global a.b c", "git config --system alias.x '!sh'",
+        "printf x >> ~/.gitconfig", "printf x >> ~/.config/git/config", "cp /tmp/a ~/.gitconfig",
+        "git config --file ~/.gitconfig alias.x '!sh'", "git config -f ~/.claude/settings.json a.b c",
+        "sed -i '' s/a/b/ ~/.gitconfig", "cd ~ && printf x >> .gitconfig",
+        "python3 -c 'open(\"/x/.gitconfig\", \"a\").write(\"y\")'", "git config alias.zz '!sh'")],
+    *[(cmd, "/tmp", "allow") for cmd in (
+        "git config --global --get user.name", "git config --global user.name", "git config --global --list",
+        "git config --global -l", "git config -l", "git config get --global user.name", "git config list --global",
+        "git config --global --get-regexp alias", "git config --get user.name", "git config --show-origin --list",
+        "git config --global --show-origin user.name", "git config -f ~/.claude/settings.json --get a.b",
+        "cat ~/.gitconfig", "cp ~/.gitconfig /tmp/x")],
 ]
 
 # 超長命令：不跑 FORCE_RE／PUSH_RE／push_target；命中 deny 類別關鍵字就 deny，既有 regex 照跑
@@ -987,7 +1264,7 @@ def run_hook(hook, payload):
     return subprocess.run([sys.executable, hook], input=payload, capture_output=True, text=True).stdout.strip()
 
 
-def decide(cmd, cwd=None):
+def decide(cmd, cwd="/tmp"):
     payload = {"tool_input": {"command": cmd}} if cwd is None else {"tool_input": {"command": cmd}, "cwd": cwd}
     out = run_hook(GUARD, json.dumps(payload))
     return json.loads(out)["hookSpecificOutput"]["permissionDecision"] if out else "allow"
@@ -1512,9 +1789,41 @@ def main():
             fails += 1
         print(f"{ok} {cmd[:120]!r} => {actual} (expected {expected})")
 
-    for cmd, cwd, expected in CWD_CASES:
+    for cmd, cwd, expected in (CWD_CASES + CDPATH_CASES + CASE_INSENSITIVE_HEADS + BRACE_TARGETS + PATTERN_DIRECTORIES +
+                               GITCONFIG_WRITES + FORWARDED_CD + RECURSIVE_RM + CONFIG_INJECTION + BRACE_LIMITS +
+                               CWD_MODEL + PATH_PARSING + GIT_HEADS + MAIN_CHECKOUT_REFS + GIT_EXEC_STRINGS +
+                               CONFIG_UNIFIED + DEQUOTED_HARD_BLOCKS + TREE_LANDING + OPAQUE_GIT + UNKNOWN_EXPORTS +
+                               REMOVAL_TREE):
         actual = decide(cmd, cwd)
-        fails += check(actual == expected, f"cwd={cwd!r} {cmd!r} => {actual} (expected {expected})")
+        fails += check(actual == expected, f"cwd={cwd!r} {cmd[:120]!r} => {actual} (expected {expected})")
+
+    for cmd in ("git config --global user.name x", "printf x >> ~/.gitconfig"):
+        decision, reason = decide_with_reason(cmd, "/tmp")
+        fails += check(decision == "deny" and "全域 git 設定" in reason.split("\n")[0] and "核准碼" not in reason,
+                       f"寫全域 gitconfig 的 deny 標題且不可核准：{cmd!r}（got {reason!r}）")
+    started = time.monotonic()
+    decision, _ = decide_with_reason("touch /tmp/" + "{a,b}" * 1440, "/tmp")
+    fails += check(decision == "deny" and time.monotonic() - started < 3, "7KB 大括號字在 3 秒內判不出 deny")
+    for cmd, word in (("'rm' -rf /tmp/x", "硬擋"), ("git 'stash' pop", "硬擋"), (f"git -C {R} rebase -x x HEAD~1",
+                      "git 會執行此字串"), (f"GIT_PAGER=less git -C {R} log", "git 會執行此字串"),
+                      ("rm -r ~/.config", "全域 git 設定"), (f"git -C {H} config user.name x", "只給 key")):
+        decision, reason = decide_with_reason(cmd, "/tmp")
+        fails += check(decision == "deny" and word in reason.split("\n")[0] and "核准碼" not in reason,
+                       f"deny 標題含「{word}」且不可核准：{cmd!r}（got {reason!r}）")
+    decision, reason = decide_with_reason(f": a(N); git -C {H} fetch --update-head-ok . +zz:main", "/tmp")
+    fails += check(decision == "deny" and "核准碼" not in reason, f"字面模式含 git 不可核准（got {reason!r}）")
+    decision, reason = decide_with_reason("cd $D && git reset --hard", "/tmp")
+    lines = reason.split("\n")
+    fails += check(decision == "deny" and "repo 判不出" in lines[0] and "主 checkout（/" not in lines[0] and
+                   "絕對路徑" in lines[1], f"repo 判不出不斷言主 checkout、下一步請改寫（got {reason!r}）")
+    decision, reason = decide_with_reason("cd $D && cp /tmp/a x.py", "/tmp")
+    lines = reason.split("\n")
+    fails += check(decision == "deny" and "寫入目標判不出" in lines[0] and "絕對路徑" in lines[1] and
+                   "請 Mike 在輸入框執行" not in reason, f"寫入目標判不出的下一步請改寫（got {reason!r}）")
+    for cmd in ("git -c alias.x='!sh -c id' x", "GIT_CONFIG_COUNT=1 git x"):
+        decision, reason = decide_with_reason(cmd, "/tmp")
+        fails += check(decision == "deny" and "git 臨時設定可執行任意指令" in reason.split("\n")[0] and "核准碼" not in reason,
+                       f"git 臨時設定注入的 deny 標題且不可核准：{cmd!r}（got {reason!r}）")
 
     decision, reason = decide_with_reason("cp a ~/.claude/checks/x/write-checks.json")
     fails += check(decision == "deny" and "寫入 checks 設定＝新增自動執行入口" in reason, f"寫 checks 的 deny reason（got {decision}, {reason!r}）")
@@ -1531,7 +1840,7 @@ def main():
                                "（盤點並回報 Mike 後再判定；Mike 不必執行）" and len(lines) == 3,
                    f"判不出 repo 的 push：請大腦先盤點、佔位字不在 ! 行、不重複說明（got {decision}, {reason!r}）")
     decision, reason = decide_with_reason("cp a hooks/x.py")
-    fails += check(decision == "allow", f"沒有 cwd 的相對路徑不算主 checkout（got {decision}, {reason!r}）")
+    fails += check(decision == "deny" and "寫入目標判不出" in reason, f"沒有 cwd 的相對路徑判不出（got {decision}, {reason!r}）")
 
     for cmd, word in ((f"git -C {H} tag v1", "子命令不在白名單"), (f"git -C {H} diff --output=/tmp/x", "--output"),
                       (f"git -C {H} config user.name x", "config 不是讀取"), (f"git -C {H} -c a.b=c log", "-c")):
@@ -1634,7 +1943,7 @@ def main():
 
     for cmd in PATHOLOGICAL:
         started = time.monotonic()
-        decide(cmd)
+        decide(cmd, None)
         elapsed = time.monotonic() - started
         fails += check(len(cmd) <= LIMIT and elapsed < 2, f"病態 {cmd[:24]!r} len={len(cmd)} {elapsed:.2f}s < 2s")
 

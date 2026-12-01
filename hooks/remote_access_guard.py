@@ -45,6 +45,8 @@ Include 到的檔讀不到、-o 帶 Match／Include → 不 spawn，判無法判
 引號或括號不成對、巢狀超過 MAX_DEPTH、設定檔掃描不過、ssh -G 逾時（每次 SSH_TIMEOUT 秒、全部共用 SSH_BUDGET 秒）、
 解析時的例外。ssh -G 非 0 結束（ssh 本身也會照樣失敗）或找不到 ssh → 只比原字串。payload 壞掉（不是 JSON、沒有
 command）→ 寫 stderr、不輸出：連指令都沒有，擋下只會讓所有 Bash 都不能用，而 bash_guard 照樣對同一個 payload 回 ask。
+stdin 一律以 UTF-8 解碼（不依 locale）；解不了視同壞 payload。已判 deny 但輸出失敗（stdout 寫入或 flush 例外，
+如 pipe 已關閉）→ stderr 一行、exit 2 阻擋，不放行。
 
 已知漏抓（照舊放行）：
 - 工具名被拆開或間接取得：`$'\\x70sql'`、`$"…"` 區域化字串、變數當指令（`$P -h x`）、alias、shell function、
@@ -73,9 +75,12 @@ from typing import Dict, Iterator, List, NamedTuple, Optional, Tuple
 from urllib.parse import unquote
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from approval import Denial, Outcome, settle, simple_command  # noqa: E402
+from approval import Denial, Outcome, one_line, printable, settle, simple_command  # noqa: E402
 
 GUARD_NAME = "remote_access_guard"
+BLOCK_EXIT_CODE = 2
+MULTILINE_NEXT_STEP = "指令含多行，請 Mike 檢視原指令後自行以 ! 執行。"
+_exit = os._exit
 UNKNOWN_HOST = "無法確認目標主機"
 APPROVABLE_TOOL = "ssh"
 CONFIG_DIFFERENCES_ALLOWED = frozenset({"hostname", "user", "port", "identityfile", "identitiesonly", "serveraliveinterval",
@@ -1156,28 +1161,47 @@ def mentioned_tools(command):
 
 def deny_reason(headline, show_cmux, command):
     lines = [headline] + ([CMUX_HINT] if show_cmux else [])
-    lines.append(f"確需直接執行，請 Mike 在提示列自行輸入：! {command}")
-    return "\n".join(lines)
+    if "\n" in command or "\r" in command:
+        lines.append(MULTILINE_NEXT_STEP)
+    else:
+        lines.append(f"確需直接執行，請 Mike 在提示列自行輸入：! {command}")
+    return printable("\n".join(lines))
 
 
 def finding_reason(finding, command):
-    headline = f"遠端連線守衛：已擋下 {finding.tool} 連向 {finding.host}（{finding.detail}）。"
+    headline = f"遠端連線守衛：已擋下 {finding.tool} 連向 {one_line(finding.host)}（{one_line(finding.detail)}）。"
     return deny_reason(headline, finding.tool in DB_CLIENTS, command)
 
 
 def undecidable_reason(detail, tools, command):
-    headline = f"遠端連線守衛：無法判定（{detail}）。指令含 {', '.join(sorted(tools))}，視同遠端連線擋下。"
+    headline = f"遠端連線守衛：無法判定（{one_line(detail)}）。指令含 {', '.join(sorted(tools))}，視同遠端連線擋下。"
     return deny_reason(headline, bool(tools & set(DB_CLIENTS)), command)
 
 
-def deny(reason):
-    print(json.dumps({
+def deny_output(reason):
+    return json.dumps({
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
             "permissionDecision": "deny",
             "permissionDecisionReason": reason,
         }
-    }, ensure_ascii=False))
+    }, ensure_ascii=True)
+
+
+def block_after_output_failure():
+    try:
+        sys.stderr.write("remote_access_guard: deny output failed, blocking with exit 2\n")
+        sys.stderr.flush()
+    finally:
+        _exit(BLOCK_EXIT_CODE)
+
+
+def deny(reason):
+    try:
+        sys.stdout.write(deny_output(reason) + "\n")
+        sys.stdout.flush()
+    except Exception:
+        block_after_output_failure()
     sys.exit(0)
 
 
@@ -1214,7 +1238,7 @@ def conclude(payload, denials):
 
 
 def main():
-    payload = json.load(sys.stdin)
+    payload = json.loads(sys.stdin.buffer.read().decode("utf-8"))
     command = payload["tool_input"]["command"]
     if not isinstance(command, str):
         raise TypeError("tool_input.command 不是字串")

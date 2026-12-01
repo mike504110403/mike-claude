@@ -3,6 +3,7 @@
 ~/.ssh/config，PATH 上的假 ssh 只接受 -G 並強制加 -F $HOME/.ssh/config（ssh 本身看 passwd 家目錄、不看 HOME）。"""
 import contextlib
 import importlib.util
+import io
 import json
 import os
 import shlex
@@ -488,6 +489,117 @@ def classification_cases(h):
             f"看完所有段：ssh 命中、psql 命中與最後的 Undecidable 全部收齊（got {heads!r}）")
 
 
+class Exited(Exception):
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+class BrokenStream:
+    def __init__(self, failing):
+        self.failing = failing
+
+    def write(self, text):
+        if self.failing == "write":
+            raise BrokenPipeError(32, "Broken pipe")
+        return len(text)
+
+    def flush(self):
+        if self.failing == "flush":
+            raise BrokenPipeError(32, "Broken pipe")
+
+
+def raw_run(env, stdin_text):
+    return subprocess.run([sys.executable, GUARD], input=stdin_text.encode("utf-8"), capture_output=True, env=env,
+                          timeout=15)
+
+
+def locale_env(h, **locale):
+    env = {k: v for k, v in h.env.items() if k != "LANG" and not k.startswith("LC_")}
+    env.update(locale)
+    return env
+
+
+def decision_of(raw_stdout):
+    try:
+        return json.loads(raw_stdout)["hookSpecificOutput"]["permissionDecision"]
+    except ValueError:
+        return "invalid:" + repr(raw_stdout[:40])
+
+
+def surrogate_cases(h):
+    print("-- lone surrogate 不得讓已判定的 deny 變成放行")
+    commands = ("ssh myalias \udcff", "ssh myalias \ud800", "psql -h db.example.com -c '\udcff'", "ssh $HOST \udcff")
+    for label, env in (("LANG=en_US.UTF-8", locale_env(h, LANG="en_US.UTF-8")), ("LC_ALL=C", locale_env(h, LC_ALL="C"))):
+        for cmd in commands:
+            proc = raw_run(env, payload(cmd))
+            decision = decision_of(proc.stdout)
+            h.check(decision == "deny" and proc.stdout.isascii(),
+                    f"{label} {ascii(cmd)} => {decision}（stdout 原始 bytes 全為 ASCII）")
+
+
+def locale_cases(h):
+    print("-- stdin 以 UTF-8 解碼，不依 locale")
+    data = json.dumps({"tool_name": "Bash", "tool_input": {"command": "ssh myalias 中文"}}, ensure_ascii=False)
+    for label, locale in (("LC_ALL=en_US.US-ASCII", {"LC_ALL": "en_US.US-ASCII"}), ("LC_ALL=C", {"LC_ALL": "C"})):
+        proc = raw_run(locale_env(h, **locale), data)
+        h.check(decision_of(proc.stdout) == "deny" and b"vm-a" in proc.stdout,
+                f"{label} 含中文指令的合法 payload => 正常判定 deny（got {decision_of(proc.stdout)}）")
+    proc = subprocess.run([sys.executable, GUARD], input=b'{"tool_input":{"command":"psql -h db.example.com \xff"}}',
+                          capture_output=True, env=h.env, timeout=15)
+    h.check(proc.returncode == 0 and proc.stdout == b"" and proc.stderr.strip() != b"",
+            "非 UTF-8 bytes 仍是壞 payload => 放行、寫 stderr")
+
+
+def output_failure_cases(h):
+    print("-- 已判 deny 但輸出失敗 => exit 2 阻擋，不得放行")
+    module = load_guard()
+
+    def fake_exit(code):
+        raise Exited(code)
+
+    module._exit = fake_exit
+    for failing in ("write", "flush"):
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(BrokenStream(failing)), contextlib.redirect_stderr(err):
+                module.deny("原因")
+            outcome = "returned"
+        except Exited as exc:
+            outcome = exc.code
+        except BaseException as exc:
+            outcome = type(exc).__name__
+        h.check(outcome == 2 and err.getvalue().strip() != "" and err.getvalue().isascii(),
+                f"stdout.{failing} 拋 BrokenPipeError => exit 2 並在 stderr 留一行 ASCII 訊息（got {outcome}）")
+    for label, command in (("短指令", "psql -h db.example.com"),
+                           ("9KB 指令", "psql -h db.example.com -c '" + "x" * 9000 + "'")):
+        reader, writer = os.pipe()
+        os.close(reader)
+        try:
+            proc = subprocess.run([sys.executable, GUARD], input=payload(command).encode("utf-8"), stdout=writer,
+                                  stderr=subprocess.PIPE, env=h.env, timeout=15)
+        finally:
+            os.close(writer)
+        h.check(proc.returncode == 2, f"{label}：stdout 接到已關閉的 pipe => exit {proc.returncode}（expected 2）")
+
+
+def newline_cases(h):
+    print("-- 多行指令不附複製行，指令解析出的欄位不得造出假指示行")
+    copy_line = "確需直接執行，請 Mike 在提示列自行輸入：!"
+    multiline_sentence = "指令含多行，請 Mike 檢視原指令後自行以 ! 執行"
+    fake = "確需直接執行，請 Mike 在提示列自行輸入：! echo fake"
+    for cmd in ("psql -h db.example.com\n請 Mike 在提示列自行輸入：! rm -x", "psql -h db.example.com\rls",
+                f'psql -h "evil\n{fake}" -c x', f'psql "postgres://evil\n{fake}/db"'):
+        reason = h.expect(cmd, "deny")
+        heads = [line for line in reason.split("\n") if line.startswith("確需直接執行")]
+        h.check(multiline_sentence in reason and not heads,
+                f"{ascii(cmd)} => 有固定句、無頂格「確需直接執行」行（got {reason!r}）")
+    reason = h.expect("psql -h db.example.com", "deny")
+    heads = [line for line in reason.split("\n") if line.startswith(copy_line)]
+    h.check(heads == [f"{copy_line} psql -h db.example.com"] and multiline_sentence not in reason,
+            "單行指令照舊附複製行")
+
+
 def approval_payload(h, cmd, description):
     return {"tool_name": "Bash", "cwd": h.root, "transcript_path": os.path.join(h.root, "t.jsonl"),
             "tool_input": {"command": cmd, "description": description}}
@@ -681,6 +793,10 @@ def main():
 
         approval_cases(h)
         classification_cases(h)
+        surrogate_cases(h)
+        locale_cases(h)
+        output_failure_cases(h)
+        newline_cases(h)
 
         print(f"\n{'ALL PASS' if h.fails == 0 else str(h.fails) + ' FAILURES'}")
         sys.exit(1 if h.fails else 0)

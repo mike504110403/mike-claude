@@ -370,7 +370,7 @@ assert_eq "done: done_pattern regex 壞 → 2" 2 "$RC"
 
 # ---------- 4. go kind ----------
 cfg gokind <<EOF
-{"commands":[{"name":"go","cmd":"bash $FX/go_fail.sh","kind":"go","known_fail":["^TestX\$","^TestX/sub\$","^pkg/a\$"]}]}
+{"commands":[{"name":"go","cmd":"bash $FX/go_fail.sh","kind":"go","skip_allow":["^TestY\$"],"known_fail":["^TestX\$","^TestX/sub\$","^pkg/a\$"]}]}
 EOF
 vr --repo "$REPO" --config "$TMP/cfg_gokind.json" --out "$TMP/out4"
 assert_eq "go: 吸收後 exit 0" 0 "$RC"
@@ -793,6 +793,497 @@ VERIFY_RUN_CHECKS="$TMP/checks_commit" vr --repo "$WT" --out "$TMP/out9h" --reco
 assert_eq "record: 跑的途中 HEAD 變動 → exit 照判定 0" 0 "$RC"
 assert_contains "record: 跑的途中 HEAD 變動 → NOT_RECORDED" "$OUT" "NOT_RECORDED"
 assert_eq "record: 跑的途中 HEAD 變動 → 不寫" "$ROWS_BEFORE" "$(ledger_rows)"
+
+# ---------- 11. go SKIP 阻擋與 skip_allow ----------
+script go_skip.sh <<'SH'
+echo "=== RUN   TestA"
+echo "--- PASS: TestA (0.00s)"
+echo "=== RUN   TestSkippy"
+echo "--- SKIP: TestSkippy (0.00s)"
+printf 'ok  \tpkg/a\t0.010s\n'
+SH
+script generic_skip.sh <<'SH'
+echo "--- SKIP: TestSkippy (0.00s)"
+echo "5 passed, 1 skipped"
+SH
+
+cfg skipgo <<EOF
+{"commands":[{"name":"g","cmd":"bash $FX/go_skip.sh","kind":"go"}]}
+EOF
+vr --repo "$REPO" --config "$TMP/cfg_skipgo.json" --out "$TMP/out11a"
+assert_eq "skip: go SKIP 無 allow → exit 1" 1 "$RC"
+assert_line "skip: SKIP_FAIL 行" "$OUT" "SKIP_FAIL g TestSkippy"
+assert_line "skip: SKIP_FAIL_TOTAL 摘要" "$OUT" "SKIP_FAIL_TOTAL 1"
+assert_line "skip: RESULT FAIL" "$OUT" "RESULT FAIL"
+assert_contains "skip: 結果表欄位格式不變" "$OUT" "g | 0 | NEW 0 | KNOWN 0 | UNPARSED 0 | SKIP 0 | $TMP/out11a/g.log"
+
+cfg skipgo_allow <<EOF
+{"commands":[{"name":"g","cmd":"bash $FX/go_skip.sh","kind":"go","skip_allow":["^TestSkip"]}]}
+EOF
+vr --repo "$REPO" --config "$TMP/cfg_skipgo_allow.json" --out "$TMP/out11b"
+assert_eq "skip: 命中 skip_allow → exit 0" 0 "$RC"
+assert_line "skip: 命中者印 SKIP" "$OUT" "SKIP g TestSkippy"
+assert_line "skip: 命中 allow → RESULT PASS" "$OUT" "RESULT PASS"
+assert_not_contains "skip: 命中 allow 不印 SKIP_FAIL" "$OUT" "SKIP_FAIL"
+assert_contains "skip: 命中 allow 表 SKIP 1" "$OUT" "g | 0 | NEW 0 | KNOWN 0 | UNPARSED 0 | SKIP 1 | "
+
+cfg skipgo_miss <<EOF
+{"commands":[{"name":"g","cmd":"bash $FX/go_skip.sh","kind":"go","skip_allow":["^Other\$"]}]}
+EOF
+vr --repo "$REPO" --config "$TMP/cfg_skipgo_miss.json" --out "$TMP/out11c"
+assert_eq "skip: allow 未命中 → exit 1" 1 "$RC"
+assert_line "skip: allow 未命中仍 SKIP_FAIL" "$OUT" "SKIP_FAIL g TestSkippy"
+
+cfg skipgeneric <<EOF
+{"commands":[{"name":"x","cmd":"bash $FX/generic_skip.sh","kind":"generic"}]}
+EOF
+vr --repo "$REPO" --config "$TMP/cfg_skipgeneric.json" --out "$TMP/out11d"
+assert_eq "skip: generic 輸出含 SKIP 行 → 行為不變 exit 0" 0 "$RC"
+assert_line "skip: generic RESULT PASS" "$OUT" "RESULT PASS"
+assert_not_contains "skip: generic 無 SKIP_FAIL" "$OUT" "SKIP_FAIL"
+assert_not_contains "skip: generic 不印 SKIP 行" "$OUT" "SKIP x"
+
+for bad in '"^x"' '[1]' '["("]' '[""]' '[".*"]' '["^"]' '["x*"]' '[".+"]' '["."]' '["^Test"]' '["Test"]'; do
+  cfg skipbad <<EOF
+{"commands":[{"name":"g","cmd":"true","kind":"go","skip_allow":$bad}]}
+EOF
+  vr --repo "$REPO" --config "$TMP/cfg_skipbad.json" --out "$TMP/out11e"
+  assert_eq "skip: skip_allow=$bad → exit 2" 2 "$RC"
+done
+for good in '"^TestY$"' '"^TestFoo/case_a$"'; do
+  cfg skipgood <<EOF
+{"commands":[{"name":"g","cmd":"bash $FX/go_ok.sh","kind":"go","skip_allow":[$good]}]}
+EOF
+  vr --repo "$REPO" --config "$TMP/cfg_skipgood.json" --out "$TMP/out11g"
+  assert_eq "skip: skip_allow=$good 具體名稱 → 接受 exit 0" 0 "$RC"
+done
+cfg skipgenericcfg <<EOF
+{"commands":[{"name":"g","cmd":"true","kind":"generic","skip_allow":["^x"]}]}
+EOF
+vr --repo "$REPO" --config "$TMP/cfg_skipgenericcfg.json" --out "$TMP/out11f"
+assert_eq "skip: generic 設 skip_allow → exit 2" 2 "$RC"
+
+# ---------- 12. 逐指令 timeout ----------
+script slow.sh <<'SH'
+sleep 300 &
+echo $! > "$1"
+wait
+SH
+rm -f "$TMP/slow.pid"
+cfg slow <<EOF
+{"commands":[{"name":"slow","cmd":"bash $FX/slow.sh $TMP/slow.pid","kind":"generic","timeout":1}]}
+EOF
+vr --repo "$REPO" --config "$TMP/cfg_slow.json" --out "$TMP/out12a"
+assert_eq "timeout: 逾時 → exit 1" 1 "$RC"
+assert_contains "timeout: UNPARSED_FAIL killed 含秒數" "$OUT" "UNPARSED_FAIL slow killed exit=-9 timeout=1s"
+assert_line "timeout: RESULT FAIL" "$OUT" "RESULT FAIL"
+GRANDCHILD="$(cat "$TMP/slow.pid" 2>/dev/null)"
+for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$GRANDCHILD" 2>/dev/null || break; sleep 0.3; done
+if kill -0 "$GRANDCHILD" 2>/dev/null; then bad "timeout: 背景孫行程應已被殺 (pid=$GRANDCHILD)"; kill -9 "$GRANDCHILD" 2>/dev/null; else ok "timeout: 背景孫行程已被殺"; fi
+
+for bad in 0 -5 true '"5"' 1.5; do
+  cfg tobad <<EOF
+{"commands":[{"name":"t","cmd":"true","timeout":$bad}]}
+EOF
+  vr --repo "$REPO" --config "$TMP/cfg_tobad.json" --out "$TMP/out12b"
+  assert_eq "timeout: timeout=$bad → exit 2" 2 "$RC"
+done
+cfg tofast <<EOF
+{"commands":[{"name":"t","cmd":"true","timeout":5}]}
+EOF
+vr --repo "$REPO" --config "$TMP/cfg_tofast.json" --out "$TMP/out12c"
+assert_eq "timeout: 未逾時的指令照常通過" 0 "$RC"
+
+script bg_exit.sh <<'SH'
+sleep 300 &
+echo $! > "$1"
+exit 0
+SH
+rm -f "$TMP/bg.pid"
+cfg bgexit <<EOF
+{"commands":[{"name":"bg","cmd":"bash $FX/bg_exit.sh $TMP/bg.pid","kind":"generic"}]}
+EOF
+vr --repo "$REPO" --config "$TMP/cfg_bgexit.json" --out "$TMP/out12d"
+assert_eq "group: 指令正常結束 → exit 0" 0 "$RC"
+BGPID="$(cat "$TMP/bg.pid" 2>/dev/null)"
+for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$BGPID" 2>/dev/null || break; sleep 0.3; done
+if kill -0 "$BGPID" 2>/dev/null; then bad "group: 指令正常結束後留下的背景行程應被殺 (pid=$BGPID)"; kill -9 "$BGPID" 2>/dev/null; else ok "group: 指令正常結束後留下的背景行程已被殺"; fi
+
+# ---------- 13. --baseline-ref ----------
+BR="$TMP/br"
+mkdir -p "$BR"
+git -C "$BR" init -q
+git -C "$BR" config user.email t@example.com
+git -C "$BR" config user.name t
+BASEDIRS_BEFORE="$(ls -d "${TMP_ROOT%/}"/verify-run-base-* 2>/dev/null)"
+br_commit() {
+  cat > "$BR/t.sh"
+  printf '%s\n' "$1" > "$BR/marker"
+  git -C "$BR" add t.sh marker
+  git -C "$BR" commit -q --allow-empty-message -m "$1" >/dev/null 2>&1
+  git -C "$BR" tag "$1"
+}
+br_commit v_a <<'SH'
+echo "[FAIL] a"
+echo "== done =="
+exit 1
+SH
+br_commit v_aaab <<'SH'
+echo "[FAIL] a"
+echo "[FAIL] a"
+echo "[FAIL] a"
+echo "[FAIL] b"
+echo "== done =="
+exit 1
+SH
+br_commit v_green <<'SH'
+echo fine
+SH
+br_commit v_boom <<'SH'
+echo boom
+exit 3
+SH
+br_commit v_noend <<'SH'
+echo "[FAIL] a"
+exit 1
+SH
+br_commit v_killed <<'SH'
+echo "[FAIL] a"
+echo "== done =="
+kill -9 $$
+SH
+br_commit v_build <<'SH'
+echo "=== RUN   TestOther"
+echo "--- PASS: TestOther (0.00s)"
+printf 'FAIL\tpkg/b [build failed]\n'
+exit 1
+SH
+br_commit v_noresult <<'SH'
+echo "=== RUN   TestA"
+echo "=== RUN   TestNewFatal"
+printf 'FAIL\tpkg/a\t0.100s\n'
+exit 1
+SH
+br_commit v_unloc <<'SH'
+echo "error TS6053: File 'z.ts' not found."
+exit 2
+SH
+for pair in v_a:v_a2 v_build:v_build2 v_noresult:v_noresult2 v_unloc:v_unloc2; do
+  git -C "$BR" show "${pair%%:*}:t.sh" | br_commit "${pair##*:}"
+  if [ "${pair##*:}" = v_a2 ]; then
+    git -C "$BR" commit -q --allow-empty -m same_tree >/dev/null 2>&1
+    git -C "$BR" tag v_a2e
+  fi
+done
+mkdir -p "$BR/sub"
+git -C "$BR" show v_a:t.sh > "$BR/sub/t.sh"
+printf 'v_sub\n' > "$BR/marker"
+git -C "$BR" add sub marker
+git -C "$BR" commit -q -m v_sub >/dev/null 2>&1
+git -C "$BR" tag v_sub
+git -C "$BR" worktree prune
+worktrees() { git -C "$BR" worktree list | sed 's/ .*//' | sort | tr '\n' ' '; }
+at() { git -C "$BR" checkout -q "$1" >/dev/null 2>&1; }
+
+cfg brgen <<EOF
+{"commands":[{"name":"br","cmd":"bash t.sh","cwd":".","kind":"generic",$DONE}]}
+EOF
+WT_BEFORE="$(worktrees)"
+
+at v_aaab
+vr --repo "$BR" --config "$TMP/cfg_brgen.json" --out "$TMP/out13a" --baseline-ref v_a
+assert_eq "baseline: head 新增紅 → exit 1" 1 "$RC"
+assert_count "baseline: 多重集合扣減 base 的一次 a → KNOWN 1" "$OUT" "KNOWN_FAIL br a" 1
+assert_count "baseline: head 3 次 a 扣 1 → NEW 2" "$OUT" "NEW_FAIL br a" 2
+assert_line "baseline: base 沒有的 b → NEW" "$OUT" "NEW_FAIL br b"
+assert_line "baseline: RESULT FAIL" "$OUT" "RESULT FAIL"
+assert_line "baseline: 結果前印 BASELINE <commit> <ref>" "$OUT" "BASELINE $(git -C "$BR" rev-parse v_a^{commit}) v_a"
+assert_eq "baseline: 成功路徑後 worktree 清單不變" "$WT_BEFORE" "$(worktrees)"
+assert_eq "baseline: base log 在獨立子目錄" yes "$(exists "$TMP/out13a/baseline/br.log")"
+assert_contains "baseline: head log 未被 base 覆蓋" "$(cat "$TMP/out13a/br.log")" "[FAIL] b"
+assert_not_contains "baseline: base log 是 base 的輸出" "$(cat "$TMP/out13a/baseline/br.log")" "[FAIL] b"
+
+at v_a
+vr --repo "$BR" --config "$TMP/cfg_brgen.json" --out "$TMP/out13b" --baseline-ref v_a2
+assert_eq "baseline: base 已紅且 head 相同 → exit 0" 0 "$RC"
+assert_line "baseline: base 已紅 → KNOWN_FAIL" "$OUT" "KNOWN_FAIL br a"
+assert_line "baseline: RESULT PASS" "$OUT" "RESULT PASS"
+vr --repo "$BR" --config "$TMP/cfg_brgen.json" --out "$TMP/out13b2"
+assert_eq "baseline: 對照組不帶 --baseline-ref → exit 1" 1 "$RC"
+assert_not_contains "baseline: 沒帶 --baseline-ref 不印 BASELINE 行" "$OUT" "BASELINE"
+
+at v_noend
+vr --repo "$BR" --config "$TMP/cfg_brgen.json" --out "$TMP/out13c" --baseline-ref v_a
+assert_eq "baseline: head 缺完成標記不被吸收 → exit 1" 1 "$RC"
+assert_line "baseline: head INCOMPLETE" "$OUT" "UNPARSED_FAIL br incomplete"
+
+at v_killed
+vr --repo "$BR" --config "$TMP/cfg_brgen.json" --out "$TMP/out13d" --baseline-ref v_a
+assert_eq "baseline: head 被殺不被吸收 → exit 1" 1 "$RC"
+assert_contains "baseline: head KILLED" "$OUT" "UNPARSED_FAIL br killed"
+assert_not_contains "baseline: head 被殺不印 KNOWN_FAIL" "$OUT" "KNOWN_FAIL"
+
+at v_a
+vr --repo "$BR" --config "$TMP/cfg_brgen.json" --out "$TMP/out13e" --baseline-ref v_boom
+assert_eq "baseline: base 跑不出失敗項 → exit 1" 1 "$RC"
+assert_contains "baseline: base UNPARSED 帶原因" "$OUT" "UNPARSED_FAIL br baseline no_items exit=3"
+assert_not_contains "baseline: base UNPARSED 時不吸收" "$OUT" "KNOWN_FAIL"
+vr --repo "$BR" --config "$TMP/cfg_brgen.json" --out "$TMP/out13f" --baseline-ref v_noend
+assert_contains "baseline: base 缺完成標記 → 原因 incomplete" "$OUT" "UNPARSED_FAIL br baseline incomplete"
+vr --repo "$BR" --config "$TMP/cfg_brgen.json" --out "$TMP/out13g" --baseline-ref v_killed
+assert_contains "baseline: base 被殺 → 原因 killed" "$OUT" "UNPARSED_FAIL br baseline killed"
+assert_eq "baseline: 失敗路徑後 worktree 清單不變" "$WT_BEFORE" "$(worktrees)"
+
+at v_green
+vr --repo "$BR" --config "$TMP/cfg_brgen.json" --out "$TMP/out13h" --baseline-ref v_a
+assert_eq "baseline: head 綠 → exit 0" 0 "$RC"
+
+cfg brgo <<EOF
+{"commands":[{"name":"br","cmd":"bash t.sh","cwd":".","kind":"go"}]}
+EOF
+at v_build
+vr --repo "$BR" --config "$TMP/cfg_brgo.json" --out "$TMP/out13i" --baseline-ref v_build2
+assert_eq "baseline: base 與 head 都有 [build failed] → exit 1" 1 "$RC"
+assert_line "baseline: [build failed] 仍 NEW" "$OUT" "NEW_FAIL br pkg/b [build failed]"
+assert_line "baseline: [build failed] RESULT FAIL" "$OUT" "RESULT FAIL"
+
+at v_noresult
+vr --repo "$BR" --config "$TMP/cfg_brgo.json" --out "$TMP/out13i2" --baseline-ref v_noresult2
+assert_eq "baseline: base 與 head 都有 [no result] → exit 1" 1 "$RC"
+assert_contains "baseline: [no result] 仍 NEW" "$OUT" "NEW_FAIL br TestA [no result]"
+
+cfg brtsc <<EOF
+{"commands":[{"name":"br","cmd":"bash t.sh","cwd":".","kind":"vue-tsc"}]}
+EOF
+at v_unloc
+vr --repo "$BR" --config "$TMP/cfg_brtsc.json" --out "$TMP/out13j" --baseline-ref v_unloc2
+assert_eq "baseline: base 與 head 都有 [unlocated] → exit 1" 1 "$RC"
+assert_contains "baseline: [unlocated] 仍 NEW" "$OUT" "[unlocated]"
+assert_line "baseline: [unlocated] RESULT FAIL" "$OUT" "RESULT FAIL"
+
+at v_a
+vr --repo "$BR" --config "$TMP/cfg_brgen.json" --out "$TMP/out13k" --baseline-ref v_a2 --base v_a2
+assert_eq "baseline: 與 --base 並存 → exit 0" 0 "$RC"
+
+vr --repo "$BR" --config "$TMP/cfg_brgen.json" --out "$TMP/out13l" --baseline-ref=-x
+assert_eq "baseline: --baseline-ref -x → exit 2" 2 "$RC"
+vr --repo "$BR" --config "$TMP/cfg_brgen.json" --out "$TMP/out13m" --baseline-ref no_such_ref
+assert_eq "baseline: 解析不了的 ref → exit 2" 2 "$RC"
+assert_eq "baseline: ref 錯誤後 worktree 清單不變" "$WT_BEFORE" "$(worktrees)"
+vr --repo "$BR" --baseline-ref v_a --record
+assert_eq "baseline: --record 搭 --baseline-ref → exit 2" 2 "$RC"
+vr --repo "$BR" --check-record --ref v_a --baseline-ref v_a
+assert_eq "baseline: --check-record 搭 --baseline-ref → exit 2" 2 "$RC"
+vr --repo "$BR" --config "$TMP/cfg_brgen.json" --out "$TMP/out13m2" --baseline-ref ""
+assert_eq "baseline: --baseline-ref 空字串 → exit 2" 2 "$RC"
+at v_a2
+vr --repo "$BR" --config "$TMP/cfg_brgen.json" --out "$TMP/out13m3" --baseline-ref HEAD
+assert_eq "baseline: base 的 tree 等於 HEAD tree（HEAD）→ exit 2" 2 "$RC"
+vr --repo "$BR" --config "$TMP/cfg_brgen.json" --out "$TMP/out13m4" --baseline-ref v_a2e
+assert_eq "baseline: 不同 commit 同 tree → exit 2" 2 "$RC"
+assert_eq "baseline: 同 tree 拒絕後 worktree 清單不變" "$WT_BEFORE" "$(worktrees)"
+
+cfg brsub <<EOF
+{"commands":[{"name":"br","cmd":"bash t.sh","cwd":"sub","kind":"generic",$DONE}]}
+EOF
+at v_sub
+vr --repo "$BR" --config "$TMP/cfg_brsub.json" --out "$TMP/out13m6" --baseline-ref v_a2
+assert_eq "baseline: base 沒有 cwd → exit 1" 1 "$RC"
+assert_contains "baseline: cwd 不存在 → 原因 cwd_missing、無 exit／log" "$OUT" "UNPARSED_FAIL br baseline cwd_missing exit=- log=-"
+
+script slow_pid.sh <<'SH'
+sleep 300 &
+echo $! > "$1"
+wait
+SH
+cfg brslow <<EOF
+{"commands":[{"name":"br","cmd":"bash $FX/slow_pid.sh $TMP/sig.pid","cwd":".","kind":"generic"}]}
+EOF
+interrupt_run() {
+python3 - "$VR" "$BR" "$TMP/cfg_brslow.json" "$2" "$1" <<'PY'
+import os, signal, subprocess, sys, time
+vr, repo, config, out, name = sys.argv[1:6]
+sig = getattr(signal, name)
+def reset():
+    for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s, signal.SIG_DFL)
+proc = subprocess.Popen([vr, "--repo", repo, "--config", config, "--out", out, "--baseline-ref", "v_a2"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, preexec_fn=reset)
+deadline = time.time() + 20
+while time.time() < deadline:
+    if os.path.exists(os.path.join(out, "baseline", "br.log")):
+        break
+    time.sleep(0.1)
+time.sleep(0.5)
+proc.send_signal(sig)
+try:
+    print(proc.wait(timeout=30))
+except subprocess.TimeoutExpired:
+    proc.kill()
+    print("hung")
+PY
+}
+at v_a
+for sigcase in SIGINT:-2 SIGTERM:143 SIGHUP:129; do
+  SIGNAME="${sigcase%%:*}"
+  rm -f "$TMP/sig.pid"
+  INTERRUPT_RC="$(interrupt_run "$SIGNAME" "$TMP/out13n_$SIGNAME")"
+  assert_eq "baseline: $SIGNAME 後 worktree 清單不變" "$WT_BEFORE" "$(worktrees)"
+  assert_eq "baseline: $SIGNAME 中斷 → exit ${sigcase##*:}" "${sigcase##*:}" "$INTERRUPT_RC"
+  assert_eq "baseline: $SIGNAME 後暫存目錄移除" "$BASEDIRS_BEFORE" "$(ls -d "${TMP_ROOT%/}"/verify-run-base-* 2>/dev/null)"
+  SIGPID="$(cat "$TMP/sig.pid" 2>/dev/null)"
+  for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$SIGPID" 2>/dev/null || break; sleep 0.3; done
+  if kill -0 "$SIGPID" 2>/dev/null; then bad "baseline: $SIGNAME 後孫行程應已被殺 (pid=$SIGPID)"; kill -9 "$SIGPID" 2>/dev/null; else ok "baseline: $SIGNAME 後孫行程已被殺"; fi
+done
+
+script lock_base.sh <<'SH'
+case "$PWD" in *verify-run-base-*) git worktree lock "$PWD" ;; esac
+echo "[FAIL] a"
+echo "== done =="
+exit 1
+SH
+cfg brlock <<EOF
+{"commands":[{"name":"br","cmd":"bash $FX/lock_base.sh","cwd":".","kind":"generic",$DONE}]}
+EOF
+vr --repo "$BR" --config "$TMP/cfg_brlock.json" --out "$TMP/out13o" --baseline-ref v_a2
+assert_eq "baseline: base 條目被鎖定仍可清理 → exit 0" 0 "$RC"
+assert_eq "baseline: 鎖定條目清理後 worktree 清單不變" "$WT_BEFORE" "$(worktrees)"
+assert_eq "baseline: 鎖定條目清理後暫存目錄移除" "$BASEDIRS_BEFORE" "$(ls -d "${TMP_ROOT%/}"/verify-run-base-* 2>/dev/null)"
+
+git -C "$BR" worktree add -q --detach "$TMP/stale_wt" v_a
+mv "$TMP/stale_wt" "$TMP/stale_wt_moved"
+STALE_BEFORE="$(worktrees)"
+vr --repo "$BR" --config "$TMP/cfg_brgen.json" --out "$TMP/out13p" --baseline-ref v_a2
+assert_eq "baseline: 清理不碰別的暫時不在的 worktree 條目" "$STALE_BEFORE" "$(worktrees)"
+mv "$TMP/stale_wt_moved" "$TMP/stale_wt"
+git -C "$BR" worktree remove --force "$TMP/stale_wt" >/dev/null 2>&1
+
+mkdir -p "$FX/fakegit"
+REAL_GIT="$(command -v git)"
+cat > "$FX/fakegit/git" <<SH
+#!/bin/bash
+for arg in "\$@"; do [ "\$arg" = remove ] && exit 1; done
+exec "$REAL_GIT" "\$@"
+SH
+chmod +x "$FX/fakegit/git"
+PATH="$FX/fakegit:$PATH" vr --repo "$BR" --config "$TMP/cfg_brgen.json" --out "$TMP/out13q" --baseline-ref v_a2
+assert_eq "baseline: 清理失敗不影響結果 → exit 0" 0 "$RC"
+assert_contains "baseline: base 條目清不掉 → stderr 警告" "$OUT" "warning: baseline worktree not removed"
+git -C "$BR" worktree prune
+assert_eq "baseline: 清掉刻意留下的條目後 worktree 清單復原" "$WT_BEFORE" "$(worktrees)"
+assert_eq "baseline: 清理失敗時 scratch 目錄仍移除" "$BASEDIRS_BEFORE" "$(ls -d "${TMP_ROOT%/}"/verify-run-base-* 2>/dev/null)"
+
+# ---------- 14. --baseline-ref 的 node_modules ----------
+BN="$TMP/bn"
+mkdir -p "$BN/web" "$BN/plain" "$BN/node_modules/.bin" "$BN/node_modules/.pnpm" "$BN/node_modules/.cache" \
+  "$BN/node_modules/.vite" "$BN/web/node_modules"
+touch "$BN/node_modules/marker" "$BN/web/node_modules/marker" "$BN/node_modules/.modules.yaml" \
+  "$BN/node_modules/.package-lock.json" "$BN/node_modules/.bin/tool"
+printf 'node_modules\n' > "$BN/.gitignore"
+cat > "$BN/probe.sh" <<'SH'
+if [ -e node_modules/marker ]; then echo "[FAIL] with-nm"; else echo "[FAIL] without-nm"; fi
+echo "== done =="
+exit 1
+SH
+cp "$BN/probe.sh" "$BN/web/probe.sh"
+cp "$BN/probe.sh" "$BN/plain/probe.sh"
+cat > "$BN/dots.sh" <<'SH'
+for entry in .bin .pnpm .modules.yaml .package-lock.json .cache .vite .tmp; do
+  if [ -e "node_modules/$entry" ]; then echo "[FAIL] has$entry"; fi
+done
+if [ -L node_modules ]; then echo "[FAIL] nm-is-symlink"; fi
+echo "== done =="
+exit 1
+SH
+cat > "$BN/pollute.sh" <<'SH'
+case "$PWD" in *verify-run-base-*) mkdir -p node_modules/.tmp && echo polluted > node_modules/.tmp/x ;; esac
+echo "[FAIL] p"
+echo "== done =="
+exit 1
+SH
+cat > "$BN/tamper.sh" <<'SH'
+case "$PWD" in *verify-run-base-*) : > node_modules/.bin/evil ;; esac
+echo "[FAIL] p"
+echo "== done =="
+exit 1
+SH
+git -C "$BN" init -q
+git -C "$BN" config user.email t@example.com
+git -C "$BN" config user.name t
+git -C "$BN" add .gitignore probe.sh web/probe.sh plain/probe.sh dots.sh pollute.sh tamper.sh
+git -C "$BN" commit -q -m init >/dev/null 2>&1
+printf 'extra\n' > "$BN/extra"
+git -C "$BN" add extra
+git -C "$BN" commit -q -m second >/dev/null 2>&1
+cfg nm <<EOF
+{"commands":[{"name":"root","cmd":"bash probe.sh","kind":"generic",$DONE},
+ {"name":"web","cmd":"bash probe.sh","cwd":"web","kind":"generic",$DONE},
+ {"name":"plain","cmd":"bash probe.sh","cwd":"plain","kind":"generic",$DONE}]}
+EOF
+vr --repo "$BN" --config "$TMP/cfg_nm.json" --out "$TMP/out14" --baseline-ref HEAD~1
+assert_eq "node_modules: head 與 base 結果一致（有連結）→ exit 0" 0 "$RC"
+assert_contains "node_modules: 根目錄 base 看得到 node_modules" "$(cat "$TMP/out14/baseline/root.log")" "with-nm"
+assert_contains "node_modules: cwd 子目錄 base 看得到 node_modules" "$(cat "$TMP/out14/baseline/web.log")" "with-nm"
+assert_contains "node_modules: head 沒有的目錄不建連結" "$(cat "$TMP/out14/baseline/plain.log")" "without-nm"
+
+cfg nmdots <<EOF
+{"commands":[{"name":"dots","cmd":"bash dots.sh","kind":"generic",$DONE}]}
+EOF
+vr --repo "$BN" --config "$TMP/cfg_nmdots.json" --out "$TMP/out14b" --baseline-ref HEAD~1
+BASEDOTS="$(cat "$TMP/out14b/baseline/dots.log")"
+assert_contains "node_modules: base 放行 .bin" "$BASEDOTS" "[FAIL] has.bin"
+assert_contains "node_modules: base 放行 .pnpm" "$BASEDOTS" "[FAIL] has.pnpm"
+assert_contains "node_modules: base 放行 .modules.yaml" "$BASEDOTS" "[FAIL] has.modules.yaml"
+assert_contains "node_modules: base 放行 .package-lock.json" "$BASEDOTS" "[FAIL] has.package-lock.json"
+assert_not_contains "node_modules: base 不連 .cache" "$BASEDOTS" "has.cache"
+assert_not_contains "node_modules: base 不連 .vite" "$BASEDOTS" "has.vite"
+assert_not_contains "node_modules: base 的 node_modules 是真目錄不是 symlink" "$BASEDOTS" "nm-is-symlink"
+assert_line "node_modules: head 有 .cache 而 base 沒有 → NEW" "$OUT" "NEW_FAIL dots has.cache"
+
+cfg nmpollute <<EOF
+{"commands":[{"name":"pol","cmd":"bash pollute.sh","kind":"generic",$DONE}]}
+EOF
+vr --repo "$BN" --config "$TMP/cfg_nmpollute.json" --out "$TMP/out14c" --baseline-ref HEAD~1
+assert_eq "node_modules: base 寫的 node_modules/.tmp/x 不在 head 端" no "$(exists "$BN/node_modules/.tmp/x")"
+assert_eq "node_modules: base 寫的 .tmp 目錄不在 head 端" no "$(exists "$BN/node_modules/.tmp")"
+
+cfg nmtamper <<EOF
+{"commands":[{"name":"tam","cmd":"bash tamper.sh","kind":"generic",$DONE}]}
+EOF
+vr --repo "$BN" --config "$TMP/cfg_nmtamper.json" --out "$TMP/out14d" --baseline-ref HEAD~1
+assert_eq "node_modules: base 動了 head 的 dot entry → exit 1" 1 "$RC"
+assert_contains "node_modules: head dot entry 被改 → baseline node_modules fault" "$OUT" "UNPARSED_FAIL tam baseline node_modules"
+rm -f "$BN/node_modules/.bin/evil"
+
+BU="$TMP/bu"
+OUTSIDE="$TMP/outside"
+mkdir -p "$BU" "$OUTSIDE/node_modules"
+touch "$OUTSIDE/node_modules/marker"
+ln -s "$OUTSIDE" "$BU/web"
+printf 'one\n' > "$BU/f"
+git -C "$BU" init -q
+git -C "$BU" config user.email t@example.com
+git -C "$BU" config user.name t
+git -C "$BU" add f web
+git -C "$BU" commit -q -m init >/dev/null 2>&1
+printf 'two\n' > "$BU/f"
+git -C "$BU" commit -q -am second >/dev/null 2>&1
+cfg nmunsafe <<EOF
+{"commands":[{"name":"web","cmd":"echo '[FAIL] x'; echo '== done =='; exit 1","cwd":"web","kind":"generic",$DONE}]}
+EOF
+vr --repo "$BU" --config "$TMP/cfg_nmunsafe.json" --out "$TMP/out14e" --baseline-ref HEAD~1
+assert_eq "node_modules: 連結位置跑出 base 樹外 → exit 1" 1 "$RC"
+assert_contains "node_modules: 連結位置不安全 → baseline node_modules fault" "$OUT" "UNPARSED_FAIL web baseline node_modules"
+
+# ---------- 15. --help 涵蓋新設定 ----------
+vr --help
+assert_contains "help: 說明 skip_allow" "$OUT" "skip_allow"
+assert_contains "help: 說明 timeout" "$OUT" "timeout is the per-command limit"
+assert_contains "help: 說明 --baseline-ref" "$OUT" "--baseline-ref <ref>"
+assert_contains "help: 說明 head 新增測試檔使基線 UNPARSED" "$OUT" "adds test files base lacks"
+assert_contains "help: 說明 generic 要設 done_pattern" "$OUT" "generic command needs done_pattern"
+assert_contains "help: 說明 BASELINE 行" "$OUT" "BASELINE <commit> <ref>"
+assert_contains "help: dot entry 偵測的精確範圍" "$OUT" "first-level dot entry names and mtimes"
 
 # ---------- --help ----------
 vr --help

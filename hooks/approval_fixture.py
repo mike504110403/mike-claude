@@ -73,7 +73,7 @@ def run_in_process(guard, payload, env, **patches):
         spec.loader.exec_module(module)
         for name, value in patches.items():
             setattr(module, name, value)
-        sys.stdin = io.StringIO(json.dumps(payload))
+        sys.stdin = io.TextIOWrapper(io.BytesIO(json.dumps(payload).encode("utf-8")), encoding="utf-8")
         with contextlib.redirect_stdout(out):
             try:
                 module.main()

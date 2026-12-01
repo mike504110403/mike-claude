@@ -16,8 +16,8 @@
 - 把 typecheck 寫進 brief 驗收標準前，**先植入一行必錯的型別賦值**證明該指令在該 repo 測得到。
 - 驗證「某特徵不存在」時，先造控制檔證明指令測得到，再掃真實檔案。
 - **變異腳本第一項必放「必紅控制組」**（故意改壞一個一定有測試守著的地方）；控制組沒紅 = 腳本壞了。批次結果全部同方向，永遠先懷疑量測工具。
-- 變異要**編得過**才算數：編譯失敗的紅燈來自編譯器，證明不了測試守得住。
-- **SKIP 也是綠**：需要外部資源的測試（真 DB／真 API／環境變數開關）在資源不存在時多半 `t.Skip`，`go test` 照樣印 `ok`。**「測試全綠」不等於「那條保證被驗過」**——實測案例：釘住 migration 冪等性的四支 real-MySQL 測試在沒有 DSN 時全部 SKIP，綠燈完全沒執行到「重跑不動既有列」這條保證；reviewer 起一個一次性 MySQL 容器補跑才真的驗到。判準：**驗收前先看 `-v` 輸出裡有沒有 SKIP**，關鍵保證若落在被 SKIP 的測試上，就是還沒驗；要嘛把資源起起來，要嘛在回報明寫「這條沒驗到」。
+- 變異要**編得過**才算數：單條 `mutate` 遇編譯失敗印 `COMPILE_RED`、exit 3，不當紅燈。
+- **SKIP 也是綠**：kind go 的 verify.json 由 verify-run 強制；generic／沒有 verify.json 的 repo 照舊：驗收前看 -v 輸出有無 SKIP。
 - **變異腳本要自我驗證「目標存在」**：`str.replace` / `sed` 找不到目標是**靜默 no-op**，跑出來的綠燈會偽裝成「測試不夠力」甚至「這裡不需要測試」——比漏測更糟，因為它導出**錯誤結論**。腳本開頭就 `assert old in s`（或 `grep -q` 前置檢查），套不上當場炸。同日實測兩起：搜尋字串少抄同行前半段（`\t52: 180,` vs 實際 `\t51: 75, 52: 180,`）、憑印象寫的識別字與實際不符（`strings.Join(parts, ",")` vs 實際 `strings.Join(numStrs, ",")`）。
 - **乾淨樹上 `git stash` 是 exit 0 的 no-op，`&&` 擋不住，後續 `stash pop` 會彈出別人的舊 stash**（repo 的 stash 堆疊是跨 worktree 共用的）：拿 stash 往返做「改動前 baseline」比對，若當下樹其實是乾淨的（改動已 commit），stash 沒存東西、pop 卻把歷史 auto-stash 或他人 WIP 砸進工作區。2026-08-19 同日兩起（工人在 platform、大腦在 backend 各踩一次）。正確做法：**baseline 比對用另一個 worktree、`git show <ref>:<path>`、或 `git diff <ref>` ——不用 stash 往返**；非用不可時先 `git stash list` 記下既有條目數、stash 後確認真的多了一條才准 pop。誤 pop 的復原：把彈出的內容 `git stash push -m "restash: ..."` 原樣存回，不擅自 apply 或丟棄（那是別人的工作）。
 - **修「量測誤報」時必附「量測仍活著」的反向斷言**：把恆真的斷言改成量自己的 ledger 之後，同一案再加一條「ledger 至少有 N 筆」（N＝當下已知下界），否則 ledger 空掉時原斷言又變恆真——單向修法只是把假防護換一個方向（2026-09-15 mutate-batch 案，同一工程連犯兩次）。

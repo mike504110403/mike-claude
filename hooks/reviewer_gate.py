@@ -17,7 +17,7 @@
 無效紀錄（不是一般檔案：目錄、符號連結、FIFO；不可讀；超過 64KB；JSON 壞或過深；缺欄位；repo 不是絕對路徑
 或是 /；time 解析失敗或無時區）略過並在 stderr 記一行，結果由其餘紀錄決定。
 
-本 hook 刻意偏離 repo guard 慣例（bash_guard／file_guard 的例外與壞 payload 轉 ask）：這是流程輔助閘門，
+本 hook 刻意偏離 repo guard 慣例（bash_guard／file_guard 的例外與壞 payload 轉 deny）：這是流程輔助閘門，
 對手模型是「大腦忘了跑 diff-surface」而非惡意繞過，所以 payload 缺 subagent_type 與任何未預期例外
 一律 exit 0、stdout 空、stderr 印訊息，不卡派工。
 

@@ -1,7 +1,13 @@
 #!/bin/bash
 # lint-rules — 規則檔靜態檢查：skill frontmatter、name/目錄一致、agent 檔必填欄位、memory 索引死連結。
 # 靜默失效（frontmatter 壞掉的 skill 不報錯只是消失）是本檢查的主要獵物。
-# 檢查根＝腳本所在 repo 的 toplevel（在 worktree 跑就檢查該 worktree）；memory 索引不進 repo，固定讀 $HOME/.claude。
+# 檢查根＝腳本所在 repo 的 toplevel（在 worktree 跑就檢查該 worktree）；memory 不進 repo，預設讀
+# $HOME/.claude/projects/-Users-mike/memory，可用 LINT_RULES_MEMORY_DIR 覆寫。
+# 規則檔與 memory 內「檔案:行號」引用的行號漂移：規則檔 FAIL，memory 只印 [WARN]、不影響 exit code
+# （memory 下不是檔案的 *.md、讀不了的檔也只 WARN 並略過）。
+# 引用解析：相對路徑或檔名（含 ~/.claude/、$HOME/.claude/ 前綴）對 repo 內唯一檔；codex/、windows/ 鏡像樹
+# 在有主樹同名檔時不計。不帶副檔名的 basename 只認 ASCII 冒號、字母開頭（BRAIN-CHECKLIST:22）。
+# 已知限制：不支援絕對路徑引用（略過）；memory 只掃頂層 *.md。
 if ! root=$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel 2>/dev/null); then
   echo "[FAIL] 找不到 repo toplevel：$(dirname "${BASH_SOURCE[0]}") 不在 git repo 內"
   exit 1
@@ -32,7 +38,7 @@ for f in agents/*.md; do
   fi
 done
 
-memory_dir="$HOME/.claude/projects/-Users-mike/memory"
+memory_dir="${LINT_RULES_MEMORY_DIR:-$HOME/.claude/projects/-Users-mike/memory}"
 if [ -f "$memory_dir/MEMORY.md" ]; then
   for m in $(grep -oE '\(([a-z0-9-]+\.md)\)' "$memory_dir/MEMORY.md" | tr -d '()'); do
     [ -f "$memory_dir/$m" ] || fail "MEMORY.md 指向不存在的 $m"
@@ -45,6 +51,120 @@ for f in hooks/*.py; do
   [ -f "$f" ] || continue
   python3 -m py_compile "$f" 2>/dev/null || fail "$f 語法錯誤"
 done
+
+python3 - "$root" "$memory_dir" <<'PY' || failed=1
+import glob
+import os
+import re
+import subprocess
+import sys
+
+root, memory_dir = sys.argv[1], sys.argv[2]
+listing = subprocess.run(
+    ["git", "-C", root, "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+    check=True, stdout=subprocess.PIPE,
+).stdout.decode("utf-8").split("\0")
+repo_files = sorted({p for p in listing if p and os.path.isfile(os.path.join(root, p))})
+
+sources = [
+    (p, os.path.join(root, p), "FAIL") for p in repo_files
+    if p == "CLAUDE.md"
+    or (p.startswith("skills/") and p.endswith(".md"))
+    or (p.startswith("agents/") and p.count("/") == 1 and p.endswith(".md"))
+]
+problems = []
+if os.path.isdir(memory_dir):
+    for p in sorted(glob.glob(os.path.join(memory_dir, "*.md"))):
+        label = "memory/" + os.path.basename(p)
+        if os.path.isfile(p):
+            sources.append((label, p, "WARN"))
+        else:
+            problems.append(("WARN", "%s 不是可讀取的檔案（目錄或壞 symlink），略過" % label))
+
+REF = re.compile(
+    r"(?<![\w.~$/-])(?P<token>(?:[\w.~$-]+/)*[\w.-]+)(?P<colon>[:：])(?P<start>\d+)"
+    r"(?:[-–](?P<end>\d+))?(?:「(?P<snippet>[^」]*)」)?"
+)
+STEM_TOKEN = re.compile(r"[A-Za-z][\w-]*")
+HOME_PREFIXES = ("~/.claude/", "$HOME/.claude/")
+line_cache = {}
+
+
+def lines_of(path):
+    if path not in line_cache:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            text = fh.read().split("\n")
+        if text and text[-1] == "":
+            text.pop()
+        line_cache[path] = text
+    return line_cache[path]
+
+
+def stem(path):
+    base = path.rsplit("/", 1)[-1]
+    return base.rsplit(".", 1)[0] if "." in base else base
+
+
+MIRROR_TREES = ("codex/", "windows/")
+
+
+def only_primary(matches):
+    primary = [p for p in matches if not p.startswith(MIRROR_TREES)]
+    candidates = primary if primary else matches
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def resolve(token, colon):
+    for prefix in HOME_PREFIXES:
+        if token.startswith(prefix):
+            token = token[len(prefix):]
+    if token.startswith("./"):
+        token = token[2:]
+    if token.startswith(("~", "$")) or ".." in token.split("/"):
+        return None
+    if token in repo_files:
+        return token
+    if "/" not in token and "." not in token:
+        if colon != ":" or not STEM_TOKEN.fullmatch(token):
+            return None
+        return only_primary([p for p in repo_files if stem(p) == token])
+    return only_primary([p for p in repo_files if p.endswith("/" + token)])
+
+
+def span(start, end):
+    return "%d-%s" % (start, end) if end else str(start)
+
+
+for label, path, severity in sources:
+    try:
+        source_lines = lines_of(path)
+    except OSError as error:
+        problems.append((severity, "%s 讀取失敗（%s），略過" % (label, error.strerror or error)))
+        continue
+    for number, text in enumerate(source_lines, 1):
+        for m in REF.finditer(text):
+            token, snippet = m.group("token"), m.group("snippet")
+            start, end = int(m.group("start")), m.group("end")
+            target = resolve(token, m.group("colon"))
+            if target is None:
+                continue
+            last = int(end) if end else start
+            target_lines = lines_of(os.path.join(root, target))
+            where = "%s:%d" % (label, number)
+            ref = "%s:%s" % (token, span(start, end))
+            if max(start, last) > len(target_lines):
+                problems.append((severity, "%s 引用 %s 行號超出 %s 的行數（%d）" % (where, ref, target, len(target_lines))))
+                continue
+            if snippet is not None:
+                wanted = snippet.strip()
+                window = target_lines[min(start, last) - 1:max(start, last)]
+                if not any(wanted in line.strip() for line in window):
+                    problems.append((severity, "%s 引用 %s 的行不含片段「%s」" % (where, ref, wanted)))
+
+for severity, message in problems:
+    print("[%s] %s" % (severity, message))
+sys.exit(1 if any(severity == "FAIL" for severity, _ in problems) else 0)
+PY
 
 if [ "$failed" -eq 0 ]; then echo "lint-rules: PASS"; fi
 exit "$failed"

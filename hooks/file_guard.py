@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""PreToolUse hook（Edit|Write|MultiEdit|NotebookEdit）：寫入 ~/.claude 的受保護路徑（GUARDED_NAMES 與 checks/）與全域 git 設定
-（GIT_CONFIG_FILES）→ deny，由大腦把新內容寫到
-scratchpad、貼 diff，再請 Mike 以 `! cp` 落地；改到系統 nginx 設定路徑 → ask。
+"""PreToolUse hook（Edit|Write|MultiEdit|NotebookEdit）：寫入 ~/.claude 的受保護路徑（PROTECTED_NAMES）→ deny，由大腦把新內容
+寫到 scratchpad、貼 diff，再請 Mike 以 `! cp` 落地；改到系統 nginx 設定路徑 → ask。
+受保護的只剩會讓守衛失效或偽造核准的路徑：state/（一次性核准紀錄、push-plan 快照）、bin/install-guards（系統層部署入口，
+Mike 貼的 sudo 指令由它印出）、settings.json／settings.local.json（env 可改 hook 子行程的 HOME）。
 bypassPermissions 下 ask 會被自動放行，只有 deny 擋得住；Mike 在輸入框以 `!` 執行的指令不經 hook。
 repo 內的 migration、nginx 設定編輯不問——這類改動的把關在實際執行（bash_guard）與 push 前的證據檢查（bin/gate-evidence）。
-~/.claude/checks/ 是 write_checks hook 的設定目錄，寫進去等於新增一個每次 Edit／Write 都會自動執行的指令。
-本檔也是 bash_guard 的共用件：受保護名稱的唯一清單（GUARDED_NAMES、CHECKS_NAME、GIT_CONFIG_FILES）、deny reason 格式（deny_reason、
-mike_runs）、救援提示（RESCUE）與受保護路徑判定（protected_kind、protected_roots）。
+本檔也是 bash_guard 的共用件：受保護名稱的唯一清單（PROTECTED_NAMES）、deny reason 格式（deny_reason、mike_runs）、
+救援提示（RESCUE）與受保護路徑判定（protected_kind、protected_roots）。
 問卷核准（approval.py）：Edit／Write／NotebookEdit 寫受保護路徑的 deny 可核准，題目含寫入內容與目標 realpath；MultiEdit 不可核准。
 ~/.claude/projects 下的 .jsonl 是對話紀錄、核准的來源（writes_transcript），寫入一律 deny、不可核准。"""
 import json
@@ -22,12 +22,7 @@ SYSTEM_NGINX_PREFIXES = ("/etc/nginx/", "/etc/nginx.conf", "/etc/nginx-", "/usr/
                          "/opt/homebrew/etc/nginx/", "/private/etc/nginx/", "/System/Volumes/Data/private/etc/nginx/",
                          "/usr/local/nginx/", "/usr/local/openresty/", "/www/server/nginx/")
 CLAUDE_HOME = os.path.expanduser("~/.claude")
-GUARDED_NAMES = ("hooks", "bin", "settings.json", "settings.local.json", "evidence", "state", ".git/hooks", ".git/config",
-                 ".git/HEAD", ".git/refs", ".git/packed-refs")
-CHECKS_NAME = "checks"
-PROTECTED_NAMES = GUARDED_NAMES + (CHECKS_NAME,)
-GIT_CONFIG_FILES = (os.path.expanduser("~/.gitconfig"), os.path.expanduser("~/.config/git/config"))
-GIT_CONFIG_DENIAL = "寫入全域 git 設定（~/.gitconfig／~/.config/git/config 的 `!` alias 可在任何 repo 執行任意指令）"
+PROTECTED_NAMES = ("state", "bin/install-guards", "settings.json", "settings.local.json")
 GUARDS_DROP_IN = "/Library/Application Support/ClaudeCode/managed-settings.d/50-mike-guards.json"
 INSTALL_GUARDS = "/Library/Developer/CommandLineTools/usr/bin/python3 -I -S -B ~/.claude/bin/install-guards"
 RESCUE = ("hook 壞了：repo 端請 Mike 執行 `! git -C ~/.claude log -3` 檢視後以 `! git -C ~/.claude revert <hash>` 回退，"
@@ -36,8 +31,7 @@ RESCUE = ("hook 壞了：repo 端請 Mike 執行 `! git -C ~/.claude log -3` 檢
           f"hook 全擋時 Mike 在終端機貼總開關 `/usr/bin/sudo /bin/rm \"{GUARDS_DROP_IN}\"; /usr/bin/sudo -k`，"
           "刪除後仍被擋就重開 session")
 RESCUE_COMMAND = "git -C ~/.claude log -3"
-CHECKS_DENIAL = "寫入 checks 設定＝新增自動執行入口"
-PROTECTED_DENIAL = f"寫入受保護路徑（~/.claude 的 {'／'.join(GUARDED_NAMES)}）"
+PROTECTED_DENIAL = f"寫入受保護路徑（~/.claude 的 {'／'.join(PROTECTED_NAMES)}）"
 TRANSCRIPTS_ROOT = os.path.join(CLAUDE_HOME, "projects")
 TRANSCRIPT_SUFFIX = ".jsonl"
 TRANSCRIPT_DENIAL = "寫入對話紀錄（~/.claude/projects 下的 .jsonl 是核准紀錄的來源，不可核准）"
@@ -93,12 +87,7 @@ class ProtectedRoot(NamedTuple):
 
 
 def protected_roots():
-    checks = [os.path.join(CLAUDE_HOME, CHECKS_NAME)]
-    if os.environ.get("WRITE_CHECKS_DIR"):
-        checks.append(os.path.expanduser(os.environ["WRITE_CHECKS_DIR"]))
-    return [ProtectedRoot(os.path.abspath(root), CHECKS_DENIAL) for root in checks] + \
-        [ProtectedRoot(os.path.join(CLAUDE_HOME, name), PROTECTED_DENIAL) for name in GUARDED_NAMES] + \
-        [ProtectedRoot(path, GIT_CONFIG_DENIAL) for path in GIT_CONFIG_FILES]
+    return [ProtectedRoot(os.path.join(CLAUDE_HOME, name), PROTECTED_DENIAL) for name in PROTECTED_NAMES]
 
 
 def existing_ancestors(path):
@@ -136,12 +125,10 @@ def under_root(raw_path, root):
 def protected_kind(raw_path, tree=False):
     """寫入 raw_path 會改到受保護路徑時回傳 deny 標題；tree（整棵目錄的寫入）時，raw_path 是受保護根的上層也算。"""
     roots = protected_roots()
-    kind = next((root.denial for root in roots if under_root(raw_path, root.path)), None)
-    if kind or not tree:
-        return kind
+    if any(under_root(raw_path, root.path) for root in roots):
+        return PROTECTED_DENIAL
     target = os.path.abspath(os.path.expanduser(raw_path))
-    hits = [root.denial for root in roots if textually_under(root.path, target)]
-    return PROTECTED_DENIAL if PROTECTED_DENIAL in hits else next(iter(hits), None)
+    return PROTECTED_DENIAL if tree and any(textually_under(root.path, target) for root in roots) else None
 
 
 def writes_transcript(raw_path, tree=False):

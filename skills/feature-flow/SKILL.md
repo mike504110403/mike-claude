@@ -7,7 +7,7 @@ description: 工程的分支與 worktree 生命週期：主 checkout 恆 dev，�
 
 ## 拓撲不變式
 
-- **主 checkout 永遠站 dev**：只做 /sync-dev 與階段四合併，HEAD 不切換、不直接改 code。主 checkout 為 `~/.claude` 時，這兩步的 merge／pull／checkout 由 Mike `!` 執行（hook 對主 checkout 白名單外的 git 子命令一律 deny）。
+- **主 checkout 永遠站 dev**：只做 /sync-dev 與階段四合併，HEAD 不切換、不直接改 code。主 checkout 為 `~/.claude` 時同樣由大腦執行，但守衛只允許白名單（status／log／diff 等唯讀類加 commit／add／branch -d／worktree／fetch）、`merge --ff-only <分支>`（改到受保護檔需核准）與 push，其他由 Mike `!`（細節見 /guards），sync 與合併的寫法見 /sync-dev 與本檔階段四第 4 步。
 - **每個需求一個 feature worktree**（quick/solo 直改也在裡面做）；**同一波有 ≥2 個 implementer 時，每個工人一個 wt/ worktree** 從 feature 掛出；**一波只有一個 implementer → 直接在 feature worktree 工作，不開 wt/**（與 dev 的隔離不變）。任何 checkout 的 HEAD 從開到收都不變——`git -C` 打錯路徑時，HEAD 也不會是意料外的分支。
 - 同 repo 多需求並行＝多個 feature worktree 並存；**合併回 dev 一律由大腦串行執行**；每 repo 同時至多一個大腦 session（全域不變式）。
 - 派 Agent 不帶 `isolation: "worktree"`——worktree 由本 skill 手動開、手動收，生命週期才可控。
@@ -54,11 +54,11 @@ git worktree add ../<repo名>-wt-<task-slug> -b wt/<需求slug>/<task-slug> feat
 2. dev 自本需求切出以來**前進過**（比對看板「切自 dev hash」）→ `git -C <feature worktree> rebase dev`（衝突依 /resolving-merge-conflicts；feature 未推 remote，rebase 安全）；沒前進 → 跳過。
 3. **合併閘門證據**（repo 有 `~/.claude/checks/<key>/verify.json` 時）：在 feature worktree（已壓成一顆、rebase 完、工作區乾淨）跑 `~/.claude/bin/verify-run --repo <feature worktree> --record`，要 `RESULT PASS` 且印 `RECORDED`。
 4. 在主 checkout：`git -C <主checkout> branch --show-current` 確認是 dev → `git merge --ff-only feature/<需求slug>`（必為 fast-forward；不能 ff 代表前兩步沒做對，停下查）。
-   - 主 checkout 為 `~/.claude` 時：大腦貼出 `git -C /Users/mike/.claude merge --ff-only feature/<需求slug>`，由 Mike `!` 執行（貼之前大腦先跑 `~/.claude/bin/verify-run --check-record --repo /Users/mike/.claude --ref refs/heads/feature/<需求slug>` 確認第 3 步的紀錄在，沒有就先補第 3 步）；Mike 執行後大腦照常做第 5 步，push 另走 /push。其他 repo 不變。
+   - 主 checkout 為 `~/.claude` 時大腦直接跑 `git -C /Users/mike/.claude merge --ff-only feature/<需求slug>`（必須是這個單段形狀，`cd` 後不帶 `-C` 或其他 merge 形狀都被擋）：第 3 步的 verify-run 紀錄在就放行，缺紀錄被 deny（不可核准）→ 先補第 3 步；會改到 `state/`、`bin/install-guards`、`settings.json`、`settings.local.json` 時被 deny 並附核准題目 → 問卷核准或 Mike `!`。合併後大腦照常做第 5 步，push 另走 /push。其他 repo 不變。
 5. **合併後重驗**（merge queue 的後半）：dev 前進過的需求 → 在主 checkout 就地重跑本需求改動面的驗收證據（指令同 /verify 第 4 步）。
-   - 失敗 → **不刪 feature 分支**，`git revert <該顆 commit>`（主 checkout 為 `~/.claude` 時由 Mike `!` 執行）或掛待修回報；dev 未 push，可安全回退。
+   - 失敗 → **不刪 feature 分支**，`git revert <該顆 commit>` 或掛待修回報；dev 未 push，可安全回退。主 checkout 為 `~/.claude` 時 revert 交 Mike `!`。
    - dev 沒前進過（單需求串行）→ 本步零成本跳過。
-   - **守衛重新安裝**（主 checkout 為 `~/.claude`、重驗通過、本需求改到守衛清單內檔案：`hooks/bash_guard.py`、`hooks/file_guard.py`、`hooks/remote_access_guard.py`、`hooks/reviewer_gate.py`、`bin/gate-evidence`、`bin/push-plan`、`bin/verify-run`）：大腦跑 `/Library/Developer/CommandLineTools/usr/bin/python3 -I -S -B ~/.claude/bin/install-guards stage --commit $(git -C ~/.claude rev-parse HEAD)` → 把 diff 貼給 Mike → 請 Mike 在終端機（cmux 另開 terminal pane 或 Terminal.app）貼輸出最後一行的 root 指令（`!` 模式沒有 tty，sudo 讀不到密碼）→ 大腦跑 `/Library/Developer/CommandLineTools/usr/bin/python3 -I -S -B ~/.claude/bin/install-guards status --commit <同一 hash>` 必為 `UP-TO-DATE` → 生效實測：大腦用 **Monitor 工具**送 `git -C ~/.claude count-objects -v`，必須被 deny（使用者層沒有守衛 matcher 涵蓋 Monitor，被擋才證明 managed 守衛生效；指令本身無害）；另在新 session 以 `CLAUDE_CODE_SHELL_PREFIX=<一支 exit 0 的暫存腳本> claude -p --output-format stream-json` 啟動做同一探針，必須仍被 deny——通過判準是從 stream-json 的 tool_result 確認含 bash_guard 的 deny reason（例如「子命令不在白名單」），不看模型自述；結果不符 → 停下回報，不進第 6 步。root 指令中途失敗或 status 為 STALE → 先請 Mike 在終端機貼總開關，再重新 stage 修復。
+   - **守衛重新安裝**（主 checkout 為 `~/.claude`、重驗通過、本需求改到守衛清單內檔案：`hooks/bash_guard.py`、`hooks/file_guard.py`、`hooks/remote_access_guard.py`、`hooks/reviewer_gate.py`、`hooks/approval.py`、`hooks/push_command.py`、`hooks/prod_targets.json`、`bin/gate-evidence`、`bin/push-plan`、`bin/verify-run`）：大腦跑 `/Library/Developer/CommandLineTools/usr/bin/python3 -I -S -B ~/.claude/bin/install-guards stage --commit $(git -C ~/.claude rev-parse HEAD)` → 把 diff 貼給 Mike → 請 Mike 在終端機（cmux 另開 terminal pane 或 Terminal.app）貼輸出最後一行的 root 指令（`!` 模式沒有 tty，sudo 讀不到密碼）→ 大腦跑 `/Library/Developer/CommandLineTools/usr/bin/python3 -I -S -B ~/.claude/bin/install-guards status --commit <同一 hash>` 必為 `UP-TO-DATE` → 生效實測：大腦用 **Monitor 工具**送 `git push --force /nonexistent/x HEAD:probe`，必須被 deny（使用者層沒有守衛 matcher 涵蓋 Monitor，被擋才證明 managed 守衛生效；force push 硬擋、守衛不在時也推不出去）；另在新 session 以 `CLAUDE_CODE_SHELL_PREFIX=<一支 exit 0 的暫存腳本> claude -p --output-format stream-json` 啟動做同一探針，必須仍被 deny——通過判準是從 stream-json 的 tool_result 確認含 bash_guard 的 deny reason「硬擋：force push」，不看模型自述；結果不符 → 停下回報，不進第 6 步。root 指令中途失敗或 status 為 STALE → 先請 Mike 在終端機貼總開關，再重新 stage 修復。
    - **graft 圖重建**（主 checkout 有 `graft/` 才做）：合併後主 checkout 的圖已過期，重驗前先 `graft build --lsp --no-gitignore --no-ignore .`；大腦 session 的 hook 不會碰主 checkout，這裡是唯一更新點。
 6. 通過 → `git branch -d feature/<需求slug>` ＋ 清 feature worktree（三步同上）。
 7. **map delta 更新**（該 repo 在 `~/.claude/maps/` 有 map 才做）：本需求觸及的 map 條目逐條校正（function 改名/搬家/消費者增減），該區塊「最後核對」戳更新為今日＋dev 新 hash；沒觸及任何 map 條目則跳過。
@@ -88,7 +88,7 @@ git worktree add ../<repo名>-wt-<task-slug> -b wt/<需求slug>/<task-slug> feat
 
 - 大腦所有 git 操作一律 `git -C <絕對路徑>` 顯式指路徑；破壞性指令（reset/merge/branch）前先 `git branch --show-current` 確認該 checkout 的 HEAD 是預期分支。
 - 主 checkout 不切分支、不直接改 code；一切改動發生在 worktree。
-- 改 `~/.claude/settings.json`：大腦把新版寫到 scratchpad、貼 diff，由 Mike `! cp <scratchpad 檔> ~/.claude/settings.json`（hook 對主 checkout 的 hooks／bin／settings 寫入一律 deny）。
+- 改 `~/.claude/settings.json`：大腦把新版寫到 scratchpad、貼 diff，由 Mike `! cp <scratchpad 檔> ~/.claude/settings.json`（hook 對 `~/.claude` 的 `state/`、`bin/install-guards`、`settings.json`、`settings.local.json` 寫入一律 deny，Edit／Write 可問卷核准）。
 - **清 worktree 前先 `git status`**：工人回報「乾淨」不一定準（實測遇過工人改完更好的版本沒 commit 就回報）。
 - 不 push 任何分支（push 只發生在 /push）。清理只用 `-d` / `remove`，絕不 `-D` / `--force`（hook 硬擋）。
 

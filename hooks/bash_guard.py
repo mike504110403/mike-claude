@@ -11,11 +11,11 @@ hook 例外、壞 payload、逾 TIME_LIMIT 秒 → deny 附 file_guard.RESCUE。
 問卷核准（流程與核對規則見 approval.py）：下列 deny 類別全部跑完、收齊命中後才決定。命中全部可核准時，reason 最後附核准題目
 （含每個 deny 標題與寫入目標的 realpath），對話紀錄裡有 Mike 親答的有效核准就不再 deny，其後的 ask 照舊；任一命中不可核准就照
 第一個 deny 原文、不附題目。整條指令不合 approval.simple_command 的文法（可選 `cd <tok> && ` 加一段只由安全字元組成、
-不以賦值或 env 開頭的簡單指令），或解析後任何段帶賦值、任何 token 的 basename 是 FORWARDERS 的包裝指令，一律不可核准。可核准：gate-evidence waive、主 checkout 的 merge（限整條指令就是單獨一段 `[cd X &&] git [-C X] merge …`，git 與 merge
-之間不得有 `-C` 以外的全域選項，且合併閘門證據齊）、
-push 證據齊且組得出快照 push 指令、migration（核准不綁定 migration 檔內容）。不可核准：主 checkout 其他子命令（含 alias 與未知名稱）、
-硬擋、超長、Bash 寫入受保護路徑（題目看不到寫入內容）、寫入對話紀錄、合併閘門缺紀錄、寫入目標判不出（變數、glob、inline 程式）、
-例外與逾時。
+不以賦值或 env 開頭的簡單指令），或解析後任何段帶賦值、任何 token 的 basename 是 FORWARDERS 的包裝指令，一律不可核准。可核准：
+gate-evidence waive、正式路徑的 push 證據齊且組得出快照 push 指令、migration（核准不綁定 migration 檔內容）、主 checkout 的
+merge --ff-only 改到受保護檔。不可核准：硬擋、超長、Bash 寫入受保護路徑（題目看不到寫入內容）、寫入對話紀錄、主 checkout
+白名單外的 git、合併閘門缺紀錄、非正式分支的 push 證據缺或無法判定、寫入目標判不出
+（變數、glob、inline 程式）、例外與逾時。
 寫入對話紀錄（~/.claude/projects 下的 .jsonl，核准的來源）與第 5 類同形判定（TRANSCRIPT_WRITES），第二行固定為
 file_guard.TRANSCRIPT_NEXT_STEP。
 
@@ -37,19 +37,19 @@ run、bundle exec、dotenv、op／doppler／infisical／railway run、aws-vault�
 命中時不附可複製指令；整條單段、無換行時照附原指令。`~`、`$HOME` 一律展開。
 
 deny 類別（排在既有 ask 之前；寫入與 migration 兩類在單純唯讀指令免判）：
-1. 超過 MAX_CMD 字元：不解析；同時含 `git`、`push`，或含 TOO_LONG_KEYWORDS，或 payload cwd 在 ~/.claude 之下且含
+1. 超過 MAX_CMD 字元：不解析；同時含 `git`、`push`，或含 TOO_LONG_KEYWORDS，或 payload cwd 在 ~/.claude 之下（含本身）且含
    `git` 或相對的受保護名稱 → deny。
 2. `gate-evidence waive`：剝殼後指令頭（直譯器則取第一個引數）basename 符合 `gate-evid*` 且接 `waive`。
-3. 主 checkout 的 git：目標 repo 是 ~/.claude（samefile）時，子命令只放行 MAIN_CHECKOUT_ALLOWED（`config` 只放行
-   讀取：`--get*`、`-l`／`--list`、`get`、`list`、只給 key），且不得帶 `--output`、`-c`／`--config-env`／`--exec-path`、EXEC_ENVIRONMENT 賦值、EXEC_OPTIONS 與
-   SHORT_EXEC_OPTIONS；白名單內的 fetch／branch／worktree／reflog 另不得是 moves_refs 的形式（`--update-head-ok`、
-   帶 `:` 的 refspec、branch 的強制／改名／upstream、worktree add -B／-f、reflog expire／delete）；push 交給第 4 類。
-   `-C`、`--git-dir`、`--work-tree`、GIT_DIR／GIT_WORK_TREE／GIT_COMMON_DIR／GIT_INDEX_FILE 都算目標，沒帶絕對路徑時
-   對每個可能的工作目錄判。目標在 ~/.claude 之下但 git 判不出 toplevel → 視為主 checkout；目標無法判定 → 一律視為可能
-   是主 checkout（標題寫 repo 判不出，下一步請大腦改用字面路徑重寫）；切不開的字面含 git（OPAQUE_GIT）→ deny、不可核准。
-   linked worktree（common dir 是 ~/.claude/.git）只放行 LINKED_WORKTREE_ALLOWED（動目前分支與唯讀類，且不是 moves_refs、
-   強制 checkout、stash 變更、worktree add 不帶 -b 的形式），其餘一律 REF_MOVE；它的 HEAD 停在主線時整套主 checkout
-   規則都適用。merge 的 reason 附合併閘門判定。
+3. 切不開的字面含 git（OPAQUE_GIT）→ deny、不可核准（判不出目標 repo 與選項，也是切不開文字裡設定注入的後盾）。
+3a. ~/.claude 主 checkout（rev-parse --show-toplevel 是 ~/.claude；在 ~/.claude 之下但判不出、repo 判不出也算；linked
+   worktree 不算）的 git：子命令不在 MAIN_CHECKOUT_ALLOWED（push 交給 push 閘門）或 branch 帶 BRANCH_MOVES／
+   BRANCH_MOVE_SHORT → deny、不可核准。merge 只放行單段 `git -C <主checkout 根目錄> merge --ff-only <ref>`（沒有 `cd`
+   前綴；子目錄或其他形狀 → deny、不可核准）：合併閘門沒過 → deny、不可核准；<ref> 是完整 40／64 位 hex（merge 當 object id，
+   不看同名 ref）、`rev-parse --symbolic-full-name <ref>` 不是 refs/heads／refs/remotes 下的分支（FETCH_HEAD 等 *_HEAD、
+   hash、tag、解析失敗；`merge FETCH_HEAD` 會合併每一行）、`<ref>^{commit}` 與 `<解析後的 ref>^{commit}` 不同或解析失敗
+   → deny、不可核准；`git diff-tree -r --name-only -z --no-renames HEAD <ref 的 commit>`（plumbing，不吃 diff.relative 等
+   設定）任一路徑 casefold 後等於 PROTECTED_NAMES 或在其下 → deny、可核准（檔案系統不分大小寫，`Settings.Json` 會寫進
+   settings.json）；diff-tree 失敗 → deny、不可核准。以上不依賴合併閘門：verify.json 不存在時照樣判。
 3b. git 的設定注入與會執行的字串（任何 repo，不可核准，git_hazard）：`-c`（含 clone 的 `-c`）的鍵不在 SAFE_CONFIG_KEY、
    任何 `--config-env`、git 段（含 export 併入的）帶 GIT_CONFIG_*／HOME／XDG_CONFIG_HOME 賦值 → CONFIG_INJECTION；
    EXEC_STRING_OPTIONS、rebase／difftool -x、clone／ls-remote -u、grep -O、submodule foreach、bisect run、filter-branch 的
@@ -57,11 +57,23 @@ deny 類別（排在既有 ask 之前；寫入與 migration 兩類在單純唯�
    空字串、true、:、cat 除外）→ GIT_EXEC_DENIAL；`git config` 寫入的鍵不在 SAFE_CONFIG_KEY（長選項依唯一前綴展開，認不得的
    當判不出）→ CONFIG_UNSAFE_KEY。
 4. push：git（含轉交）子命令是 push、`-c alias.*` 的值含 push、`git subtree push`、`gh repo create --push`、段首是
-   `$…`／反引號且接 push（切不開時字面同時含 git 與 push）→ deny，任何 repo、任何形式。只有一個 push、整條以 `&&`
-   串接、至多開頭一個 cd、push 前沒有移動 HEAD 的 git 時才跑 push 閘門（repo 取 GitCall），否則標無法判定。證據齊且
-   快照一致附快照的 hash 指令給 Mike；快照後分支前進請大腦先回報差異；沒快照或無法判定請大腦先盤點；其餘請大腦先
-   補證據。只是字面提到（commit 訊息、grep 引數、heredoc 內文）→ 其他 deny 類別都沒中時 ask。
-5. 寫入受保護路徑（file_guard.protected_kind：~/.claude 的 GUARDED_NAMES 與 checks、全域 git 設定 GIT_CONFIG_FILES）：
+   `$…`／反引號且接 push（切不開時字面同時含 git 與 push）→ 跑 push 閘門。只有一個 push、整條以 `&&` 串接、至多開頭
+   一個 cd、push 前沒有移動 HEAD 的 git 時才判得出目標（repo 取 GitCall），否則 deny、標無法判定。
+   非正式路徑只認整條指令恰為 `[cd <tok> && ]git -C /<路徑> push <remote> <src>:<dst>`（/push 與 push-plan 印出的形狀，
+   合 approval.simple_command 的文法），且 remote 是名稱、`remote.<remote>.url` 有設、`remote.<remote>.mirror` 沒設，
+   dst 是單純分支名（不以 refs/、heads/、-、/ 開頭，不含 `..`、`//`，不是 HEAD）、不是同名 tag、casefold 後不 fnmatch
+   prod_targets.json 的 branch_patterns，也不 fnmatch remotes 裡 key 的 path（`host/` 之後）與任一 push URL 的 path 整段相等
+   的值（同 path 的 key 分支清單合併）——push URL 取自 `git remote get-url --push --all`（已套用 pushurl、insteadOf、
+   pushInsteadOf），只比 path 不比 host（ssh Host 別名、IP、別的網域都會命中）。URL 只認白名單文法（NETWORK_URL、SCP_URL：
+   每段 `[A-Za-z0-9_.-]+`、非 `.`／`..`、無空段）與本機絕對路徑／`file:///`（GIT_REPO_SUFFIXES 每個候選 realpath 後都當身分，
+   任一候選是檔案＝gitfile → 正式）；整串含 URL_FORBIDDEN → 正式。身分一律 casefold、去結尾 `.git` 與 `/`（repo_identity）。
+   branch_patterns 命中就判正式、不呼叫 git。remote.<remote>.url／pushurl 的值含控制字元、push.recurseSubmodules 或
+   submodule.recurse 有設且值不是 no／false（不分大小寫）→ 正式（與 remote.* 同一次 `git config --get-regexp` 讀出）。
+   prod_targets.json 只從本檔所在目錄讀，缺檔、讀不到或格式錯、任何 git 呼叫失敗、URL 不合文法 → 正式。非正式路徑只跑 gate-evidence：證據齊 → 不擋（也不發
+   字面提到 push 的 ask），證據缺或無法判定 → deny、不可核准。其餘一律走正式路徑：證據齊且快照一致附快照的 hash 指令
+   給 Mike 並可核准；快照後分支前進請大腦先回報差異；沒快照或無法判定請大腦先盤點；其餘請大腦先補證據。
+   只是字面提到（commit 訊息、grep 引數、heredoc 內文）→ 其他 deny 類別都沒中時 ask。
+5. 寫入受保護路徑（file_guard.protected_kind：~/.claude 的 PROTECTED_NAMES）：
    重導向目標（含 `>&` 檔名）、
    WRITERS 表各指令的目的端（cp／install／mv／ln 另算「目的端是目錄時每個來源落下的位置」，來源結尾帶 `/` 時落在目的端
    本身；rmdir 與 `rm -r` 當整棵目錄）、`sed -i`／`gsed -i`／`perl -i`、git 的 `--output`、archive、clone 與 worktree add 目標、GIT_TRACE*
@@ -70,7 +82,7 @@ deny 類別（排在既有 ask 之前；寫入與 migration 兩類在單純唯�
    （linked worktree 回到主 repo）；`--system` 或判不出 → deny（CONFIG_UNDETERMINED）。整棵目錄的寫入（遞迴複製、mv、
    解壓、patch、ln）目標是受保護根的上層也算。相對路徑對該段每個可能的工作目錄解析；大括號照 shell 展開後逐一判。
    判不出 → deny（UNDETERMINED_WRITE，下一步請大腦改用字面路徑重寫）：大括號展不開（超過 BRACE_LIMIT 個、字太長、認不得
-   的範圍）、`~` 的特殊形式、工作目錄判不出的相對路徑。含變數或反引號的目標：路徑含受保護名稱或 gitconfig 字樣，或變數前的固定前綴可能落在受保護根下
+   的範圍）、`~` 的特殊形式、工作目錄判不出的相對路徑。含變數或反引號的目標：路徑含受保護名稱，或變數前的固定前綴可能落在受保護根下
    才算。glob 不展開，逐層 fnmatch 受保護根（`*` 不配 `.` 開頭）。python／perl／ruby／node 的 `-c`／`-e`
    與餵給它們的 heredoc、awk 程式：提到受保護路徑（或同時含 `.claude` 與受保護名稱）且有寫入字樣即算。切不開 →
    有寫入字樣即算（提到受保護路徑時用受保護路徑的標題，否則判不出）。讀檔與執行受保護路徑下的程式不算寫入。
@@ -91,7 +103,7 @@ heredoc：分隔字加引號、或內文沒有 `$(`／反引號，且內文只�
 時間預算：子行程共用一條 deadline（模組載入時起算 GATE_BUDGET 秒），每個子行程 timeout＝min(3, 剩餘)，剩餘不足
 MIN_SLICE 秒就無法判定。進 reason 的子行程輸出一律跳脫控制字元，例外訊息截到 ERROR_LIMIT 字。
 
-合併閘門（主 checkout 以外的 repo）：只認 `[cd <path> &&] git [-C <path>] merge [--ff-only|--no-ff|--no-edit|-m <msg>]...
+合併閘門（任何 repo，含 ~/.claude 主 checkout，後者另受 3a 約束）：只認 `[cd <path> &&] git [-C <path>] merge [--ff-only|--no-ff|--no-edit|-m <msg>]...
 <branch>`（不帶 `-c` 等覆寫）。形狀對但 repo 無法判定或不是目錄、operand 不是恰好一個或是 `-` → ask。<branch> 去掉
 refs/heads/、heads/ 前綴後須是本地分支，否則放行。`verify-run --check-record --repo <repo> --ref refs/heads/<branch>`：
 exit 3（無設定）放行；目前分支不在它印的 PROTECTED 清單放行；1 deny；其他非 0 → ask；0 但 operand 解析到的 commit 不是
@@ -99,7 +111,7 @@ refs/heads/<branch> → ask；0 且帶 --no-ff → ask；0、沒帶 --ff-only �
 已知漏抓：非單純形式的 merge、--squash、remote-tracking ref 或 hash 當 <branch>、超長指令、git pull、rebase、reset、
 branch -f、checkout -B、cherry-pick、update-ref、`git fetch . x:dev`。
 
-push 閘門判定順序：gate-evidence 先、push-plan 後，任一階段判缺就是「證據缺」。
+push 閘門判定順序（正式路徑）：gate-evidence 先、push-plan 後，任一階段判缺就是「證據缺」。
 1. gate-evidence check（每個 src ref）：exit 1 且有輸出 → 證據缺；例外記為無法判定，仍跑 push-plan。
 2. push-plan（每個 refspec；沒指定 remote → 無法判定）：目的端 HEAD 解析成目前分支、去掉 refs/heads/；其他 refs/ 或
    tag → 無法判定；沒有 refs/remotes/<remote>/<分支> → 無法判定；src 等於 remote 追蹤分支 → 跳過；stage: mvp → 跳過；
@@ -113,8 +125,10 @@ symlink 以外的間接（hard link、bind mount）、同一條指令先建 syml
 heredoc 解析變體（註解內的 `<<`、半引號分隔字）、`supabase db $CMD` 與 `s$(echo upa)base db push`、
 `echo push | xargs supabase db`、`docker exec`／`kubectl exec` 轉交、`python3 -m py_compile` 寫 `__pycache__`、
 shell 啟動檔或 snapshot 裡 export 的 CDPATH（指令字面看不到）、zsh `setopt autocd` 後以目錄名換目錄、inline 程式在工作
-目錄判不出時只看字面、repo 自身 local config 既有的 `!` alias、主 checkout 白名單內的 hash-object／update-index／
-`commit --amend` 可不碰工作樹做出 main commit（Mike 裁示維持，部署前以 install-guards diff 為關卡）。
+目錄判不出時只看字面、repo 自身 local config 既有的 `!` alias；非正式 push 只比對本地同名 tag（遠端同名 tag 不看）；
+外部 repo 的 core.worktree 指向 ~/.claude、checkout-index --prefix／merge-file／bundle create／apply --directory 寫任意路徑、
+send-pack 與非 `!` 的 repo alias 執行 push、gh repo sync／gh api 改遠端 ref；hook 判定後、執行前的 TOCTOU（背景改
+.git/config 改變 push 目標、背景 fetch 改寫主 checkout merge 的 ref）。
 刻意構造的 shell 繞法不在防護範圍：守衛防手滑、提高門檻，不防對抗性 agent。代表例：HOME 改寫後的 `~`／cd、
 source／eval／`. /dev/stdin` 動態 cd、`$'…'` 寫入目標、動態組名的 CDPATH、換名或 symlink 的 git 執行檔、
 sandbox-exec／taskpolicy 包裝、`$'rm'` 硬擋、同一條指令內先寫 gitfile 或 worktree 管理檔再操作 git、bisect reset／
@@ -136,11 +150,11 @@ from typing import Callable, NamedTuple, Optional
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
-    from file_guard import (CLAUDE_HOME, GIT_CONFIG_FILES, PROTECTED_DENIAL, PROTECTED_NAMES, RESCUE, RESCUE_COMMAND,
-                            TRANSCRIPT_DENIAL, TRANSCRIPT_NEXT_STEP, TRANSCRIPT_SUFFIX, TRANSCRIPTS_ROOT, ProtectedRoot,
-                            deny_reason, existing_ancestors, mike_runs, protected_kind, protected_roots, respond,
-                            same_location, textually_under, under_root, writes_transcript)
-    from approval import Denial, one_line, printable, settle, simple_command
+    from file_guard import (CLAUDE_HOME, PROTECTED_DENIAL, PROTECTED_NAMES, RESCUE, RESCUE_COMMAND, TRANSCRIPT_DENIAL,
+                            TRANSCRIPT_NEXT_STEP, TRANSCRIPT_SUFFIX, TRANSCRIPTS_ROOT, ProtectedRoot, deny_reason,
+                            existing_ancestors, mike_runs, protected_kind, protected_roots, respond, same_location,
+                            textually_under, under_root, writes_transcript)
+    from approval import SIMPLE_COMMAND, Denial, one_line, printable, settle, simple_command
     from push_command import push_command
 except Exception as import_error:
     print(json.dumps({"hookSpecificOutput": {
@@ -169,7 +183,21 @@ MAX_CMD = 8192
 NESTING_DEPTH = 3
 MAX_SUBSTITUTION_NESTING = 64
 TIME_LIMIT = 7
-PUSH_HEADLINE = "Push 閘門：git push 一律由 Mike 執行（{}）"
+PUSH_HEADLINE = "Push 閘門：正式分支或判不出目的端的 push 由 Mike 執行或問卷核准（{}）"
+NONPROD_PUSH_HEADLINE = "Push 閘門：非正式分支的 push 證據未齊（{}）"
+PROD_TARGETS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "prod_targets.json")
+NONPROD_REMOTE = re.compile(r"[A-Za-z0-9._-]+")
+NONPROD_BRANCH = re.compile(r"[A-Za-z0-9._/-]+")
+URL_FORBIDDEN = re.compile(r"::|[%?#\\\s\x00-\x1f\x7f]")
+CONTROL_CHARACTER = re.compile(r"[\x00-\x1f\x7f]")
+PUSH_CONFIG = r"^(remote\.|push\.recursesubmodules$|submodule\.recurse$)"
+SUBMODULE_RECURSION = frozenset({"push.recursesubmodules", "submodule.recurse"})
+RECURSION_OFF = frozenset({"no", "false"})
+URL_PATH = r"(?P<path>[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*)/?"
+NETWORK_URL = re.compile(r"(?i:https?|ssh|git)://(?:[A-Za-z0-9._-]+@)?[A-Za-z0-9.-]+(?::\d+)?/" + URL_PATH)
+SCP_URL = re.compile(r"(?:[A-Za-z0-9._-]+@)?[A-Za-z0-9.-]+:" + URL_PATH)
+LOCAL_URL = re.compile(r"(?:file://)?(?P<path>/.*)", re.DOTALL)
+GIT_REPO_SUFFIXES = ("/.git", "", ".git/.git", ".git")
 PUSH_MENTION_ASK = "Push 閘門：指令字面提到 git push，但不是在執行它。\npush 閘門無法判定，請人工確認證據"
 NON_SIMPLE_PUSH = "非單純形式的 push，閘門未驗證據"
 SNAPSHOT_FIRST = "請大腦先執行：{}（盤點並回報 Mike 後再判定；Mike 不必執行）"
@@ -180,8 +208,6 @@ MIKE_REVIEW = "hook 未逐段判定此指令，不附可複製指令：請 Mike 
 PARTIAL_NOTE = "（上列只是違規的那一段；其餘段未判定）"
 WAIVE_DENIAL = "gate-evidence waive 是略過閘門，一律由 Mike 執行"
 MIGRATION_DENIAL = "全域規則：DB migration 一律由 Mike 執行"
-MAIN_CHECKOUT_HEADLINE = "主 checkout（{}）的 git {}：{}，一律由 Mike 執行"
-UNRESOLVED_REPO_HEADLINE = "repo 判不出（可能是主 checkout）的 git {}：{}"
 REWRITE_LITERALLY = "請大腦改用絕對路徑（git 用絕對路徑的 -C）或 cd <字面路徑> && 重寫後再跑；Mike 不必執行"
 TOO_LONG_HEADLINE = "超長指令（超過 {} 字元）命中 deny 類別關鍵字「{}」，hook 無法判定"
 CRASH_HEADLINE = "bash_guard 無法判定（{}）"
@@ -201,8 +227,19 @@ MAIN_CHECKOUT_ALLOWED = frozenset({"commit", "add", "update-index", "hash-object
                                    "status", "diff", "show", "blame", "ls-files", "rev-parse", "ls-remote", "merge-base",
                                    "cat-file", "for-each-ref", "config", "rev-list", "ls-tree", "grep", "reflog",
                                    "show-ref", "describe", "shortlog", "check-ignore"})
-EXEC_OPTIONS = ("--upload-pack", "--receive-pack", "--exec", "--ext-diff", "--open-files-in-pager")
-SHORT_EXEC_OPTIONS = {"grep": "-O", "ls-remote": "-u"}
+MAIN_CHECKOUT_HEADLINE = "主 checkout（{}）的 git {}：{}，一律由 Mike 執行"
+UNRESOLVED_REPO_HEADLINE = "repo 判不出（可能是主 checkout）的 git {}：{}"
+MAIN_MERGE_HEADLINE = "主 checkout（{}）的 merge --ff-only：{}"
+MAIN_MERGE_TOUCHES = f"會改到 {'／'.join(PROTECTED_NAMES)}，由 Mike 執行或問卷核准"
+MAIN_MERGE_NOT_BRANCH = "{} 不是分支（{}；只合併 refs/heads／refs/remotes 下的分支）"
+RESOLVED_AS = "解析為「{}」"
+FULL_OBJECT_ID = "完整 hex 會被 merge 當成 object id"
+MAIN_MERGE_DIVERGES = "{} 與 {} 解析出不同的 commit"
+MERGEABLE_REF = re.compile(r"refs/(?:heads|remotes)/[^\n]+")
+OBJECT_ID = re.compile(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}")
+VERIFY_FIRST = "請大腦先在 feature worktree 跑 `verify-run --repo <wt> --record` 補紀錄後重跑；Mike 不必執行"
+BRANCH_MOVES = ("--force", "--move", "--copy", "--set-upstream-to", "--unset-upstream", "--edit-description")
+BRANCH_MOVE_SHORT = re.compile(r"-[A-Za-z]*[fmMcCu][A-Za-z]*")
 EXEC_ENVIRONMENT = re.compile(r"GIT_CONFIG\w*|GIT_EDITOR|GIT_SEQUENCE_EDITOR|GIT_EXTERNAL_DIFF|GIT_SSH\w*|GIT_EXEC_PATH|"
                               r"NODE_OPTIONS|BASH_ENV|ENV|PYTEST_ADDOPTS|PYTHONSTARTUP|RUBYOPT|PERL5OPT|LD_PRELOAD|"
                               r"DYLD_INSERT_LIBRARIES|"
@@ -219,6 +256,7 @@ CONFIG_WRITE_ACTIONS = frozenset({"set", "unset", "rename-section", "remove-sect
 CONFIG_READ_ACTIONS = frozenset({"get", "list"})
 CONFIG_LISTS = frozenset({"-l", "--list"})
 CONFIG_VALUE_OPTIONS = frozenset({"-f", "--file", "--blob", "--type", "--default", "--comment", "--value", "--url"})
+GIT_CONFIG_FILES = (os.path.expanduser("~/.gitconfig"), os.path.expanduser("~/.config/git/config"))
 CONFIG_UNDETERMINED = "git config 寫入目標判不出（--system、repo 判不出或找不到 git 目錄）"
 CONFIG_INJECTION = ("git 臨時設定可執行任意指令（`-c` 只放行安全白名單鍵；`--config-env`、GIT_CONFIG_GLOBAL／SYSTEM／COUNT／"
                     "KEY_*／VALUE_*／PARAMETERS 一律擋），一律由 Mike 執行")
@@ -248,17 +286,6 @@ EXEC_STRING_SHORT = {"clone": "u", "ls-remote": "u", "rebase": "x", "difftool": 
 EXEC_FILTER = re.compile(r"--(?:env|tree|index|parent|msg|commit|tag-name)-filter|--setup")
 GIT_DASH = re.compile(r"git-([a-z][a-z0-9-]*)")
 GIT_LOCATION_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE")
-REF_COMMANDS = frozenset({"update-ref", "symbolic-ref", "tag", "replace"})
-LINKED_WORKTREE_ALLOWED = frozenset({
-    "commit", "merge", "rebase", "reset", "cherry-pick", "revert", "am", "checkout", "switch", "branch", "fetch", "pull",
-    "add", "rm", "mv", "restore", "stash", "worktree", "log", "diff", "show", "status", "blame", "ls-files", "rev-parse",
-    "ls-remote", "merge-base", "cat-file", "for-each-ref", "config", "rev-list", "ls-tree", "grep", "reflog", "show-ref",
-    "describe", "shortlog", "check-ignore"})
-REMOTE_WRITES = frozenset({"set-url", "add", "remove", "rm", "rename", "set-head", "set-branches", "prune"})
-BRANCH_MOVES = ("--force", "--move", "--copy", "--set-upstream-to", "--unset-upstream", "--edit-description")
-BRANCH_MOVE_SHORT = re.compile(r"-[A-Za-z]*[fmMcCu][A-Za-z]*")
-CHECKOUT_FORCE_CREATE = ("--force-create", "--ignore-other-worktrees")
-REFLOG_WRITES = frozenset({"expire", "delete", "drop"})
 UNDETERMINED_WRITE = "寫入目標判不出（大括號展不開、工作目錄判不出或 ~ 的特殊形式）"
 GLOB_PAREN_BEFORE = re.compile(r"[\w/.~*?\]@!+-]")
 DYNAMIC_EXPORT = re.compile(r"\b(?:export|declare|typeset|readonly|local)\b[^;&|\n]*?\s[^\s=]*\$[^\s=]*=")
@@ -321,7 +348,6 @@ PROTECTED_WORD = re.compile(rf"(?<![\w.-])(?:{NAMES_RE})(?![\w-])", re.IGNORECAS
 TRANSCRIPT_TEXT = re.compile(r"\.claude/+projects(?![\w.-])", re.IGNORECASE)
 PROJECTS_WORD = re.compile(r"(?<![\w.-])projects(?![\w-])", re.IGNORECASE)
 PROJECTS_COMPONENT = re.compile(r"(?:^|/)projects(?:/|$)", re.IGNORECASE)
-GIT_CONFIG_TEXT = re.compile(r"\.gitconfig(?![\w.-])|\.config/+git/+config(?![\w.-])", re.IGNORECASE)
 GUARD_NAME = "bash_guard"
 TOO_LONG_KEYWORDS = re.compile(r"\.claude|waive|migrat|alembic|flyway|goose|supabase|psql|mysql|mariadb", re.IGNORECASE)
 HEREDOC = re.compile(r"(?<!<)<<(?!<)(-?)\s*(['\"]?)([A-Za-z_][\w.-]*)\2")
@@ -462,15 +488,6 @@ class Evidence(enum.Enum):
     SKIPPED = "閘門不檢查"
 
 
-class Breach(enum.Enum):
-    SUBCOMMAND = "子命令不在白名單"
-    WRITE_FLAG = "帶寫檔旗標 --output"
-    CONFIG_WRITE = "config 不是讀取（讀取限 --get*、-l／--list、get、list、只給 key）"
-    REF_MOVE = "會改主 repo 共用的 ref（linked worktree 與主 checkout 共用 refs）"
-    CONFIG_OVERRIDE = "帶 -c／--config-env 或 GIT_CONFIG_*／GIT_EDITOR 等環境變數，可改寫 git 執行的程式"
-    EXEC_OPTION = "帶 --upload-pack／--receive-pack／--exec／--ext-diff，會執行外部程式"
-
-
 class PlanCheck(enum.Enum):
     OK = enum.auto()
     CHANGED = enum.auto()
@@ -483,6 +500,12 @@ class Finding(enum.Enum):
     NO_SNAPSHOT = enum.auto()
     UNKNOWN = enum.auto()
     NOTE = enum.auto()
+
+
+class Breach(enum.Enum):
+    SUBCOMMAND = "子命令不在白名單（見 /guards）"
+    MERGE_SHAPE = "merge 只放行單段 `git -C <主checkout> merge --ff-only <分支>`"
+    REF_MOVE = "會改主 repo 共用的 ref"
 
 
 def on_timeout(signum, frame):
@@ -541,6 +564,10 @@ class BudgetExhausted(Exception):
 
 
 class Undetermined(Exception):
+    pass
+
+
+class NotMergeable(Exception):
     pass
 
 
@@ -751,6 +778,149 @@ def push_target(parsed):
     return PushTarget(repo, args[0] if args else None, pairs)
 
 
+class NonprodShape(NamedTuple):
+    repo: str
+    remote: str
+    branch: str
+
+
+class SingleGitC(NamedTuple):
+    path: str
+    args: list
+    after_cd: bool
+
+
+def single_git_c(cmd, subcommand):
+    match = SIMPLE_COMMAND.fullmatch(cmd) if isinstance(cmd, str) else None
+    words = match.group("words").split(" ") if match else None
+    if not words or len(words) < 4 or words[:2] != ["git", "-C"] or words[3] != subcommand:
+        return None
+    return SingleGitC(words[2], words[4:], match.group("cd") is not None)
+
+
+def nonprod_shape(cmd):
+    """/push 與 push-plan 印出的形狀。"""
+    found = single_git_c(cmd, "push")
+    if not found or len(found.args) != 2 or not found.path.startswith("/"):
+        return None
+    remote, refspec = found.args
+    src, colon, dst = refspec.partition(":")
+    if not src or not colon or not NONPROD_REMOTE.fullmatch(remote) or not plain_branch(dst):
+        return None
+    return NonprodShape(found.path, remote, dst)
+
+
+def plain_branch(name):
+    return bool(NONPROD_BRANCH.fullmatch(name)) and name.casefold() != "head" and \
+        not name.casefold().startswith(("refs/", "heads/", "-", "/")) and ".." not in name and "//" not in name
+
+
+class ProdTargets(NamedTuple):
+    branch_patterns: list
+    remotes: dict
+
+
+def is_string_list(value):
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
+def key_path(key):
+    path = repo_identity(key.partition("/")[2])
+    if not path:
+        raise ValueError(f"{PROD_TARGETS} 的 key 沒有 path：{key}")
+    return path
+
+
+def prod_targets():
+    with open(PROD_TARGETS, encoding="utf-8") as f:
+        data = json.load(f)
+    patterns, remotes = data["branch_patterns"], data["remotes"]
+    if not is_string_list(patterns) or not isinstance(remotes, dict) or not all(map(is_string_list, remotes.values())):
+        raise ValueError(f"{PROD_TARGETS} 格式錯")
+    merged = {}
+    for key, branches in remotes.items():
+        merged.setdefault(key_path(key), []).extend(branches)
+    return ProdTargets(patterns, merged)
+
+
+def repo_identity(path):
+    return path.casefold().rstrip("/").removesuffix(".git").rstrip("/")
+
+
+def network_path(url):
+    found = NETWORK_URL.fullmatch(url) or SCP_URL.fullmatch(url)
+    if not found or any(segment in (".", "..") for segment in found.group("path").split("/")):
+        raise Undetermined(f"push URL 不合文法：{url}")
+    return repo_identity(found.group("path"))
+
+
+def local_paths(path):
+    """git 對本機路徑依序試 GIT_REPO_SUFFIXES（enter_repo），遇到 gitfile 會跟著指向走。"""
+    candidates = [path + suffix for suffix in GIT_REPO_SUFFIXES]
+    if any(os.path.isfile(candidate) for candidate in candidates):
+        raise Undetermined(f"push URL 指向 gitfile：{path}")
+    return {repo_identity(os.path.realpath(candidate).lstrip("/")) for candidate in candidates}
+
+
+def remote_paths(url):
+    if URL_FORBIDDEN.search(url):
+        raise Undetermined(f"push URL 不合文法：{url}")
+    local = LOCAL_URL.fullmatch(url)
+    paths = local_paths(local.group("path")) if local else {network_path(url)}
+    if "" in paths:
+        raise Undetermined(f"push URL 沒有 repo path：{url}")
+    return paths
+
+
+def push_paths(repo, remote, budget):
+    p = run_cli(["git", "-C", repo, "remote", "get-url", "--push", "--all", remote], budget)
+    urls = [line for line in p.stdout.split("\n") if line]
+    if p.returncode != 0 or not urls:
+        raise Undetermined(f"{remote} 讀不出 push URL：{p.stderr.strip()}")
+    return {path for url in urls for path in remote_paths(url)}
+
+
+def matches_any(branch, patterns):
+    return any(fnmatch.fnmatchcase(branch.casefold(), pattern.casefold()) for pattern in patterns)
+
+
+def push_config_entries(repo, budget):
+    _, out = git_exit(repo, ["config", "-z", "--get-regexp", PUSH_CONFIG], budget, {0: True, 1: False})
+    return [(key, value) for key, _, value in (entry.partition("\n") for entry in out.split("\0") if entry)]
+
+
+def remote_is_plain(entries, remote):
+    keys = {key for key, _ in entries}
+    urls = [value for key, value in entries if key in (f"remote.{remote}.url", f"remote.{remote}.pushurl")]
+    return f"remote.{remote}.url" in keys and f"remote.{remote}.mirror" not in keys and \
+        not any(CONTROL_CHARACTER.search(url) for url in urls)
+
+
+def recurses_submodules(entries):
+    return any(key in SUBMODULE_RECURSION and value.casefold() not in RECURSION_OFF for key, value in entries)
+
+
+def nonprod_push(cmd, budget):
+    shape = nonprod_shape(cmd)
+    if shape is None:
+        return False
+    targets = prod_targets()
+    if matches_any(shape.branch, targets.branch_patterns):
+        return False
+    entries = push_config_entries(shape.repo, budget)
+    if recurses_submodules(entries) or not remote_is_plain(entries, shape.remote):
+        return False
+    listed = [pattern for path in push_paths(shape.repo, shape.remote, budget) for pattern in targets.remotes.get(path, [])]
+    return not matches_any(shape.branch, listed) and not ref_exists(shape.repo, f"refs/tags/{shape.branch}", budget)
+
+
+def production_push(cmd, budget):
+    try:
+        return not nonprod_push(cmd, budget)
+    except Exception:
+        return True
+
+
 MVP_PROBE = """
 import contextlib, importlib.machinery, importlib.util, io, sys
 sys.dont_write_bytecode = True
@@ -911,6 +1081,16 @@ class PushVerdict(NamedTuple):
     next_step: str
     lines: list
     approvable: bool = False
+    headline: str = PUSH_HEADLINE
+
+
+def nonprod_verdict(evidence):
+    if not evidence.denial and not evidence.unknown:
+        return None
+    status = Evidence.MISSING if evidence.denial else Evidence.UNDECIDED
+    lines = [evidence.denial] if evidence.denial else []
+    return PushVerdict(status, EVIDENCE_FIRST, lines + list(dict.fromkeys(evidence.notes)),
+                       headline=NONPROD_PUSH_HEADLINE)
 
 
 def main_checkout_of(repo, budget):
@@ -950,7 +1130,10 @@ def push_gate(parsed, budget=None):
     if target is None:
         return PushVerdict(Evidence.UNDECIDED, SNAPSHOT_FIRST.format(snapshot_suggestion(None, [], budget)),
                            [NON_SIMPLE_PUSH])
+    production = production_push(parsed.cmd, budget)
     evidence = gate_evidence_phase(target.repo, target.remote, [src for src, _ in target.pairs], budget)
+    if not production:
+        return nonprod_verdict(evidence)
     plan = push_plan_phase(target.repo, target.remote, target.pairs, budget)
     denials = [d for d in (evidence.denial, plan.denial) if d]
     status = Evidence.MISSING if denials else Evidence.UNDECIDED if evidence.unknown or plan.unknown \
@@ -2021,17 +2204,6 @@ def executes_push(parsed):
     return literal or any(pushes(segment) for segment in parsed.segments)
 
 
-def in_main_checkout(path, budget):
-    """在 ~/.claude 之下但 git 判不出 toplevel 也算。"""
-    if not under_root(path, CLAUDE_HOME):
-        return False
-    try:
-        p = run_cli(["git", "-C", path, "rev-parse", "--show-toplevel"], budget)
-    except Exception:
-        return True
-    return p.returncode != 0 or same_location(p.stdout.strip(), CLAUDE_HOME)
-
-
 def config_arguments(args):
     """長選項照 git parse-options 的唯一前綴展開成全名（`--glo` → `--global`）；認不得或有歧義 → None。"""
     expanded = []
@@ -2120,23 +2292,6 @@ def git_dirs(path):
     return None
 
 
-def shares_main_refs(path):
-    """linked worktree 與主 checkout 共用 refs、config（common dir 是 ~/.claude/.git）。"""
-    found = git_dirs(path)
-    return bool(found) and same_location(found.common, os.path.join(CLAUDE_HOME, ".git"))
-
-
-def on_main_branch(path):
-    """linked worktree 的 HEAD 與主 checkout 相同（`checkout --ignore-other-worktrees` 之類）：動 HEAD 就是動主線。"""
-    found = git_dirs(path)
-    try:
-        with open(os.path.join(found.git_dir, "HEAD"), encoding="utf-8") as mine, \
-                open(os.path.join(CLAUDE_HOME, ".git", "HEAD"), encoding="utf-8") as main:
-            return mine.read().strip() == main.read().strip()
-    except (OSError, AttributeError):
-        return True
-
-
 def git_dir_at(directory):
     dot_git = os.path.join(directory, ".git")
     if os.path.isdir(dot_git):
@@ -2157,99 +2312,113 @@ def common_dir_of(git_dir):
         return os.path.normpath(os.path.join(git_dir, f.read().strip()))
 
 
-def main_checkout_breach(call):
-    short_exec = SHORT_EXEC_OPTIONS.get(call.subcommand)
-    if call.overrides:
-        return Breach.CONFIG_OVERRIDE
-    if has_flag(call.args, EXEC_OPTIONS) or (short_exec and any(a.startswith(short_exec) for a in call.args)):
-        return Breach.EXEC_OPTION
-    if call.subcommand not in MAIN_CHECKOUT_ALLOWED:
-        return Breach.SUBCOMMAND
-    if call.subcommand == "config":
-        args = config_arguments(call.args)
-        return Breach.CONFIG_WRITE if args is None or writes_config(args) else None
-    if has_flag(call.args, ("--output",)):
-        return Breach.WRITE_FLAG
-    return Breach.REF_MOVE if moves_refs(call) else None
+def in_main_checkout(path, budget):
+    if not under_root(path, CLAUDE_HOME):
+        return False
+    try:
+        p = run_cli(["git", "-C", path, "rev-parse", "--show-toplevel"], budget)
+    except Exception:
+        return True
+    return p.returncode != 0 or same_location(p.stdout.strip(), CLAUDE_HOME)
 
 
-def moves_refs(call):
-    """會改主 repo 共用 ref 的形式（linked worktree 與主 checkout 共用 refs）：update-ref、symbolic-ref、tag、replace、
-    remote 寫入、branch 的強制／改名／複製／upstream、checkout／switch 強制建立或無視其他 worktree、worktree add 的
-    -B／-f、rebase --update-refs、fetch／pull 帶 `:` 的 refspec 或 --update-head-ok、reflog expire／delete／drop。"""
-    sub, args = call.subcommand, call.args
-    given = operands(args)
-    shorts = [arg for arg in args if re.fullmatch(r"-[A-Za-z0-9]+", arg)]
-    return sub in REF_COMMANDS or \
-        (sub == "remote" and given[:1] and given[0] in REMOTE_WRITES) or \
-        (sub == "branch" and (has_flag(args, BRANCH_MOVES) or any(BRANCH_MOVE_SHORT.fullmatch(a) for a in shorts))) or \
-        (sub in ("checkout", "switch") and (has_flag(args, CHECKOUT_FORCE_CREATE) or
-                                            any(re.search(r"[BC]", a) for a in shorts))) or \
-        (sub == "worktree" and given[:1] == ["add"] and (has_flag(args, ("--force",)) or
-                                                         any(re.search(r"[Bf]", a) for a in shorts))) or \
-        (sub == "rebase" and has_flag(args, ("--update-refs",))) or \
-        (sub in ("fetch", "pull") and (has_flag(args, ("--update-head-ok",)) or any(":" in a for a in given[1:]))) or \
-        (sub == "reflog" and given[:1] and given[0] in REFLOG_WRITES)
-
-
-class Violation(NamedTuple):
+class MainCheckoutCall(NamedTuple):
+    segment: Segment
     call: GitCall
     breach: Breach
-    segment: Optional[Segment]
 
 
-def main_checkout_violations(parsed, budget):
-    """repo 判不出一律當可能是主 checkout；linked worktree 共用主 repo 的 refs，只放行 LINKED_WORKTREE_ALLOWED，HEAD
-    停在主線時整套主 checkout 規則都適用。切不開的字面另由 OPAQUE_GIT 擋。"""
-    violations = []
-    for segment in parsed.segments:
-        call = git_call(segment)
-        if call is None or PUSH_SUBCOMMAND.fullmatch(call.subcommand):
-            continue
-        linked = [repo for repo in call.repos if shares_main_refs(repo)]
-        main = call.unresolved or any(in_main_checkout(repo, budget) for repo in call.repos) or \
-            any(on_main_branch(repo) for repo in linked)
-        breach = main_checkout_breach(call) if main else linked_worktree_breach(call) if linked else None
-        if breach:
-            violations.append(Violation(call, breach, segment))
-    return violations
+def main_checkout_calls(parsed, budget):
+    calls = [(segment, git_call(segment)) for segment in parsed.segments]
+    breaches = [(segment, call, main_checkout_breach(call)) for segment, call in calls
+                if call and not PUSH_SUBCOMMAND.fullmatch(call.subcommand)]
+    return [MainCheckoutCall(segment, call, breach) for segment, call, breach in breaches
+            if breach and (call.unresolved or any(in_main_checkout(repo, budget) for repo in call.repos))]
 
 
-def linked_worktree_breach(call):
-    """linked worktree 只放行動目前分支與唯讀的子命令；其餘（fast-import、filter-branch、notes、未知子命令與 alias…）
-    都可能改到主 repo 共用的 ref。"""
-    sub, args = call.subcommand, call.args
-    given = operands(args)
-    shorts = [arg for arg in args if re.fullmatch(r"-[A-Za-z0-9]+", arg)]
-    allowed = sub in LINKED_WORKTREE_ALLOWED and not moves_refs(call) and \
-        not (sub in ("checkout", "switch") and (has_flag(args, ("--force",)) or any("f" in a for a in shorts))) and \
-        not (sub == "stash" and given[:1] not in (["list"], ["show"])) and \
-        not (sub == "worktree" and (given[:1] not in (["list"], ["add"], ["remove"], ["prune"]) or
-                                    (given[:1] == ["add"] and not any("b" in a for a in shorts))))
-    return None if allowed else Breach.REF_MOVE
+def moves_branch(call):
+    args = call.args
+    return call.subcommand == "branch" and (has_flag(args, BRANCH_MOVES) or
+                                            any(BRANCH_MOVE_SHORT.fullmatch(arg) for arg in args))
 
 
-def only_directory_option(segment):
-    """原始 token 白名單：git 與 merge 之間只能沒有選項，或恰好一個 `-C <tok>`。"""
-    words = segment.words
-    global_options = words[1:words.index("merge")] if "merge" in words else None
-    return global_options == [] or (global_options is not None and len(global_options) == 2 and global_options[0] == "-C")
+def main_checkout_breach(call):
+    if call.subcommand == "merge":
+        return Breach.MERGE_SHAPE
+    if call.subcommand not in MAIN_CHECKOUT_ALLOWED:
+        return Breach.SUBCOMMAND
+    return Breach.REF_MOVE if moves_branch(call) else None
 
 
-def main_checkout_denial(parsed, violation, sole_merge, budget):
-    call = violation.call
-    if call.unresolved:
-        reason = [UNRESOLVED_REPO_HEADLINE.format(call.subcommand, violation.breach.value), REWRITE_LITERALLY]
-    else:
-        reason = [MAIN_CHECKOUT_HEADLINE.format(CLAUDE_HOME, call.subcommand, violation.breach.value),
-                  *handoff(parsed, violation.segment)]
-    if call.subcommand != "merge":
-        return Denial(deny_reason(*reason), False)
-    verdict = merge_verdict_of(lambda: merge_request(single_repo(call), call.args),
-                               MergeVerdict(Evidence.UNDECIDED, "非單純形式的 merge，未查 verify-run 紀錄"), budget)
-    approvable = verdict.status is Evidence.COMPLETE and sole_merge is not None and violation.segment is sole_merge and \
-        only_directory_option(violation.segment)
-    return Denial(deny_reason(*reason, f"合併閘門：{verdict.status.value}（{verdict.detail}）"), approvable)
+def breach_denial(parsed, found):
+    sub, breach = found.call.subcommand, found.breach.value
+    if found.call.unresolved:
+        return Denial(deny_reason(UNRESOLVED_REPO_HEADLINE.format(sub, breach), REWRITE_LITERALLY), False)
+    return Denial(deny_reason(MAIN_CHECKOUT_HEADLINE.format(CLAUDE_HOME, sub, breach),
+                              *handoff(parsed, found.segment)), False)
+
+
+class FfMerge(NamedTuple):
+    repo: str
+    ref: str
+
+
+def ff_merge_shape(found, cmd):
+    shape = single_git_c(cmd, "merge")
+    if not shape or shape.after_cd or len(shape.args) != 2 or shape.args[0] != "--ff-only":
+        return None
+    ref, repo = shape.args[1], single_repo(found.call)
+    if ref.startswith("-") or not MERGE_REF_RE.fullmatch(ref) or not repo or not same_location(repo, CLAUDE_HOME):
+        return None
+    return FfMerge(repo, ref)
+
+
+def first_line(text):
+    line, newline, _ = text.partition("\n")
+    return one_line(line) + ("…" if newline else "")
+
+
+def branch_commit(merge, budget):
+    if OBJECT_ID.fullmatch(merge.ref):
+        raise NotMergeable(MAIN_MERGE_NOT_BRANCH.format(merge.ref, FULL_OBJECT_ID))
+    full_ref = git_exit(merge.repo, ["rev-parse", "--symbolic-full-name", merge.ref], budget, {0: True})[1]
+    if not MERGEABLE_REF.fullmatch(full_ref):
+        raise NotMergeable(MAIN_MERGE_NOT_BRANCH.format(merge.ref, RESOLVED_AS.format(first_line(full_ref))))
+    _, out = git_exit(merge.repo, ["rev-parse", f"{merge.ref}^{{commit}}", f"{full_ref}^{{commit}}"], budget, {0: True})
+    commits = out.split("\n")
+    if len(commits) != 2 or commits[0] != commits[1]:
+        raise NotMergeable(MAIN_MERGE_DIVERGES.format(merge.ref, full_ref))
+    return commits[0]
+
+
+def touches_protected(repo, commit, budget):
+    _, out = git_exit(repo, ["diff-tree", "-r", "--name-only", "-z", "--no-renames", "HEAD", commit], budget, {0: True})
+    protected = [name.casefold() for name in PROTECTED_NAMES]
+    return any(path.casefold() == name or path.casefold().startswith(name + "/")
+               for path in out.split("\0") for name in protected)
+
+
+def ff_merge_denials(parsed, found, merge, merge_decision, budget):
+    headline = functools.partial(MAIN_MERGE_HEADLINE.format, CLAUDE_HOME)
+    mike = handoff(parsed, found.segment)
+    if merge_decision:
+        next_step = [VERIFY_FIRST] if merge_decision.decision == "deny" else mike
+        return [Denial(deny_reason(headline("合併閘門未通過"), *next_step, merge_decision.reason), False)]
+    try:
+        touches = touches_protected(merge.repo, branch_commit(merge, budget), budget)
+    except NotMergeable as exc:
+        return [Denial(deny_reason(headline(str(exc)), *mike), False)]
+    except Exception as exc:
+        return [Denial(deny_reason(headline(f"判不出是否改到受保護檔（{error_summary(exc)}）"), *mike), False)]
+    return [Denial(deny_reason(headline(MAIN_MERGE_TOUCHES), *mike), True)] if touches else []
+
+
+def main_checkout_denials(parsed, merge_decision, budget):
+    denials = []
+    for found in main_checkout_calls(parsed, budget):
+        merge = ff_merge_shape(found, parsed.cmd) if found.breach is Breach.MERGE_SHAPE else None
+        denials += ff_merge_denials(parsed, found, merge, merge_decision, budget) if merge else [breach_denial(parsed, found)]
+    return denials
 
 
 def option_value(args, short, long=None):
@@ -2552,7 +2721,7 @@ def target_kind(target, segment, parsed):
     if target.undetermined:
         return target.undetermined
     roots = protected_roots()
-    named = PROTECTED_COMPONENT.search(target.word) or GIT_CONFIG_TEXT.search(target.word)
+    named = PROTECTED_COMPONENT.search(target.word)
     for base in target_bases(target, segment):
         path = resolve_word(target.word, base)
         if path is None and unresolvable(target.word, base):
@@ -2589,7 +2758,7 @@ def in_transcripts(cwd):
 
 
 def mentions_protected(text, cwd):
-    return bool(PROTECTED_TEXT.search(text) or GIT_CONFIG_TEXT.search(text)) or (bool(cwd) and (
+    return bool(PROTECTED_TEXT.search(text)) or (bool(cwd) and (
         bool(protected_kind(os.path.join(cwd, "x"))) or (is_claude_home(cwd) and bool(PROTECTED_RELATIVE.search(text)))))
 
 
@@ -2877,7 +3046,7 @@ def too_long_keyword(cmd, cwd):
     if has_git and "push" in cmd:
         return "git push"
     if cwd and textually_under(cwd, CLAUDE_HOME) and (has_git or PROTECTED_RELATIVE.search(cmd)):
-        return "主 checkout 內的 git 或受保護路徑"
+        return "~/.claude 內的 git 或受保護路徑"
     found = TOO_LONG_KEYWORDS.search(cmd)
     return found.group(0) if found else None
 
@@ -2886,14 +3055,12 @@ def hit_denial(parsed, hit, approvable):
     return Denial(deny_reason(hit.headline, *handoff(parsed, hit.segment)), approvable)
 
 
-def gate_denials(parsed, readonly, violations, sole_merge, budget):
+def gate_denials(parsed, readonly, push, main_denials):
     hit = waive_hit(parsed)
-    denials = [hit_denial(parsed, hit, True)] if hit else []
-    denials += [main_checkout_denial(parsed, violation, sole_merge, budget) for violation in violations]
-    if executes_push(parsed):
-        verdict = push_gate(parsed, budget)
-        reason = deny_reason(PUSH_HEADLINE.format(verdict.status.value), verdict.next_step, *verdict.lines)
-        denials.append(Denial(reason, verdict.approvable))
+    denials = ([hit_denial(parsed, hit, True)] if hit else []) + main_denials
+    if push:
+        reason = deny_reason(push.headline.format(push.status.value), push.next_step, *push.lines)
+        denials.append(Denial(reason, push.approvable))
     if any(OPAQUE_GIT.search(text) for text in parsed.opaque):
         denials.append(Denial(deny_reason(OPAQUE_GIT_DENIAL, MIKE_REVIEW), False))
     hazard = git_hazard_hit(parsed)
@@ -2909,14 +3076,6 @@ def gate_denials(parsed, readonly, violations, sole_merge, budget):
     denials += [Denial(deny_reason(transcript.headline, TRANSCRIPT_NEXT_STEP), False)] if transcript else []
     denials += [hit_denial(parsed, migration, True)] if migration else []
     return denials
-
-
-def sole_merge_segment(parsed):
-    return parsed.top[-1] if leading_cd_then(parsed, "merge") else None
-
-
-def main_checkout_judged(sole_merge, violations):
-    return sole_merge is not None and any(violation.segment is sole_merge for violation in violations)
 
 
 def code_may_write(parsed):
@@ -3005,11 +3164,11 @@ def main():
     if blocked:
         decide("deny", blocked)
     readonly = simple_readonly(cmd)
-    sole_merge = sole_merge_segment(parsed) if parsed else None
-    violations = main_checkout_violations(parsed, budget) if parsed else []
-    denials = gate_denials(parsed, readonly, violations, sole_merge, budget) if parsed else []
-    judged = main_checkout_judged(sole_merge, violations)
-    merge_decision = merge_gate(parsed, budget) if parsed and not judged else None
+    pushing = bool(parsed) and executes_push(parsed)
+    push = push_gate(parsed, budget) if pushing else None
+    merge_decision = merge_gate(parsed, budget) if parsed else None
+    main_denials = main_checkout_denials(parsed, merge_decision, budget) if parsed else []
+    denials = gate_denials(parsed, readonly, push, main_denials) if parsed else []
     if denials:
         if merge_decision and merge_decision.decision == "deny":
             denials.append(Denial(merge_decision.reason, False))
@@ -3023,7 +3182,8 @@ def main():
 
     if merge_decision:
         decide(*merge_decision)
-    if not too_long and (re.search(GIT_WORD + r"\s+push\b", cmd) or re.search(PUSH_RE, cmd)):
+    push_cleared = pushing and push is None
+    if not too_long and not push_cleared and (re.search(GIT_WORD + r"\s+push\b", cmd) or re.search(PUSH_RE, cmd)):
         decide("ask", PUSH_MENTION_ASK)
 
     # 強制詢問：git reset --hard（丟棄工作區與 index）

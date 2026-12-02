@@ -19,9 +19,9 @@ PUSH_PLAN = os.path.join(ROOT, "bin", "push-plan")
 PUSH = "git pu" + "sh"
 FORCE = "-" + "f"
 GUARD_DIR = os.path.dirname(GUARD)
-COMPLETE = "Push 閘門：git push 一律由 Mike 執行（證據齊）"
-MISSING = "Push 閘門：git push 一律由 Mike 執行（證據缺）"
-UNDECIDED = "Push 閘門：git push 一律由 Mike 執行（無法判定）"
+COMPLETE = "Push 閘門：正式分支或判不出目的端的 push 由 Mike 執行或問卷核准（證據齊）"
+MISSING = "Push 閘門：正式分支或判不出目的端的 push 由 Mike 執行或問卷核准（證據缺）"
+UNDECIDED = "Push 閘門：正式分支或判不出目的端的 push 由 Mike 執行或問卷核准（無法判定）"
 MENTION = "push 閘門無法判定，請人工確認證據"
 MVP_NOTE = "push 閘門已略過：stage: mvp"
 

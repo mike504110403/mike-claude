@@ -1,0 +1,4 @@
+{"branch_patterns": ["prod", "m5-prod", "*-prod", "production"],
+ "remotes": {"git.dnspod8.com/kabo/lottory/drawing-center/api": ["main"],
+             "git.dnspod8.com/kabo/lottory/drawing-center/backend": ["main"],
+             "github.com/mike504110403/wedding": ["*"]}}

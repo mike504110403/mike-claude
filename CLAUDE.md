@@ -59,7 +59,7 @@
 | 條目 | 硬規則 |
 | --- | --- |
 | 截圖不進主 session | 截圖一律存檔，**大腦不 Read 圖片**，判讀交 subagent；Mike 點名要親看 → `sips -Z 800` 縮圖後才 Read |
-| Bash 合併呼叫 | 同一目的的連續 shell 動作併成一次呼叫。**邊界**：hook 守備動作（刪除、`reset --hard`、nginx）一律單獨呼叫、保持直接形式；push、migration、`gate-evidence waive` 由 Mike `!` 執行，或大腦跑後依「Hooks 全程防護」的問卷核准放行（被擋 → 問卷 → 原樣重跑），不另包進其他 Bash |
+| Bash 合併呼叫 | 同一目的的連續 shell 動作併成一次呼叫。**邊界**：hook 守備動作（刪除、`reset --hard`、nginx）一律單獨呼叫、保持直接形式；正式分支 push、migration、`gate-evidence waive` 由 Mike `!` 執行，或大腦跑後依「Hooks 全程防護」的問卷核准放行（被擋 → 問卷 → 原樣重跑）；push 一律不另包進其他 Bash |
 | 階段轉換點自主收斂 | 波次或驗收收工時大腦主動判斷（限 Mike 未明示）：無未竟事項 → 只提示切新 session、不落檔；有 → 落 /wip 再提示。判準唯一依據 /wip「自主收斂觸發」。新 session 比 compact 乾淨 |
 | PDF 不直開 | 原生 Read 會把每頁轉圖片——一律 `~/.claude/bin/pdf2md` 落磁碟再讀片段（/pdf） |
 | 重複讀檔 | 同 session 同路徑**第二次 Read 一律改 `sed -n` 片段**，例外只有該檔期間被改過（`git status`／mtime 為準）。不確定大小先 `wc -c`；>50KB 且必須通讀才交 subagent。「大腦直讀」一律片段形式；有 graft 圖先查圖 |
@@ -89,7 +89,7 @@
 ### Commit / Push 紀律
 
 - 驗收／review 通過後 commit，然後**停下**；push 走 /push。一個 /feature 落 dev 恆一顆 commit（規則在 /feature-flow 階段四）。
-- **push 一律由 Mike `!` 或問卷核准執行**（hook 對所有 `git push` deny）。Mike 說「推」→ 大腦親跑 `gate-evidence check` 與 `push-plan check`，兩者通過才跑 push-plan 快照的 `git -C <主checkout> push <remote> <hash>:<分支>` → 被 deny 後依 reason 附的核准題目問卷，Mike 選放行後原樣重跑（或貼給 Mike `!` 執行）→ 大腦 `git ls-remote` 比對 hash。缺證據不推。`dev` 推 remote 前務必問；feature 分支不推。
+- **只有正式分支要問 Mike**（`hooks/prod_targets.json`：`prod`、`m5-prod`、`*-prod`、`production`，push URL 屬於開獎中心 api／backend 的 `main`、婚禮網站 repo 任何分支，比 push URL 的 repo path、不看 host 與本地目錄名）。Mike 說「推」→ 非正式分支：大腦只跑 `gate-evidence check`，通過就跑 `git -C <主checkout> push <remote> <hash>:<分支>`，證據齊直接放行；正式分支：大腦跑 `gate-evidence check` 加 `push-plan check`，通過才跑快照的 hash 指令，被 deny 後依 reason 附的核准題目問卷，Mike 選放行後原樣重跑（或貼給 Mike `!` 執行）→ 大腦 `git ls-remote` 比對 hash。缺證據不推；feature 分支不推。
 
 ### API collection
 
@@ -102,13 +102,13 @@
 - deny reason 第二行是下一步：可複製的 `請 Mike 在輸入框執行：! <指令>`（多段指令只附違規那一段：它前面的前提段落——`cd`、`export`／`source`／`set -a`／賦值、build 等——由大腦併進交給 Mike 的那條指令，環境類一定要併，大腦先跑帶不進 Mike 的 shell；後面的段落等 Mike 跑完並確認成功後，再依原順序由大腦逐段跑；heredoc、超長、切不開不附），或 `請大腦先…`。Mike 以 `!` 執行的指令不經 hook，內容由大腦把關。
 - 硬擋（不可核准）：`rm -rf`、force push、`git add .`、`git branch -D`、`git clean -f`、`git stash` 變更、裸 `npx`。**包一層（npm script、make、sh）hook 看不進**——間接執行前先讀 script。刪除用精確路徑、加檔逐一指定。
 - deny 後只能 Mike `!`、或在條件成立時問卷核准：
-  - `git push`：先過 /push 的 `gate-evidence check` 與 `push-plan check`；證據齊且快照一致才可核准。
+  - `git push` 到正式分支，或不是 `[cd X && ]git -C <絕對路徑> push <remote> <src>:<分支>` 單段形狀（含裸 push、無冒號、多 refspec、帶選項、前後有其他段）：先過 /push 的 `gate-evidence check` 與 `push-plan check`；證據齊且快照一致才可核准。非正式分支的單段形狀：證據齊不擋，證據缺 deny 不可核准（先補證據）。
   - DB migration 執行、`gate-evidence waive`：可核准；migration 核准不綁定檔案內容，問之前先貼檔名與內容摘要。
-  - 主 checkout `~/.claude` 白名單外的 git：只有單獨一段 `git [-C <主checkout>] merge <branch>` 且 verify-run 證據齊可核准，其餘（reset、checkout、rebase、pull、tag、alias 等）只能 Mike `!`。
-  - 寫入 `~/.claude` 的 `hooks/`、`bin/`、`settings.json`、`settings.local.json`、`evidence/`、`state/`、`checks/`、`.git/hooks/`、`.git/config`、`.git/HEAD`、`.git/refs/`、`.git/packed-refs` 與全域 git 設定：Edit／Write 可核准；Bash 寫入不可核准 → 新內容寫 scratchpad、貼 diff，Mike `! cp`。
+  - 寫入 `~/.claude` 的 `state/`、`bin/install-guards`、`settings.json`、`settings.local.json`：Edit／Write 可核准；Bash 寫入不可核准 → 新內容寫 scratchpad、貼 diff，Mike `! cp`。`hooks/`、`bin/` 其他檔、`checks/`、`evidence/`、`.git/`、全域 git 設定不擋。
   - ssh 已登記 VM：不帶任何 `-` 選項、合文法白名單才可核准；經 ssh 轉交的 migration 不可核准。
-  - 其他 repo 合併到受保護分支缺 verify-run 紀錄 → 先在 feature worktree 補 `verify-run --record`。
-  - 不可核准：非白名單鍵的 git `-c`／`git config` 寫入、`--config-env`、`GIT_CONFIG_*`／`HOME`／`XDG_CONFIG_HOME` 賦值、`GIT_EDITOR`／`GIT_SSH_COMMAND`／`PAGER` 等會執行字串的賦值（值為空、`true`、`:`、`cat` 除外；`~/.claude` 主 checkout 內任何 `-c` 與這類賦值一律擋）、超長指令、目標 repo 判不出（改用絕對路徑重寫）。
+  - `~/.claude` 主 checkout 的 git 只允許白名單（status／log／diff 等唯讀類加 commit／add／branch -d／worktree／fetch）、`merge --ff-only <分支>`（改到受保護檔需核准）與 push；其他由 Mike `!`。
+  - 任何 repo（含 `~/.claude`）合併到受保護分支缺 verify-run 紀錄 → deny 不可核准，先在 feature worktree 補 `verify-run --record`；證據齊直接放行。
+  - 不可核准：非白名單鍵的 git `-c`／`git config` 寫入、`--config-env`、`GIT_CONFIG_*`／`HOME`／`XDG_CONFIG_HOME` 賦值、`GIT_EDITOR`／`GIT_SSH_COMMAND`／`PAGER` 等會執行字串的賦值（值為空、`true`、`:`、`cat` 除外）、超長指令、寫入目標判不出（改用絕對路徑重寫）。
 - **問卷核准**（Mike 用手機打不了 `!` 時）：照 reason 附的題目用 AskUserQuestion **原封不動**問——一題、單選、header `核准`，選項 `放行`（description `執行上列動作`）與 `不放行`（description `不執行`），不帶 preview 等額外欄位；Mike 選放行後 10 分鐘內**原樣重跑同一個工具呼叫**（整個 tool_input 含 `description`／`timeout`／`run_in_background`，與 cwd 一字不差）。多支守衛各附題目就逐一問、全放行才重跑；任一支沒附題目＝不可核准，只能 Mike `!`。核准只認 Mike 親手在主 session 作答，大腦不得經 subagent、cmux-cua、pty 或寫對話紀錄代答。可核准的 Bash 只能是可選 `cd <tok> && ` 加一段簡單指令（不含引號、`$`、管線、重導向、`;` 等）。
 - 遠端：DB 客戶端連非本機主機一律硬擋（唯讀查詢走 `cmux db query`），scp／rsync／sftp 不可核准。
 - 對話紀錄（`~/.claude/projects` 下的 `.jsonl`）不可寫；memory 的 `.md` 照常可寫。

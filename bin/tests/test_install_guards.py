@@ -25,7 +25,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 WORKTREE = os.path.dirname(os.path.dirname(HERE))
 INSTALLER = os.path.join(WORKTREE, "bin", "install-guards")
 GUARD_FILES = ("hooks/bash_guard.py", "hooks/file_guard.py", "hooks/remote_access_guard.py", "hooks/reviewer_gate.py",
-               "hooks/approval.py", "hooks/push_command.py", "bin/gate-evidence", "bin/push-plan", "bin/verify-run")
+               "hooks/approval.py", "hooks/push_command.py", "hooks/prod_targets.json", "bin/gate-evidence", "bin/push-plan",
+               "bin/verify-run")
 HOOK_PYTHON = "/Library/Developer/CommandLineTools/usr/bin/python3"
 SUDO = "/usr/bin/sudo"
 TERMINAL_PROMPT = "請 Mike 在終端機（cmux 另開 terminal pane 或 Terminal.app）執行："
@@ -37,9 +38,10 @@ EXPECTED_HOOKS = [("Bash|Monitor", "bash_guard.py", 10), ("Bash|Monitor", "remot
 INSTALL_BINARIES = {"/bin/mkdir", "/bin/rm", "/bin/cp", "/bin/ln"}
 ROLLBACK_BINARIES = {"/bin/rm", "/bin/cp", "/bin/ln"}
 BARE_SUDO_RE = re.compile(r"(?<![/\w])sudo\b")
-DENY_COMMAND = "git -C ~/.claude checkout main"
+DENY_COMMAND = "git push --force /nonexistent/x HEAD:probe"
+DENY_REASON = "硬擋：force push"
 DENY_PAYLOAD = {"tool_input": {"command": DENY_COMMAND}, "cwd": "/tmp"}
-MONITOR_PAYLOAD = {"tool_name": "Monitor", "tool_input": {"command": "git -C ~/.claude count-objects -v"}}
+MONITOR_PAYLOAD = {"tool_name": "Monitor", "tool_input": {"command": DENY_COMMAND}}
 FLAGS_PROBE = "import sys\nprint(sys.flags.isolated, sys.flags.no_site, sys.flags.dont_write_bytecode)\n"
 UNQUOTABLE = ('"', "$", "`", "\\", "!", "\n",
               *map(chr, (0x202E, 0x200B, 0x2066, 0x2060, 0xFEFF, 0x00AD, 0x2028)))
@@ -198,6 +200,14 @@ def decision(proc):
         return None
 
 
+def force_push_denied(proc):
+    try:
+        spec = json.loads(proc.stdout)["hookSpecificOutput"]
+    except (ValueError, KeyError, TypeError):
+        return False
+    return spec.get("permissionDecision") == "deny" and DENY_REASON in spec.get("permissionDecisionReason", "")
+
+
 def mode(path):
     return stat.S_IMODE(os.lstat(path).st_mode)
 
@@ -266,9 +276,9 @@ def check_drop_in(box):
 def check_installed_guard(box):
     command = box.hook_command("bash_guard.py")
     proc = run_hook(command, DENY_PAYLOAD)
-    check(decision(proc) == "deny", f"drop-in 原樣 command 經 /bin/sh -c 執行已安裝的 bash_guard → deny（got {proc.stdout[:120]!r} {proc.stderr[-300:]!r}）")
+    check(force_push_denied(proc), f"drop-in 原樣 command 經 /bin/sh -c 執行已安裝的 bash_guard → force push 硬擋（got {proc.stdout[:120]!r} {proc.stderr[-300:]!r}）")
     proc = run_hook(command, MONITOR_PAYLOAD)
-    check(decision(proc) == "deny", f"Monitor 形 payload 餵已安裝的 bash_guard → deny（got {proc.stdout[:120]!r}）")
+    check(force_push_denied(proc), f"Monitor 形 payload 餵已安裝的 bash_guard → force push 硬擋（got {proc.stdout[:120]!r}）")
 
     interpreter, flags = interpreter_and_flags(command)
     probe = os.path.join(box.root, "flags_probe.py")

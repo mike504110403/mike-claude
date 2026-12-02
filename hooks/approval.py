@@ -24,7 +24,7 @@ HUMAN_ENTRYPOINT = "cli"
 HUMAN_DECISION_SOURCE = "user_temporary"
 TOOL_USE_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 SIMPLE_WORD = r"[A-Za-z0-9_./:@=+,~-]+"
-SIMPLE_COMMAND = re.compile(rf"(?:cd {SIMPLE_WORD} && )?(?P<words>(?!env(?: |$))(?![^ ]*=){SIMPLE_WORD}(?: {SIMPLE_WORD})*)")
+SIMPLE_COMMAND = re.compile(rf"(?P<cd>cd {SIMPLE_WORD} && )?(?P<words>(?!env(?: |$))(?![^ ]*=){SIMPLE_WORD}(?: {SIMPLE_WORD})*)")
 
 
 class Denial(NamedTuple):

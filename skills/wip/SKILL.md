@@ -37,9 +37,9 @@ description: 收斂現在進行中的工程（收回所有工人、盤點落地�
 
 ## 收斂模式（收工人 → 盤點 → 落檔）
 
-1. **盤點工人**：具名 teammate（implementer）讀 `~/.claude/teams/session-<id>/config.json` 的 `members[]`（含每個工人的完整 prompt，可直接當 brief 摘要引用；**TaskList 看不到具名工人**）；subagent（reviewer／scout 等）用 TaskList 盤。
-2. **抓最後進度**：teammate 逐一 SendMessage 要目前進度（TaskOutput 對具名工人無效）；subagent 用 TaskOutput；有報告落檔的直接讀檔。
-3. **收回工人**：teammate 逐一 TaskStop（吃工人名字）；跑中的 subagent TaskStop 帶 id（讀報型角色沒有落地物，直接停即可）。全部收完才進下一步。
+1. **盤點工人**：具名 teammate（若有）讀 `~/.claude/teams/session-<id>/config.json` 的 `members[]`（含每個工人的完整 prompt，可直接當 brief 摘要引用；**TaskList 看不到具名工人**）；subagent（implementer／reviewer／scout 等）用 TaskList 盤。
+2. **抓最後進度**：teammate 與 subagent 都用 SendMessage 要目前進度（**不用 TaskOutput**：對具名工人無效，對 subagent 會把整段 transcript 倒進大腦 context）；有報告落檔的直接讀檔；沒回應不空等，直接進第 3 步，落地狀態以第 4 步實查為準。
+3. **收回工人**：teammate 逐一 TaskStop（吃工人名字）；跑中的 subagent TaskStop 帶 id（implementer 的落地物由第 4 步盤，讀報型角色沒有落地物）。全部收完才進下一步。
 4. **盤點落地狀態**（每個工人的 worktree / 分支逐一查，不信工人回報）：
    - `git -C <worktree路徑> log --oneline -5`：有 commit 的記下 hash。
    - `git -C <worktree路徑> status --porcelain`：有未 commit 改動 → 在該 worktree 逐檔 `git add <明確路徑>` 後 `git commit -m "WIP: <說明>"` 落成 WIP commit（禁止 `git add .`）；改動意圖不明無法下 commit message 就原樣保留，在 wip.md 記「有未 commit 改動，原樣保留」。

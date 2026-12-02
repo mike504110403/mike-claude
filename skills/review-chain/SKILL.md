@@ -79,4 +79,4 @@ reviewer 通過且改動已 commit 後，大腦親跑（證據綁檔案內容，
 - **重審與複確認一律 SendMessage 原 reviewer 續聊**（帶該 subagent 的 agent id；context 已熱、免全量重讀 repo）；原 reviewer 續聊失敗才開新 agent。
 - **重跑範圍按嚴重度分層**：修的含 **MAJOR/BLOCKER** → 修完重跑**整條觸發鏈**（修復輪是新錯高發區）；修的**只有 MINOR** → 只重跑打回的那隻確認修復。修的項目只有註解類（刪除／減量／改寫註解，未動邏輯）時，視同 MINOR 層級：只重跑 code-reviewer、不觸發整鏈重跑、不需 Mike 差異重測。
 - **Mike 手測的差異重測**：修復含 MAJOR/BLOCKER 且碰前端檔 → 給 Mike「只需重測這幾條路徑」的差異清單＋該 fix 的 `git diff --stat`（檔名讓 Mike 可自行覆核大腦的判斷）；只修 MINOR、只修註解類（見上條）或純後端修復 → 不回頭找 Mike，沿用原手測結果。
-- reviewer 全數通過 → 該 implementer **TaskStop** 收掉（派工 lane；reviewer 是 subagent，做完自行結束不需收）；記退件依全域迴饋迴路。
+- reviewer 全數通過 → subagent implementer 做完已自行結束、不需收；具名 teammate 才 **TaskStop** 收掉（reviewer 是 subagent，同樣不需收）；記退件依全域迴饋迴路。

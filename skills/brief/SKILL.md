@@ -49,7 +49,7 @@ description: 大腦拆任務派工前，用這個模板寫每份自足 brief。�
 - 模組介面設計 → 參考 /codebase-design（deep module）
 - Vue 專案任務 → 紀律遵循 /vue-dev（script setup + TS、只用 Pinia、走既有 axios 封裝、跟隨專案 CLAUDE.md），驗收標準必含 `vue-tsc --noEmit`（或內含它的 build）實際輸出
   以下常備紀律**依改動面選抄**（後端-only brief 不抄前端條款，抄了是噪音）：
-- 【每份 brief 都抄】範圍外既有問題一律不處理：任務途中發現的既有 bug、壞味道、lint 錯誤、過期依賴…只要不在本 brief 範圍內，一律不修、不順手重構，記下來放進回報的「順路發現」清單即可。例外：該問題直接擋住驗收標準達成——此時停下用 SendMessage 回報，等指示，不得自行擴大範圍；另有下方「寫法紀律」條列的情況。
+- 【每份 brief 都抄】範圍外既有問題一律不處理：任務途中發現的既有 bug、壞味道、lint 錯誤、過期依賴…只要不在本 brief 範圍內，一律不修、不順手重構，記下來放進回報的「順路發現」清單即可。例外：該問題直接擋住驗收標準達成——此時停下回報（有 SendMessage 工具就用它送，沒有就以最終回覆結束本回合），等指示，不得自行擴大範圍；另有下方「寫法紀律」條列的情況。
 - 【每份 brief 都抄】寫法紀律：新增或改動的碼預設不寫註解，只允許說明程式碼無法表達的外部事實，需要註解才懂就改設計；不沿用周邊的壞慣例（時序 hack、靠註解說明的 workaround、重複判定）；本次 diff 改到的函式或 hunk 內、只是複述程式碼的既有註解移除或減量（這是「範圍外不碰／不順手重構」的明文例外，Spec 軸視為已授權），範圍外不動；本次新碼必須呼叫或擴充的範圍外碼是壞慣例 → 停下回報。完整版見 `~/.claude/agents/implementer.md`「寫法」。
 - 【每份 brief 都抄，context 預算】**讀檔與輸出的 context 紀律**（全域 CLAUDE.md〈Context 預算紀律〉的工人版）：讀檔一律 `sed -n '<起>,<迄>p'` 片段、不整檔 Read（不知道位置先 `grep -n` 定位；<200 行的小檔可整檔 Read 一次）；同一路徑第二次讀只讀片段。測試／typecheck／build 一律**全文落檔、只貼過濾行**，Go 一律帶 `-v`（SKIP 只在 `-v` 下印出）：`LOG=$(mktemp); go test -v ./... > "$LOG" 2>&1; echo "exit=$?"; grep -E '(--- (FAIL|SKIP)|^FAIL|^ok |^PASS|^\?|^panic:|^fatal error:|^WARNING: DATA RACE|^#|^go: |^go\.mod:|no tests to run|\.go:[0-9]+:)' "$LOG"`（保留失敗／SKIP／位置行、編譯錯誤、`[no test files]`／`[no tests to run]`、fatal 與 race 標頭、總結行；其他棧照同原則只留錯誤／位置／略過／總結行，尚無成文細則、自訂後貼 pattern）。回報附過濾輸出、exit 值與 `$LOG` 路徑，全文不貼回報也不進 commit；過濾輸出出現 SKIP／no test files／no tests to run 時，依 VERIFICATION-TRAPS「SKIP 也是綠」判斷該保證是否真的被驗到並在回報明寫。
 - 【改動面含前端／任務含 UI 使用者操作才抄】非同步失敗路徑一律要處理：任何 await 使用者操作（存檔/登入/刪除）失敗時，UI 必須解除 loading 並浮出錯誤，不得 fire-and-forget、不得讓例外流成 uncaught async error；每條破壞性/寫入操作至少配一條失敗路徑測試。
@@ -59,7 +59,7 @@ description: 大腦拆任務派工前，用這個模板寫每份自足 brief。�
 ## 禁止事項
 
 <此任務明確不做的事：不碰的檔案、不升級依賴、不順手重構、不 push …
-＋【每份 brief 都抄】**不自行啟動／重啟／停止任何服務或 infra**（docker、dev server、DB、Redis）：工作環境欄寫的前提若不成立（容器沒跑、埠被佔、服務不在），立刻 SendMessage 回報並停等，不得自行修復環境後事後補記
+＋【每份 brief 都抄】**不自行啟動／重啟／停止任何服務或 infra**（docker、dev server、DB、Redis）：工作環境欄寫的前提若不成立（容器沒跑、埠被佔、服務不在），立刻停下回報（有 SendMessage 工具就用它送，沒有就以最終回覆結束本回合），不得自行修復環境後事後補記
 ＋ 內聯 `~/.claude/ledgers/<repo>.md` 中與本範圍相關的既有雷（工人在 worktree 看不到 ledger，必須抄進來；碰到清單上的雷＝繞過不處理，清單外的新雷＝只在順路發現清單登記一行）>
 
 ## 回報格式
@@ -69,9 +69,9 @@ done 時必附，缺一視同未完成：
 1. commit hash + `git diff --stat`
 2. 測試 / typecheck **實際執行輸出**（不是「已通過」三個字；依紀律欄常備條款貼過濾行＋exit 值＋`$LOG` 路徑即算實際輸出）
 3. 驗收標準逐條對照：達成 / 未達成 / 部分達成＋原因
-4. **規則張力與偏離清單**：brief 規定與實際需求衝突、或你偏離 brief 字面的每一處，寫明張力是什麼、你怎麼解、為什麼（**無則明寫「無」**）。發現張力當下就該 SendMessage 回報，不准自行解掉再事後補記。
+4. **規則張力與偏離清單**：brief 規定與實際需求衝突、或你偏離 brief 字面的每一處，寫明張力是什麼、你怎麼解、為什麼（**無則明寫「無」**）。發現張力當下就該停下回報（有 SendMessage 工具就用它送，沒有就以最終回覆結束本回合），不准自行解掉再事後補記。
 5. **順路發現清單**：範圍外既有問題逐條列出，只列不修（**無則明寫「無」**）。
-6. 完成時**必須送出完整報告**：teammate（implementer）用 SendMessage 主動送，idle 通知不算回報，未獲回應就重送並標明重送；subagent 角色以**最終回覆**為報告（不用 SendMessage）。
+6. 完成時**必須送出完整報告**：有 SendMessage 工具（具名 teammate）就用它主動送，idle 通知不算回報，未獲回應就重送並標明重送；沒有（subagent，含預設派法的 implementer）就以**最終回覆**為報告。
 ```
 
 ## 給大腦

@@ -56,9 +56,17 @@ deny 類別（排在既有 ask 之前；寫入與 migration 兩類在單純唯�
    filter、clone／init --template，與 GIT_EXEC_ENV（任何段）、PAGER／EDITOR／VISUAL（git 段）的賦值或 export（值恰為
    空字串、true、:、cat 除外）→ GIT_EXEC_DENIAL；`git config` 寫入的鍵不在 SAFE_CONFIG_KEY（長選項依唯一前綴展開，認不得的
    當判不出）→ CONFIG_UNSAFE_KEY。
-4. push：git（含轉交）子命令是 push、`-c alias.*` 的值含 push、`git subtree push`、`gh repo create --push`、段首是
-   `$…`／反引號且接 push（切不開時字面同時含 git 與 push）→ 跑 push 閘門。只有一個 push、整條以 `&&` 串接、至多開頭
-   一個 cd、push 前沒有移動 HEAD 的 git 時才判得出目標（repo 取 GitCall），否則 deny、標無法判定。
+4. push：git（含轉交）子命令是 push、`git subtree push`、`gh repo create --push`、段首是 `$…`／反引號且接 push（切不開時
+   字面同時含 git 與 push）、send-pack、http-push、remote-*（含直接執行 `git-remote-*`）、for-each-repo、git alias、help.autocorrect →
+   跑 push 閘門。repo 內任何 git alias 一律當 push（不解析值、不可核准），要用 alias 請改寫成原指令。除 push 與
+   `gh repo create --push` 外一律判不出目的端，下一步請改用 `git -C <主checkout> push <remote> <hash>:<分支>` 或 Mike `!`。
+   子命令（casefold）不完全符合 `[a-z0-9][a-z0-9._-]*`（含 `$`、反引號、glob、zsh 括號分組等）→ 當 push。子命令（casefold）不在 GIT_BUILTINS（只收 Xcode git 2.50 與 CLT git 2.39 都列為
+   builtin 者）時：命令列 `-c alias.<子命令>=…` → 當 push；否則以 `git -C <repo>` 跑 ALIAS_LOOKUP（不限 scope，吃 include.path
+   與全域設定）讀一次：該名稱有 alias（不論 PATH 上有沒有同名外掛）→ 當 push；不是已安裝外掛（PATH 上有 `git-<子命令>`；
+   整條指令改寫 PATH 或 git 段經轉交指令包裝時不認）且 help.autocorrect 設成 AUTOCORRECT_OFF 以外的值 → 當 push；
+   repo 判不出、git 失敗或逾時 → 當 push。
+   只有一個 push、整條以 `&&` 串接、至多開頭一個 cd、push 前沒有移動 HEAD 的 git 時才判得出目標（repo 取 GitCall），
+   否則 deny、標無法判定。
    非正式路徑只認整條指令恰為 `[cd <tok> && ]git -C /<路徑> push <remote> <src>:<dst>`（/push 與 push-plan 印出的形狀，
    合 approval.simple_command 的文法），且 remote 是名稱、`remote.<remote>.url` 有設、`remote.<remote>.mirror` 沒設，
    dst 是單純分支名（不以 refs/、heads/、-、/ 開頭，不含 `..`、`//`，不是 HEAD）、不是同名 tag、casefold 後不 fnmatch
@@ -125,9 +133,12 @@ symlink 以外的間接（hard link、bind mount）、同一條指令先建 syml
 heredoc 解析變體（註解內的 `<<`、半引號分隔字）、`supabase db $CMD` 與 `s$(echo upa)base db push`、
 `echo push | xargs supabase db`、`docker exec`／`kubectl exec` 轉交、`python3 -m py_compile` 寫 `__pycache__`、
 shell 啟動檔或 snapshot 裡 export 的 CDPATH（指令字面看不到）、zsh `setopt autocd` 後以目錄名換目錄、inline 程式在工作
-目錄判不出時只看字面、repo 自身 local config 既有的 `!` alias；非正式 push 只比對本地同名 tag（遠端同名 tag 不看）；
+目錄判不出時只看字面、大小寫內建命令（`git STATUS`）在不裝 dashed 內建的 git 上可能走到 alias、同一條指令先寫 git 設定
+（alias、include、remote）或改變 includeIf 條件再執行、`git --bare <子命令>` 讀 cwd 的 config 而 hook 讀 `<cwd>/.git/config`、
+zsh glob 拼出的子命令在引號拼接、續行、巢狀 shell（zsh -c、eval、反引號、"$(…)"、<(…)、heredoc）或數字範圍（`p<->`）裡未被辨識；非正式 push
+只比對本地同名 tag（遠端同名 tag 不看）；
 外部 repo 的 core.worktree 指向 ~/.claude、checkout-index --prefix／merge-file／bundle create／apply --directory 寫任意路徑、
-send-pack 與非 `!` 的 repo alias 執行 push、gh repo sync／gh api 改遠端 ref；hook 判定後、執行前的 TOCTOU（背景改
+gh repo sync／gh api 改遠端 ref；hook 判定後、執行前的 TOCTOU（背景改
 .git/config 改變 push 目標、背景 fetch 改寫主 checkout merge 的 ref）。
 刻意構造的 shell 繞法不在防護範圍：守衛防手滑、提高門檻，不防對抗性 agent。代表例：HOME 改寫後的 `~`／cd、
 source／eval／`. /dev/stdin` 動態 cd、`$'…'` 寫入目標、動態組名的 CDPATH、換名或 symlink 的 git 執行檔、
@@ -142,6 +153,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -200,6 +212,8 @@ LOCAL_URL = re.compile(r"(?:file://)?(?P<path>/.*)", re.DOTALL)
 GIT_REPO_SUFFIXES = ("/.git", "", ".git/.git", ".git")
 PUSH_MENTION_ASK = "Push 閘門：指令字面提到 git push，但不是在執行它。\npush 閘門無法判定，請人工確認證據"
 NON_SIMPLE_PUSH = "非單純形式的 push，閘門未驗證據"
+INDIRECT_PUSH = "send-pack、http-push、remote-*、subtree push、git alias 或 help.autocorrect 可能執行的 push，閘門判不出目的端"
+REWRITE_AS_PUSH = "請改用 `git -C <主checkout> push <remote> <hash>:<分支>` 形狀，或 Mike `!`"
 SNAPSHOT_FIRST = "請大腦先執行：{}（盤點並回報 Mike 後再判定；Mike 不必執行）"
 REPORT_DIFF_FIRST = "請大腦先把差異回報 Mike，經同意後才重跑 push-plan snapshot；Mike 不必執行"
 EVIDENCE_FIRST = ("請大腦先補證據（依下列閘門說明跑 gate-evidence record，或親跑 ~/.claude/bin/gate-evidence check 確認）"
@@ -310,6 +324,28 @@ ABSOLUTE_LEAD = re.compile(r"[/~$`]")
 BRACE_DEPTH = {"{": 1, "}": -1}
 GIT_VALUE_OPTIONS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--attr-source"})
 PUSH_SUBCOMMAND = re.compile(r"\$?push(?:\$.*)?", re.DOTALL)
+PUSH_LIKE = frozenset({"push", "send-pack", "http-push", "for-each-repo"})
+GIT_BUILTINS = frozenset("""
+    add am annotate apply archive blame branch bugreport bundle cat-file check-attr check-ignore
+    check-mailmap check-ref-format checkout checkout--worker checkout-index cherry cherry-pick clean clone column commit
+    commit-graph commit-tree config count-objects credential credential-cache credential-cache--daemon credential-store
+    describe diagnose diff diff-files diff-index diff-tree difftool fast-export fast-import fetch fetch-pack
+    fmt-merge-msg for-each-ref for-each-repo format-patch fsck fsck-objects fsmonitor--daemon gc get-tar-commit-id grep
+    hash-object help hook index-pack init init-db interpret-trailers log ls-files ls-remote ls-tree mailinfo mailsplit
+    maintenance merge merge-base merge-file merge-index merge-ours merge-recursive merge-recursive-ours
+    merge-recursive-theirs merge-subtree merge-tree mktag mktree multi-pack-index mv name-rev notes pack-objects
+    pack-redundant pack-refs patch-id pickaxe prune prune-packed pull push range-diff read-tree rebase receive-pack
+    reflog remote remote-ext remote-fd repack replace rerere reset restore rev-list rev-parse revert rm
+    send-pack shortlog show show-branch show-index show-ref sparse-checkout stage stash status stripspace
+    submodule--helper switch symbolic-ref tag unpack-file unpack-objects update-index update-ref update-server-info
+    upload-archive upload-archive--writer upload-pack var verify-commit verify-pack verify-tag version whatchanged
+    worktree write-tree
+""".split())
+ALIAS_LOOKUP = ("config", "-z", "--get-regexp", r"^(alias\..*|help\.autocorrect)$")
+AUTOCORRECT_OFF = frozenset({"0", "false", "off", "no", "show", "never", "prompt"})
+PATH_WORD = re.compile(r"\bpath\b", re.IGNORECASE)
+UNEXPANDED_WORD = re.compile(r"[$`*?\[]")
+PLAIN_SUBCOMMAND = re.compile(r"[a-z0-9][a-z0-9._-]*")
 SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
 SCRIPT_EVALUATORS = SHELLS | {"eval", "source", "."}
 INLINE_CODE_FLAGS = {"python": re.compile(r"-[A-Za-z]*c"), "perl": re.compile(r"-[A-Za-z]*[eE]"),
@@ -1121,8 +1157,10 @@ def snapshot_push_command(repo, remote, pairs, budget):
         return None
 
 
-def push_gate(parsed, budget=None):
+def push_gate(parsed, budget=None, forms=None):
     budget = budget or Budget(GATE_BUDGET)
+    if PushForm.INDIRECT in (push_forms(parsed, budget) if forms is None else forms):
+        return PushVerdict(Evidence.UNDECIDED, REWRITE_AS_PUSH, [INDIRECT_PUSH])
     try:
         target = push_target(parsed)
     except Exception:
@@ -2125,10 +2163,6 @@ def git_call(segment):
     return GitCall(subcommand, words[1:], known, any(r is None for r in repos), configs, overrides)
 
 
-def aliases_push(call):
-    return any(value.casefold().startswith("alias.") and "push" in value for _, value in call.configs)
-
-
 def unsafe_config(option, value):
     """能執行指令的設定鍵太多（core.pager、include.path、diff.*.textconv、alias.* …），`-c` 只放行 SAFE_CONFIG_KEY；
     `--config-env` 的值在環境變數裡看不到，一律不放行。"""
@@ -2183,25 +2217,93 @@ def git_hazard_hit(parsed):
                  if headline), None)
 
 
-def pushes(segment):
+class PushForm(enum.Enum):
+    TARGETED = enum.auto()
+    INDIRECT = enum.auto()
+
+
+def push_like(words):
+    head = words[0].casefold() if words else ""
+    return head in PUSH_LIKE or head.startswith("remote-") or (head == "subtree" and "push" in words[1:])
+
+
+def names_alias(key, name):
+    section, _, alias = key.casefold().partition(".")
+    return section == "alias" and (alias == name or alias.startswith(f"{name}."))
+
+
+def repo_config(repo, budget):
+    found, listing = git_exit(repo, ALIAS_LOOKUP, budget, {0: True, 1: False})
+    entries = (entry.partition("\n") for entry in listing.split("\0") if entry) if found else ()
+    return [(key, value) for key, _, value in entries]
+
+
+def autocorrects(entries):
+    corrections = [value for key, value in entries if key == "help.autocorrect"]
+    return bool(corrections) and corrections[-1].casefold() not in AUTOCORRECT_OFF
+
+
+def installed_plugin(name, path_trusted):
+    return path_trusted and bool(shutil.which(f"git-{name}"))
+
+
+def runs_unknown_command(call, budget, path_trusted):
+    name = call.subcommand
+    if not name:
+        return False
+    if not PLAIN_SUBCOMMAND.fullmatch(name):
+        return True
+    if name in GIT_BUILTINS:
+        return False
+    if any(names_alias(value.partition("=")[0], name) for _, value in call.configs):
+        return True
+    repo = single_repo(call)
+    if repo is None:
+        return True
+    try:
+        entries = repo_config(repo, budget)
+    except Exception:
+        return True
+    if any(names_alias(key, name) for key, _ in entries):
+        return True
+    return not installed_plugin(name, path_trusted) and autocorrects(entries)
+
+
+def push_form(segment, budget, path_trusted):
     call = git_call(segment)
-    if call and (PUSH_SUBCOMMAND.fullmatch(call.subcommand) or aliases_push(call) or
-                 (call.subcommand == "subtree" and "push" in call.args)):
-        return True
+    if call and call.subcommand != "push" and push_like([call.subcommand, *call.args]):
+        return PushForm.INDIRECT
+    if call and PUSH_SUBCOMMAND.fullmatch(call.subcommand):
+        return PushForm.TARGETED
+    if call and runs_unknown_command(call, budget, path_trusted and not segment.wrapped):
+        return PushForm.INDIRECT
     words = segment.words
-    if words[:1] and head_of(segment) == "gh" and words[1:3] == ["repo", "create"] and "--push" in words:
-        return True
     head = words[0] if words else ""
-    return head == "push" or (head.startswith(("$", "`")) and "push" in words[1:3])
+    if (head_of(segment) == "gh" and words[1:3] == ["repo", "create"] and "--push" in words) or head == "push" or \
+            (head.startswith(("$", "`")) and "push" in words[1:3]):
+        return PushForm.TARGETED
+    return None
 
 
 def unquoted(text):
     return re.sub(r"[\"'\\]", "", text)
 
 
-def executes_push(parsed):
-    literal = any("push" in unquoted(text) and "git" in unquoted(text).casefold() for text in parsed.opaque)
-    return literal or any(pushes(segment) for segment in parsed.segments)
+def changes_path(parsed):
+    assigned = {name.casefold() for segment in parsed.segments for name in segment.assigns} | \
+        {name.casefold() for name in parsed.exported}
+    return "path" in assigned or bool(PATH_WORD.search(unquoted(parsed.cmd))) or bool(DYNAMIC_EXPORT.search(parsed.cmd))
+
+
+def push_forms(parsed, budget):
+    path_trusted = not changes_path(parsed)
+    forms = {push_form(segment, budget, path_trusted) for segment in parsed.segments} - {None}
+    if any("push" in unquoted(text) and "git" in unquoted(text).casefold() for text in parsed.opaque):
+        forms.add(PushForm.TARGETED)
+    if any(git_call(segment) and not git_call(segment).subcommand and separator.startswith("(")
+           for segment, separator in zip(parsed.top, parsed.separators)):
+        forms.add(PushForm.INDIRECT)
+    return forms
 
 
 def config_arguments(args):
@@ -3164,8 +3266,9 @@ def main():
     if blocked:
         decide("deny", blocked)
     readonly = simple_readonly(cmd)
-    pushing = bool(parsed) and executes_push(parsed)
-    push = push_gate(parsed, budget) if pushing else None
+    forms = push_forms(parsed, budget) if parsed else set()
+    pushing = bool(forms)
+    push = push_gate(parsed, budget, forms) if pushing else None
     merge_decision = merge_gate(parsed, budget) if parsed else None
     main_denials = main_checkout_denials(parsed, merge_decision, budget) if parsed else []
     denials = gate_denials(parsed, readonly, push, main_denials) if parsed else []

@@ -338,7 +338,8 @@ CASES = [
     ("git --git-dir pu" + "sh/.git log", "allow"),
     ("git -C pu" + "sh log -f", "allow"),
     ("git -C pu" + "sh log", "allow"),
-    ("git -C /x pu" + "sh-foo a", "allow"),
+    ("git -C /tmp pu" + "sh-foo a", "allow"),
+    ("git -C /x pu" + "sh-foo a", "deny"),
     ("git --no-pager pu" + "sh.x a", "allow"),
 
     # 全域選項形式的 push 一律進閘門
@@ -1875,10 +1876,15 @@ def main():
     lines = reason.split("\n")
     fails += check(decision == "deny" and "寫入目標判不出" in lines[0] and "絕對路徑" in lines[1] and
                    "請 Mike 在輸入框執行" not in reason, f"寫入目標判不出的下一步請改寫（got {reason!r}）")
-    for cmd in ("git -c alias.x='!sh -c id' x", "GIT_CONFIG_COUNT=1 git x"):
+    for cmd in ("git -c alias.x='!sh -c id' status", "GIT_CONFIG_COUNT=1 git x"):
         decision, reason = decide_with_reason(cmd, "/tmp")
         fails += check(decision == "deny" and "git 臨時設定可執行任意指令" in reason.split("\n")[0] and "核准碼" not in reason,
                        f"git 臨時設定注入的 deny 標題且不可核准：{cmd!r}（got {reason!r}）")
+    decision, reason = decide_with_reason("git -c alias.x='!sh -c id' x", "/tmp")
+    lines = reason.split("\n")
+    fails += check(decision == "deny" and lines[0].endswith("（無法判定）") and
+                   lines[1] == "請改用 `git -C <主checkout> push <remote> <hash>:<分支>` 形狀，或 Mike `!`" and
+                   "核准碼" not in reason, f"命令列 alias 名同子命令當判不出的 push、不可核准（got {reason!r}）")
 
     fails += check(decide_with_reason("cp a ~/.claude/checks/x/write-checks.json") == ("allow", ""), "checks 不再受保護")
     for cmd in ("echo x > ~/.claude/state/x", "supabase db push", "gate-evidence waive --repo . --reason r",

@@ -89,7 +89,7 @@
 ### Commit / Push 紀律
 
 - 驗收／review 通過後 commit，然後**停下**；push 走 /push。一個 /feature 落 dev 恆一顆 commit（規則在 /feature-flow 階段四）。
-- **只有正式分支要問 Mike**（`hooks/prod_targets.json`：`prod`、`m5-prod`、`*-prod`、`production`，push URL 屬於開獎中心 api／backend 的 `main`、婚禮網站 repo 任何分支，比 push URL 的 repo path、不看 host 與本地目錄名）。Mike 說「推」→ 非正式分支：大腦只跑 `gate-evidence check`，通過就跑 `git -C <主checkout> push <remote> <hash>:<分支>`，證據齊直接放行；正式分支：大腦跑 `gate-evidence check` 加 `push-plan check`，通過才跑快照的 hash 指令，被 deny 後依 reason 附的核准題目問卷，Mike 選放行後原樣重跑（或貼給 Mike `!` 執行）→ 大腦 `git ls-remote` 比對 hash。缺證據不推；feature 分支不推。
+- **只有正式分支要問 Mike**（`hooks/prod_targets.json`：`prod`、`m5-prod`、`*-prod`、`production`，push URL 屬於開獎中心 api／backend、RushPay、tgbot_admin、tgbot_front、secret-card-system、m6-member-scraper 的 `main`、婚禮網站 repo 任何分支，比 push URL 的 repo path、不看 host 與本地目錄名）。Mike 說「推」→ 非正式分支：大腦只跑 `gate-evidence check`，通過就跑 `git -C <主checkout> push <remote> <hash>:<分支>`，證據齊直接放行；正式分支：大腦跑 `gate-evidence check` 加 `push-plan check`，通過才跑快照的 hash 指令，被 deny 後依 reason 附的核准題目問卷，Mike 選放行後原樣重跑（或貼給 Mike `!` 執行）→ 大腦 `git ls-remote` 比對 hash。缺證據不推；feature 分支不推。
 
 ### API collection
 

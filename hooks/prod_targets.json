@@ -1,4 +1,9 @@
 {"branch_patterns": ["prod", "m5-prod", "*-prod", "production"],
  "remotes": {"git.dnspod8.com/kabo/lottory/drawing-center/api": ["main"],
              "git.dnspod8.com/kabo/lottory/drawing-center/backend": ["main"],
-             "github.com/mike504110403/wedding": ["*"]}}
+             "github.com/mike504110403/wedding": ["*"],
+             "github.com/kay5124/RushPay": ["main"],
+             "159.138.24.198/apollo/tgbot_admin": ["main"],
+             "159.138.24.198/apollo/tgbot_front": ["main"],
+             "git.dnspod8.com/secretcard/backend/secret-card-system": ["main"],
+             "git.dnspod8.com/kabo/lottory/backend/m6-member-scraper": ["main"]}}

@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GUARD = os.path.join(ROOT, "hooks", "bash_guard.py")
@@ -832,6 +833,9 @@ class ProductionPushGate(GateCase):
     PERMISSIVE = '{"branch_patterns": [], "remotes": {}}'
     WEDDING = "github.com/mike504110403/wedding"
     DRAW_API = "kabo/lottory/drawing-center/api"
+    MAIN_ONLY = ("github.com/kay5124/RushPay", "159.138.24.198/apollo/tgbot_admin", "159.138.24.198/apollo/tgbot_front",
+                 "git.dnspod8.com/secretcard/backend/secret-card-system",
+                 "git.dnspod8.com/kabo/lottory/backend/m6-member-scraper")
 
     def setUp(self):
         super().setUp()
@@ -1154,6 +1158,219 @@ class ProductionPushGate(GateCase):
         self.extra_env = {"PROD_TARGETS": os.path.join(self.repo, "prod_targets.json"),
                           "CLAUDE_CONFIG_DIR": os.path.join(self.tmp, ".claude")}
         self.assertProduction(self.shaped("prod"), guard=guard)
+
+    def test_listed_main_only_remotes_are_production_on_main_alone(self):
+        for key in self.MAIN_ONLY:
+            git(self.repo, "config", "remote.origin.pushurl", f"https://{key}.git")
+            self.assertProduction(self.shaped("main"))
+            self.assertAllowed(self.shaped("dev"))
+
+
+class IndirectPushGate(GateCase):
+    REWRITE = "請改用 `git -C <主checkout> push <remote> <hash>:<分支>` 形狀，或 Mike `!`"
+
+    def setUp(self):
+        super().setUp()
+        self.plugins = os.path.join(self.tmp, "plugins")
+        os.makedirs(self.plugins)
+        self.path = os.pathsep.join([self.plugins, os.path.dirname(REAL_GIT), "/bin"])
+        self.extra_env = {"PATH": self.path}
+
+    def install_plugin(self, name):
+        plugin = os.path.join(self.plugins, f"git-{name}")
+        with open(plugin, "w") as f:
+            f.write("#!/bin/sh\n")
+        os.chmod(plugin, 0o755)
+
+    def aliases(self, **values):
+        for name, value in values.items():
+            git(self.repo, "config", f"alias.{name}", value)
+
+    def assertUndecidable(self, cmd, cwd=None):
+        decision, reason = self.bash_hook(cmd, cwd)
+        self.assertEqual(decision, "deny", (cmd, reason))
+        self.assertEqual(reason.split("\n")[:2], [PUSH_HEADLINE.format("無法判定"), self.REWRITE], (cmd, reason))
+        self.assertNotIn("核准碼", reason, cmd)
+
+    def assertAllowed(self, cmd):
+        self.assertEqual(self.bash_hook(cmd), ("allow", ""), cmd)
+
+    def recording_guard(self, listing=""):
+        guard, calls = load_guard(GUARD), []
+
+        def record(argv, budget):
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0 if listing else 1, listing, "")
+
+        guard.run_cli = record
+        return guard, calls
+
+    def forms(self, guard, cmd, cwd=None):
+        with mock.patch.dict(os.environ, {"PATH": self.path}):
+            return guard.push_forms(guard.parse(cmd, cwd or self.repo), guard.Budget(guard.GATE_BUDGET))
+
+    def test_send_pack_and_http_push_are_undecidable(self):
+        r = self.repo
+        for cmd in (f"git -C {r} send-pack {self.bare} HEAD:refs/heads/dev", f"git -C {r} SEND-PACK {self.bare} HEAD:dev",
+                    f"git-send-pack {self.bare} HEAD:refs/heads/dev",
+                    f"git -C {r} http-push https://example.com/x.git HEAD:dev"):
+            self.assertUndecidable(cmd)
+
+    def test_remote_helpers_are_undecidable(self):
+        r = self.repo
+        for cmd in (f"printf 'push HEAD:refs/heads/dev\\n\\n' | git -C {r} remote-https origin https://example.com/x.git",
+                    "git-remote-http origin https://example.com/x.git", f"git -C {r} remote-ext origin 'x %S'"):
+            self.assertUndecidable(cmd)
+
+    def test_subtree_push_and_a_push_beside_an_indirect_one_are_undecidable(self):
+        r = self.repo
+        self.assertUndecidable(f"git -C {r} subtree push --prefix=a origin dev")
+        self.assertUndecidable(f"git -C {r} push origin HEAD:dev && git -C {r} send-pack {self.bare} HEAD:dev")
+
+    def test_every_repo_alias_is_undecidable(self):
+        self.aliases(p="push", sp="send-pack", rh="remote-https", st="status", a="b", b="push", q='pu""sh',
+                     x="-p y", y="push", cfg="-c color.ui=never push", exe=f"--exec-path={self.plugins} push",
+                     cenv="--config-env=color.ui=HOME push", cal="-c alias.zz=push zz", sub="subtree", g="!git",
+                     rx='rebase -x "git push origin HEAD:refs/heads/rx-prod" HEAD~1')
+        for args in ("p origin HEAD:dev", "P origin HEAD:dev", "sp origin HEAD:dev", "rh origin x", "st", "a origin dev",
+                     "q origin HEAD:dev", "x origin HEAD:dev", "cfg origin HEAD:dev", "exe origin HEAD:dev",
+                     "cenv origin HEAD:dev", "cal origin HEAD:dev", "sub push --prefix=a origin dev",
+                     "g push origin HEAD:dev", "rx"):
+            self.assertUndecidable(f"git -C {self.repo} {args}")
+
+    def test_command_line_aliases_named_as_the_subcommand_are_undecidable(self):
+        r = self.repo
+        for cmd in (f"git -C {r} -c alias.x=push x origin HEAD:dev", f"git -C {r} -c Alias.X=log x",
+                    f"git -C {r} --config-env=alias.x=EVIL x"):
+            self.assertUndecidable(cmd)
+
+    def test_command_line_aliases_of_builtins_are_left_to_the_config_injection_rule(self):
+        decision, reason = self.bash_hook(f"git -C {self.repo} -c alias.status=log status")
+        self.assertEqual(decision, "deny")
+        self.assertNotIn("Push 閘門", reason.splitlines()[0])
+
+    def test_included_and_global_aliases_are_read(self):
+        included = os.path.join(self.tmp, "included.gitconfig")
+        with open(included, "w", encoding="utf-8") as f:
+            f.write("[alias]\n\tinc = push\n")
+        git(self.repo, "config", "include.path", included)
+        with open(os.path.join(self.tmp, ".gitconfig"), "w", encoding="utf-8") as f:
+            f.write("[alias]\n\tgp = push\n")
+        for sub in ("inc", "gp"):
+            self.assertUndecidable(f"git -C {self.repo} {sub} origin HEAD:dev")
+
+    def test_aliases_of_an_undeterminable_repo_count_as_pushes(self):
+        other = os.path.join(self.tmp, "other")
+        subprocess.run(["git", "init", "-q", other], check=True)
+        self.assertUndecidable(f"git -C {self.repo} --git-dir={other}/.git p origin HEAD:dev")
+
+    def test_an_uninstalled_plugin_name_can_be_an_alias(self):
+        self.aliases(flow="push")
+        self.assertUndecidable(f"git -C {self.repo} flow origin HEAD:dev")
+
+    def test_autocorrect_makes_unknown_subcommands_undecidable(self):
+        git(self.repo, "config", "help.autocorrect", "immediate")
+        self.assertUndecidable(f"git -C {self.repo} puhs origin HEAD:dev")
+        for value in ("0", "FALSE", "off", "no", "show", "never", "Prompt"):
+            git(self.repo, "config", "help.autocorrect", value)
+            self.assertAllowed(f"git -C {self.repo} puhs origin HEAD:dev")
+
+    def test_a_changed_path_or_wrapper_skips_the_installed_plugin_shortcut(self):
+        self.install_plugin("lfs")
+        git(self.repo, "config", "help.autocorrect", "immediate")
+        self.assertAllowed(f"git -C {self.repo} lfs origin HEAD:dev")
+        for prefix in ("PATH=/usr/bin:/bin ", "env ", "env -i ", "env FOO=1 ", "export PATH=/usr/bin:/bin; ",
+                       "path+=/opt/x; ", "PA\\\nTH=/usr/bin:/bin ", "export PA\\\nTH=/usr/bin:/bin; ",
+                       "P\\\nATH=/usr/bin:/bin "):
+            self.assertUndecidable(f"{prefix}git -C {self.repo} lfs origin HEAD:dev")
+
+    def test_builtins_installed_plugins_and_unaliased_unknown_subcommands_are_allowed(self):
+        self.install_plugin("lfs")
+        self.aliases(status="push")
+        for sub in ("status", "lfs ls-files", "frobnicate"):
+            self.assertAllowed(f"git -C {self.repo} {sub}")
+
+    def test_an_alias_named_as_an_installed_plugin_is_still_undecidable(self):
+        self.install_plugin("lfs")
+        self.aliases(lfs="push")
+        self.assertUndecidable(f"git -C {self.repo} lfs origin HEAD:dev")
+
+    def test_for_each_repo_glob_and_ansi_c_subcommands_are_undecidable(self):
+        self.aliases(p="push")
+        for cmd in (f"git -C {self.repo} for-each-repo --config=branch.tr.remote push origin HEAD:dev",
+                    f"git -C {self.repo} $'p' origin HEAD:dev", f"git -C {self.repo} pu?h origin HEAD:dev",
+                    f"git -C {self.repo} p* origin HEAD:dev", f"git -C {self.repo} $X origin HEAD:dev",
+                    f"git -C {self.repo} (pu)sh origin HEAD:dev", f"git -C {self.repo} (p)ush origin HEAD:dev",
+                    f"git -C {self.repo} (p) origin HEAD:dev"):
+            self.assertUndecidable(cmd)
+
+    def test_builtins_missing_from_older_git_are_checked_for_aliases(self):
+        self.aliases(replay="push", backfill="push", refs="push", bisect="push")
+        for sub in ("replay", "backfill", "refs", "bisect", "diff-pairs"):
+            cmd = f"DEVELOPER_DIR=/Library/Developer/CommandLineTools git -C {self.repo} {sub} origin HEAD:dev"
+            if sub == "diff-pairs":
+                self.assertAllowed(cmd)
+            else:
+                self.assertUndecidable(cmd)
+
+    def test_builtins_installed_plugins_and_push_like_subcommands_need_no_git_call(self):
+        self.install_plugin("lfs")
+        guard, calls = self.recording_guard()
+        for cmd in ("git status", "git log --oneline", f"git -C {self.repo} diff", "git commit -m x", "git STATUS",
+                    "git"):
+            self.assertFalse(self.forms(guard, cmd), cmd)
+        for cmd in (f"{PUSH} origin dev", "git send-pack x HEAD:dev", "git http-push x HEAD:dev",
+                    "git remote-https origin x", "git subtree push --prefix=a origin dev", "git -c alias.x=log x",
+                    "git for-each-repo --config=x push", "git $X", "git 'p*'"):
+            self.assertTrue(self.forms(guard, cmd), cmd)
+        self.assertEqual(calls, [])
+
+    def test_an_unknown_subcommand_costs_exactly_one_unscoped_config_read(self):
+        self.install_plugin("lfs")
+        guard, calls = self.recording_guard()
+        for cmd in ("git frobnicate", "PATH=/usr/bin:/bin git lfs", "env git lfs"):
+            calls.clear()
+            self.assertFalse(self.forms(guard, cmd), cmd)
+            self.assertEqual([argv[3:] for argv in calls],
+                             [["config", "-z", "--get-regexp", r"^(alias\..*|help\.autocorrect)$"]], cmd)
+
+    def test_config_listing_marks_aliases_and_autocorrect(self):
+        for listing, indirect in (("alias.frobnicate\nlog\0", True), ("alias.Frobnicate.command\nlog\0", True),
+                                  ("alias.frob\npush\0", False), ("help.autocorrect\0", True),
+                                  ("help.autocorrect\n1\0help.autocorrect\nnever\0", False),
+                                  ("help.autocorrect\nnever\0help.autocorrect\n10\0", True)):
+            guard, _ = self.recording_guard(listing)
+            self.assertEqual(self.forms(guard, "git frobnicate"), {guard.PushForm.INDIRECT} if indirect else set(),
+                             listing)
+
+    def test_alias_lookup_failures_and_unknown_repos_count_as_pushes(self):
+        guard = load_guard(GUARD)
+
+        def git_error(argv, budget):
+            return subprocess.CompletedProcess(argv, 128, "", "fatal")
+
+        def timeout(argv, budget):
+            raise subprocess.TimeoutExpired(argv, 3)
+
+        for failure in (git_error, timeout):
+            guard.run_cli = failure
+            self.assertTrue(self.forms(guard, "git p"), failure.__name__)
+        guard, calls = self.recording_guard()
+        for cmd, cwd in (("git p", None), ("cd $X && git p", self.repo)):
+            with mock.patch.dict(os.environ, {"PATH": self.path}):
+                self.assertTrue(guard.push_forms(guard.parse(cmd, cwd), guard.Budget(guard.GATE_BUDGET)), cmd)
+        self.assertEqual(calls, [])
+
+    def test_static_builtins_are_real_builtins(self):
+        listed = subprocess.run([REAL_GIT, "--list-cmds=builtins"], check=True, capture_output=True, text=True)
+        self.assertLessEqual(load_guard(GUARD).GIT_BUILTINS, set(listed.stdout.split()))
+
+    def test_static_builtins_exist_in_the_command_line_tools_git(self):
+        clt = "/Library/Developer/CommandLineTools/usr/bin/git"
+        if not os.path.exists(clt):
+            self.skipTest("no Command Line Tools git")
+        listed = subprocess.run([clt, "--list-cmds=builtins"], check=True, capture_output=True, text=True)
+        self.assertLessEqual(load_guard(GUARD).GIT_BUILTINS, set(listed.stdout.split()))
 
 
 if __name__ == "__main__":

@@ -16,9 +16,9 @@ lane 只決定執行形態，不決定檢查強度：repo 有 `~/.claude/checks/
 ## 派 reviewer 前：diff-surface
 
 - 大腦對該 worktree 跑 `~/.claude/bin/diff-surface --repo <worktree realpath> --base <切自的 commit> --record`；**改動未 commit（直改 lane）時加 `--include-worktree`**。以它輸出的「命中類別／reviewer」為準；清單是**下限**（`--help`：「reviewer 段是下限，不是完整清單」），下方人工補充表可加派。
-- 直改修復輪**每輪都重跑 `--record`**：HEAD 不變時舊紀錄仍放行，不重跑就審到過期內容。重跑結果的 `lane 下限` 高於當前 lane → 依跳線升級。
+- `--record` **每個需求開審前跑一次；修復輪重派 reviewer 前一律再跑一次，確認 reviewer 組合與 `lane 下限` 沒變（修復輪新命中 migration、認證、金流等類別要加派對應 reviewer、必要時升級 lane）**。重跑結果的 `lane 下限` 高於當前 lane → 依跳線升級。
 - **/quick 例外**：不派 code-reviewer；DB schema 命中 → db-reviewer；nginx 命中 → code-reviewer 加 nginx 檢查項；其餘不派（金流／認證在 /quick 第 3 步已升級，到不了這裡）。
-- `reviewer_gate.py` 會擋：reviewer prompt 要**單獨寫出 worktree 根路徑**（realpath，前後以空白或標點分隔；只引用其下檔案不算）；紀錄 3 小時內有效、綁記錄當下的 HEAD，HEAD 變了（修復輪 commit）先重跑 `--record`。SendMessage 續審不經閘門，同樣要先重跑。
+- `reviewer_gate.py` 會擋：reviewer prompt 要**單獨寫出 worktree 根路徑**（realpath，前後以空白或標點分隔；只引用其下檔案不算）；紀錄 3 小時內有效，HEAD 前進（修復輪 commit）不失效。SendMessage 續審不經閘門。
 - 非 git 專案：prompt 寫字面「diff-surface: N/A（非 git）」。全 repo 總審：`--base` 給空樹 `git hash-object -t tree /dev/null`。
 
 ## 人工補充表（diff-surface 輸出稱「觸發表」）
@@ -31,6 +31,8 @@ lane 只決定執行形態，不決定檢查強度：repo 有 `~/.claude/checks/
 | security-reviewer             | 金流 / 付款 / 認證授權 / secrets                                                 |
 | db-reviewer                   | DB schema / migration                                                            |
 | code-reviewer 加 nginx 檢查項 | 改到 nginx 設定（prompt 加：server_name／upstream／TLS／proxy header／重導迴圈） |
+
+審守衛程式（`hooks/`、`bin/` 的 gate 類）加派 security-reviewer 時，判準依 security-reviewer「守衛類審查」節：殘留候選不算打回。
 
 ui-reviewer 不在表內，僅 Mike 點名時 on-demand 派。
 
@@ -68,7 +70,7 @@ reviewer 通過且改動已 commit 後，大腦親跑（證據綁檔案內容，
 - diff-surface 輸出的「新增註解行」非 0 時，把該段原文附進 code-reviewer prompt，請它逐條判斷是否應改設計；超過 50 行時（diff-surface 只列前 50 筆並註明另有 N 筆）請 reviewer 從 diff 自行列出其餘新增註解逐條判斷。
 - **reviewer prompt 必附 `diff --stat` 檔案清單，並明寫「審查以 diff 涉及檔與其直接呼叫端為界，不做全 repo 探索」**——消費者枚舉已由大腦在寫 brief 時做掉（BRAIN-CHECKLIST），review 端重做是冗餘讀檔（opus 價）。
 - reviewer 只讀不改；發現的既有問題照「既有問題不處理」判準，列一行即可。
-- **reviewer prompt 常備一句「不跑任何 router／DB 整合測試、不對測試庫下 SQL」**：工人與大腦的專屬測試庫同時只能有一個 `go test`，reviewer 在工人 worktree 跑 router 測試會撞掉大腦的全套件驗收。reviewer 要 runtime 證據 → 標 PLAUSIBLE 並向大腦要；gofmt／build／vet／純單元包（無 TestMain 的 package）可跑。
+- **reviewer prompt 常備一句「只跑你要驗證的具體測試或探針，不重跑整套；不跑任何 router／DB 整合測試、不對測試庫下 SQL」**：整套由工人回報與合併前的 `verify-run --record` 負責；工人與大腦的專屬測試庫同時只能有一個 `go test`，reviewer 在工人 worktree 跑 router 測試會撞掉大腦的驗收。reviewer 要 runtime 證據 → 標 PLAUSIBLE 並向大腦要；gofmt／build／vet／純單元包（無 TestMain 的 package）可跑。
 - **reviewer prompt 必內聯 `~/.claude/ledgers/<repo>.md` 裡與本次改動面相關、且已標「Mike 裁示不修／非雷／勿再報」的條目**：reviewer 看不到 ledger，漏內聯就會把已裁定項當新發現重報，浪費一輪複核。**但裁示的前提若被本次改動改變（例：GA 拿掉後，原本只是第二層的 fail-open 變成唯一授權層），該條要重新上 Mike 討論桌，不是照舊沉默。**
 - **runtime 行為斷言只能標 PLAUSIBLE**：reviewer 說「這個錯不會影響流程」這類 runtime 行為判斷，推得再細都不得作為放行理由——要 runtime 證據（實跑重現）才算定案。
 

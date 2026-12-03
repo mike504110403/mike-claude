@@ -4,12 +4,10 @@
 
 放行條件（reviewer 類 subagent_type 才檢查，其他一律放行；subagent_type 轉小寫、取最後一個 `:` 之後再比對）：
   1. state 目錄（${DIFF_SURFACE_STATE:-~/.claude/state/diff-surface}）下有一筆有效紀錄：time 距今 ≤ 3 小時
-     （未來至多 5 分鐘視為時鐘誤差），紀錄的 repo 路徑完整出現在 tool_input.prompt，
-     且 `git -C <repo> rev-parse HEAD` 仍等於紀錄的 checkout_head（記錄當下的 HEAD；紀錄的 head 是被審的
-     hash，可以是歷史 commit，不拿來比。checkout_head 為 null 則跳過此檢查；缺此欄的舊格式紀錄跳過並在
-     stderr 記一行；git 失敗或逾時 2 秒視為符合並在 stderr 記一行）。
+     （未來至多 5 分鐘視為時鐘誤差），且紀錄的 repo 路徑完整出現在 tool_input.prompt。
+     不比對 HEAD：記錄後再 commit（修復輪）紀錄照樣有效。
   2. 或 prompt 含字面「diff-surface: N/A（非 git）」（非 git 專案的出口，stderr 記一行）。
-無符合紀錄就輸出 permissionDecision=deny；紀錄存在但 HEAD 已變時，reason 要求重跑 --record。
+無符合紀錄就輸出 permissionDecision=deny。
 
 路徑比對：repo 前不得緊接 [A-Za-z0-9_.-/]，後不得緊接 [A-Za-z0-9_.-]，也不得接「/」加該類字元
 （上層 repo 的紀錄不放行其下的路徑）；中文字、空白、標點緊貼路徑都算分隔。
@@ -31,7 +29,8 @@ tool_input.prompt 是字串；Agent 與 Task 兩種 tool_name 同樣處理。
   - 全 repo 總審（/mvp 畢業）沒有獨立出口：以空樹當 base（`git hash-object -t tree /dev/null`）跑
     diff-surface --record 即可產生紀錄。
   - 閘門只驗「有跑過 diff-surface 並寫明 worktree 路徑」，不驗 reviewer 組合是否照紀錄派。
-  - 紀錄 checkout_head 與目前 HEAD 相同時，--record 之後才改的未 commit 內容不會使紀錄失效。
+  - 紀錄 3 小時內不因 HEAD 前進或未 commit 改動失效：改動面在記錄後擴大（新增 repo 或層），閘門不會要求重跑，
+    由大腦依 /review-chain 自行重跑 --record。
 Exit：永遠 0。
 """
 import datetime
@@ -39,7 +38,6 @@ import json
 import os
 import re
 import stat
-import subprocess
 import sys
 from typing import NamedTuple
 
@@ -48,11 +46,9 @@ DEFAULT_STATE_DIR = os.path.join("~", ".claude", "state", "diff-surface")
 MAX_AGE = datetime.timedelta(hours=3)
 MAX_FUTURE_SKEW = datetime.timedelta(minutes=5)
 MAX_RECORD_CHARS = 65536
-GIT_TIMEOUT_SECONDS = 2
 NOT_GIT_MARKER = "diff-surface: N/A（非 git）"
 DENY_REASON = ("派 reviewer 前先對該 worktree 跑 `diff-surface --repo <worktree> --base <base> --record`，"
                "並在 reviewer prompt 單獨寫出 worktree 根路徑（realpath，路徑前後以空白或標點分隔），引用其下檔案不算")
-STALE_HEAD_REASON = "HEAD 已變，請重跑 diff-surface --record"
 
 
 class ReviewerRequest(NamedTuple):
@@ -88,8 +84,6 @@ def parse_record(data):
     repo = data.get("repo")
     if not isinstance(repo, str) or not os.path.isabs(repo) or repo == "/" or "\x00" in repo:
         raise ValueError("repo 不是有效的絕對路徑")
-    if data.get("checkout_head") is not None and not isinstance(data["checkout_head"], str):
-        raise ValueError("checkout_head 不是字串或 null")
     if not isinstance(data.get("time"), str):
         raise ValueError("缺 time 欄位")
     recorded_at = datetime.datetime.fromisoformat(data["time"])
@@ -133,30 +127,10 @@ def mentions_path(prompt, repo):
                      prompt) is not None
 
 
-def head_matches(record):
-    if "checkout_head" not in record:
-        warn(f"紀錄缺 checkout_head 欄（舊格式），跳過 HEAD 檢查：{record['repo']}")
-        return True
-    recorded = record["checkout_head"]
-    if recorded is None:
-        return True
-    try:
-        proc = subprocess.run(["git", "-C", record["repo"], "rev-parse", "HEAD"], capture_output=True, text=True,
-                              timeout=GIT_TIMEOUT_SECONDS)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        warn(f"無法取得 {record['repo']} 的 HEAD（{type(e).__name__}），視為符合")
-        return True
-    if proc.returncode != 0:
-        warn(f"git rev-parse HEAD 失敗於 {record['repo']}，視為符合：{proc.stderr.strip()}")
-        return True
-    return proc.stdout.strip() == recorded
-
-
 def deny_reason(prompt, now):
-    matched = [r for r in fresh_records(state_dir(), now) if mentions_path(prompt, r["repo"])]
-    if not matched:
-        return DENY_REASON
-    return None if any(head_matches(r) for r in matched) else STALE_HEAD_REASON
+    if any(mentions_path(prompt, r["repo"]) for r in fresh_records(state_dir(), now)):
+        return None
+    return DENY_REASON
 
 
 def reviewer_request(payload):

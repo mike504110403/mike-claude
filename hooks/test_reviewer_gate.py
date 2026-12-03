@@ -278,7 +278,7 @@ def main():
         state = os.path.join(tmp, "s-head-gone")
         write_state(state, "a.json", os.path.join(tmp, "no-such-repo"), -30, checkout_head="abc123")
         rc, out, err = run_gate(agent("code-reviewer", f"審 {os.path.join(tmp, 'no-such-repo')}"), state)
-        check(rc == 0 and out == "" and err.strip() != "", "git 失敗 → 該筆視為符合（fail-open）＋stderr")
+        check(rc == 0 and out == "" and err == "", "紀錄的 repo 已不存在 → 不查 HEAD，放行")
 
         e2e_state = os.path.join(tmp, "e2e-state")
         main_repo = git_repo(tmp, "e2e-main")
@@ -303,27 +303,23 @@ def main():
         head_repo = git_repo(tmp, "e2e-head")
         record_with_diff_surface(head_repo, head_state)
         rc, out, err = run_gate(agent("code-reviewer", f"審 {head_repo}"), head_state)
-        check(rc == 0 and out == "" and err == "", "HEAD 綁定：紀錄後未動 → 放行")
+        check(rc == 0 and out == "" and err == "", "紀錄後未動 → 放行")
         subprocess.run("printf 'z\\n' > c.go && git add c.go && git commit -q -m c", shell=True, cwd=head_repo,
                        check=True, capture_output=True,
                        env={**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"})
         rc, out, err = run_gate(agent("code-reviewer", f"審 {head_repo}"), head_state)
-        check(is_deny(out) and "HEAD 已變" in deny_reason(out), "HEAD 綁定（checkout_head）：紀錄後再 commit → deny，reason 提示重跑")
-        record_with_diff_surface(head_repo, head_state)
-        rc, out, err = run_gate(agent("code-reviewer", f"審 {head_repo}"), head_state)
-        check(rc == 0 and out == "", "HEAD 綁定：重跑 --record 後 → 放行")
+        check(rc == 0 and out == "" and err == "", "紀錄後再 commit（HEAD 前進）→ 紀錄仍有效，放行")
 
         null_state = os.path.join(tmp, "null-head-state")
         write_state(null_state, "a.json", head_repo, -30, checkout_head=None)
         rc, out, err = run_gate(agent("code-reviewer", f"審 {head_repo}"), null_state)
-        check(rc == 0 and out == "" and err == "", "checkout_head 為 null → 跳過 HEAD 檢查，放行")
-
+        check(rc == 0 and out == "" and err == "", "checkout_head 為 null → 放行")
 
         old_format_state = os.path.join(tmp, "old-format-state")
         write_state(old_format_state, "a.json", head_repo, 0,
                     raw=json.dumps({"repo": head_repo, "head": "x", "time": iso(-30)}))
         rc, out, err = run_gate(agent("code-reviewer", f"審 {head_repo}"), old_format_state)
-        check(rc == 0 and out == "" and "checkout_head" in err, "缺 checkout_head 欄的舊格式紀錄 → 跳過 HEAD 檢查＋stderr 一行")
+        check(rc == 0 and out == "" and err == "", "缺 checkout_head 欄的舊格式紀錄 → 放行")
 
         review_repo = git_repo(tmp, "e2e-review-head")
         subprocess.run(["git", "-C", review_repo, "branch", "other", "HEAD~1"], check=True, capture_output=True)

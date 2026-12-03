@@ -31,7 +31,7 @@
 
 宣告 lane 時同句宣告改動面；途中改動面擴大 → 當下補宣告並補齊義務。義務跟著改動面走，不多不少。本表是驗收證據的**唯一 source**（/verify、/feature 只引用）；棧別指令住 /tdd、/vue-dev；reviewer 觸發唯一依據 /review-chain。
 
-| 改動面 | 環境前提 | 驗收證據（大腦親跑） |
+| 改動面 | 環境前提 | 驗收證據（直改 lane 大腦親跑；派工 lane 見 /verify 第 4 步） |
 | --- | --- | --- |
 | 後端 | 無 | 測試 ＋ build |
 | 前端 | **/local-stack 起地端棧**（「API 指向地端」同此定義） | typecheck ＋ **Mike 地端手測**（review chain 之前的手測站）；/auto-e2e 僅 on-demand |
@@ -88,8 +88,8 @@
 
 ### Commit / Push 紀律
 
-- 驗收／review 通過後 commit，然後**停下**；push 走 /push。一個 /feature 落 dev 恆一顆 commit（規則在 /feature-flow 階段四）。
-- **只有正式分支要問 Mike**（`hooks/prod_targets.json`：`prod`、`m5-prod`、`*-prod`、`production`，push URL 屬於開獎中心 api／backend、RushPay、tgbot_admin、tgbot_front、secret-card-system、m6-member-scraper 的 `main`、婚禮網站 repo 任何分支，比 push URL 的 repo path、不看 host 與本地目錄名）。Mike 說「推」→ 非正式分支：大腦只跑 `gate-evidence check`，通過就跑 `git -C <主checkout> push <remote> <hash>:<分支>`，證據齊直接放行；正式分支：大腦跑 `gate-evidence check` 加 `push-plan check`，通過才跑快照的 hash 指令，被 deny 後依 reason 附的核准題目問卷，Mike 選放行後原樣重跑（或貼給 Mike `!` 執行）→ 大腦 `git ls-remote` 比對 hash。缺證據不推；feature 分支不推。
+- 驗收／review 通過後 commit，然後**停下**；一個 /feature 落 dev 恆一顆 commit（規則在 /feature-flow 階段四）。
+- push 走 /push，只有正式分支要問 Mike（清單在 `hooks/prod_targets.json`）。
 
 ### API collection
 
@@ -97,23 +97,12 @@
 
 ### Hooks 全程防護（managed 守衛裝著時自動生效；完整規則 /guards）
 
-- 存檔自動 format（`.go` gofmt、前端 prettier）。
 - **deny＝大腦不得自行執行該動作**（問卷核准後原樣重跑除外），不得用自寫腳本、包一層或改寫法繞過（reason 或本節明示的改法除外）。**bypass 下只有 deny 擋得住**：`reset --hard`、遞迴刪除（`rm -rf` 以外）、`git checkout --`／`restore`、nginx 操作與系統 nginx 路徑都只是 ask（git 類在 `~/.claude` 主 checkout 內為 deny），會直接執行，由大腦自己把關。
-- deny reason 第二行是下一步：可複製的 `請 Mike 在輸入框執行：! <指令>`（多段指令只附違規那一段：它前面的前提段落——`cd`、`export`／`source`／`set -a`／賦值、build 等——由大腦併進交給 Mike 的那條指令，環境類一定要併，大腦先跑帶不進 Mike 的 shell；後面的段落等 Mike 跑完並確認成功後，再依原順序由大腦逐段跑；heredoc、超長、切不開不附），或 `請大腦先…`。Mike 以 `!` 執行的指令不經 hook，內容由大腦把關。
 - 硬擋（不可核准）：`rm -rf`、force push、`git add .`、`git branch -D`、`git clean -f`、`git stash` 變更、裸 `npx`。**包一層（npm script、make、sh）hook 看不進**——間接執行前先讀 script。刪除用精確路徑、加檔逐一指定。
-- deny 後只能 Mike `!`、或在條件成立時問卷核准：
-  - `git push` 到正式分支，或不是 `[cd X && ]git -C <絕對路徑> push <remote> <src>:<分支>` 單段形狀（含裸 push、無冒號、多 refspec、帶選項、前後有其他段）：先過 /push 的 `gate-evidence check` 與 `push-plan check`；證據齊且快照一致才可核准。非正式分支的單段形狀：證據齊不擋，證據缺 deny 不可核准（先補證據）。
-  - DB migration 執行、`gate-evidence waive`：可核准；migration 核准不綁定檔案內容，問之前先貼檔名與內容摘要。
-  - 寫入 `~/.claude` 的 `state/`、`bin/install-guards`、`settings.json`、`settings.local.json`：Edit／Write 可核准；Bash 寫入不可核准 → 新內容寫 scratchpad、貼 diff，Mike `! cp`。`hooks/`、`bin/` 其他檔、`checks/`、`evidence/`、`.git/`、全域 git 設定不擋。
-  - ssh 已登記 VM：不帶任何 `-` 選項、合文法白名單才可核准；經 ssh 轉交的 migration 不可核准。
-  - `~/.claude` 主 checkout 的 git 只允許白名單（status／log／diff 等唯讀類加 commit／add／branch -d／worktree／fetch）、`merge --ff-only <分支>`（改到受保護檔需核准）與 push；其他由 Mike `!`。
-  - 任何 repo（含 `~/.claude`）合併到受保護分支缺 verify-run 紀錄 → deny 不可核准，先在 feature worktree 補 `verify-run --record`；證據齊直接放行。
-  - 不可核准：非白名單鍵的 git `-c`／`git config` 寫入、`--config-env`、`GIT_CONFIG_*`／`HOME`／`XDG_CONFIG_HOME` 賦值、`GIT_EDITOR`／`GIT_SSH_COMMAND`／`PAGER` 等會執行字串的賦值（值為空、`true`、`:`、`cat` 除外）、超長指令、寫入目標判不出（改用絕對路徑重寫）。
-- **問卷核准**（Mike 用手機打不了 `!` 時）：照 reason 附的題目用 AskUserQuestion **原封不動**問——一題、單選、header `核准`，選項 `放行`（description `執行上列動作`）與 `不放行`（description `不執行`），不帶 preview 等額外欄位；Mike 選放行後 10 分鐘內**原樣重跑同一個工具呼叫**（整個 tool_input 含 `description`／`timeout`／`run_in_background`，與 cwd 一字不差）。多支守衛各附題目就逐一問、全放行才重跑；任一支沒附題目＝不可核准，只能 Mike `!`。核准只認 Mike 親手在主 session 作答，大腦不得經 subagent、cmux-cua、pty 或寫對話紀錄代答。可核准的 Bash 只能是可選 `cd <tok> && ` 加一段簡單指令（不含引號、`$`、管線、重導向、`;` 等）。
-- 遠端：DB 客戶端連非本機主機一律硬擋（唯讀查詢走 `cmux db query`），scp／rsync／sftp 不可核准。
-- 對話紀錄（`~/.claude/projects` 下的 `.jsonl`）不可寫；memory 的 `.md` 照常可寫。
+- deny reason 第二行是下一步（`請 Mike 在輸入框執行：! <指令>` 或 `請大腦先…`）；各類 deny 可否核准、多段指令怎麼拆見 /guards；交 Mike `!` 前先照 /guards 把 `cd`／`export` 等前提段落併進那條指令，`!` 不經 hook、內容由大腦把關。
+- **問卷核准**（Mike 用手機打不了 `!` 時）：照 reason 附的題目用 AskUserQuestion **原封不動**問——一題、單選、header `核准`，選項 `放行`（description `執行上列動作`）與 `不放行`（description `不執行`），不帶 preview 等額外欄位；Mike 選放行後 10 分鐘內**原樣重跑同一個工具呼叫**（整個 tool_input 含 `description`／`timeout`／`run_in_background`，與 cwd 一字不差）。多支守衛各附題目就逐一問、全放行才重跑；任一支沒附題目＝不可核准，只能 Mike `!`。核准只認 Mike 親手在主 session 作答，大腦不得經 subagent、cmux-cua、pty 或寫對話紀錄代答。
 - root 指令一律請 Mike 在真終端機（cmux 另開 terminal pane 或 Terminal.app）貼，`!` 模式沒有 tty；只給 install-guards 印出的 `/usr/bin/sudo` 指令或 /guards 的總開關原文，不讓 root 執行 repo 裡的程式。
-- **沒有守衛的狀態**：總開關已移除、部署中途失敗、或 `install-guards status` 報 `NOT-INSTALLED`、或 STALE 裡 `managed-settings.d/50-mike-guards.json` 那項為 `缺少`／`不可讀`／`不是一般檔` → 完全沒有守衛（使用者層不掛同名 hook）。此時本節列為 deny 或硬擋的動作一律視同已被 deny：大腦不自己跑，交 Mike `!`；記進 wip.md，載入 /guards 照原文修復後重新部署。其他 STALE（版本或權限不符、rollback 後的預期 STALE）不等於沒有守衛，載入 /guards 照原文處理。Mike 提到貼過總開關、或懷疑守衛沒生效 → 大腦先跑 `install-guards status`（讀取、不需 root，指令見 /guards）。
+- **沒有守衛的狀態**：總開關已移除、部署中途失敗、或 `install-guards status` 報 `NOT-INSTALLED`、或 STALE 裡 `managed-settings.d/50-mike-guards.json` 那項為 `缺少`／`不可讀`／`不是一般檔` → 完全沒有守衛（使用者層不掛同名 hook）。此時先載入 /guards，本節與 /guards 列為 deny 或硬擋的動作一律視同已被 deny：大腦不自己跑，交 Mike `!`；記進 wip.md，照 /guards 原文修復後重新部署。其他 STALE（版本或權限不符、rollback 後的預期 STALE）不等於沒有守衛，載入 /guards 照原文處理。Mike 提到貼過總開關、或懷疑守衛沒生效 → 大腦先跑 `install-guards status`（讀取、不需 root，指令見 /guards）。
 - **何時載入 /guards**：deny 原因不足以判斷下一步或可否核准、部署／重裝系統層守衛、hook 全擋或報例外要救援、改任何 hook／守衛程式或其規則。
 
 ---
@@ -124,6 +113,5 @@
 | --- | --- |
 | 派工形式／同時上限／探路判定／cmux pane 紀律／未動工即死 | /feature「派工紀律」 |
 | Browser 自動化工具鏈（playwright-cli／MCP／cmux 內嵌瀏覽器） | /browser-tools |
-| 階段顯示（`phase set`／`clear`） | /feature-flow「階段顯示」 |
 | 退件回饋迴路 | memory `rejection-log` |
 | 守衛完整規則（deny 分類、問卷核准細節、OS 層部署、救援、已接受殘留） | /guards |

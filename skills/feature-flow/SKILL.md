@@ -55,14 +55,14 @@ git worktree add ../<repo名>-wt-<task-slug> -b wt/<需求slug>/<task-slug> feat
 3. **合併閘門證據**（repo 有 `~/.claude/checks/<key>/verify.json` 時）：在 feature worktree（已壓成一顆、rebase 完、工作區乾淨）跑 `~/.claude/bin/verify-run --repo <feature worktree> --record`，要 `RESULT PASS` 且印 `RECORDED`。
 4. 在主 checkout：`git -C <主checkout> branch --show-current` 確認是 dev → `git merge --ff-only feature/<需求slug>`（必為 fast-forward；不能 ff 代表前兩步沒做對，停下查）。
    - 主 checkout 為 `~/.claude` 時大腦直接跑 `git -C /Users/mike/.claude merge --ff-only feature/<需求slug>`（必須是這個單段形狀，`cd` 後不帶 `-C` 或其他 merge 形狀都被擋）：第 3 步的 verify-run 紀錄在就放行，缺紀錄被 deny（不可核准）→ 先補第 3 步；會改到 `state/`、`bin/install-guards`、`settings.json`、`settings.local.json` 時被 deny 並附核准題目 → 問卷核准或 Mike `!`。合併後大腦照常做第 5 步，push 另走 /push。其他 repo 不變。
-5. **合併後重驗**（merge queue 的後半）：dev 前進過的需求 → 在主 checkout 就地重跑本需求改動面的驗收證據（指令同 /verify 第 4 步）。
+5. **合併後重驗**（merge queue 的後半）：dev 前進過的需求 → 在主 checkout 就地重跑本需求改動面的**整套**驗收證據（指令形式同 /verify 第 4 步「合併後重驗」）。
    - 失敗 → **不刪 feature 分支**，`git revert <該顆 commit>` 或掛待修回報；dev 未 push，可安全回退。主 checkout 為 `~/.claude` 時 revert 交 Mike `!`。
    - dev 沒前進過（單需求串行）→ 本步零成本跳過。
-   - **守衛重新安裝**（主 checkout 為 `~/.claude`、重驗通過、本需求改到守衛清單內檔案：`hooks/bash_guard.py`、`hooks/file_guard.py`、`hooks/remote_access_guard.py`、`hooks/reviewer_gate.py`、`hooks/approval.py`、`hooks/push_command.py`、`hooks/prod_targets.json`、`bin/gate-evidence`、`bin/push-plan`、`bin/verify-run`）：大腦跑 `/Library/Developer/CommandLineTools/usr/bin/python3 -I -S -B ~/.claude/bin/install-guards stage --commit $(git -C ~/.claude rev-parse HEAD)` → 把 diff 貼給 Mike → 請 Mike 在終端機（cmux 另開 terminal pane 或 Terminal.app）貼輸出最後一行的 root 指令（`!` 模式沒有 tty，sudo 讀不到密碼）→ 大腦跑 `/Library/Developer/CommandLineTools/usr/bin/python3 -I -S -B ~/.claude/bin/install-guards status --commit <同一 hash>` 必為 `UP-TO-DATE` → 生效實測：大腦用 **Monitor 工具**送 `git push --force /nonexistent/x HEAD:probe`，必須被 deny（使用者層沒有守衛 matcher 涵蓋 Monitor，被擋才證明 managed 守衛生效；force push 硬擋、守衛不在時也推不出去）；另在新 session 以 `CLAUDE_CODE_SHELL_PREFIX=<一支 exit 0 的暫存腳本> claude -p --output-format stream-json` 啟動做同一探針，必須仍被 deny——通過判準是從 stream-json 的 tool_result 確認含 bash_guard 的 deny reason「硬擋：force push」，不看模型自述；結果不符 → 停下回報，不進第 6 步。root 指令中途失敗或 status 為 STALE → 先請 Mike 在終端機貼總開關，再重新 stage 修復。
+   - **守衛重新安裝**（主 checkout 為 `~/.claude`、重驗通過）：本需求改到 /guards 列的守衛清單檔案 → 照 /guards「部署」步驟重裝並探針；不通過不進第 6 步。
    - **graft 圖重建**（主 checkout 有 `graft/` 才做）：合併後主 checkout 的圖已過期，重驗前先 `graft build --lsp --no-gitignore --no-ignore .`；大腦 session 的 hook 不會碰主 checkout，這裡是唯一更新點。
 6. 通過 → `git branch -d feature/<需求slug>` ＋ 清 feature worktree（三步同上）。
 7. **map delta 更新**（該 repo 在 `~/.claude/maps/` 有 map 才做）：本需求觸及的 map 條目逐條校正（function 改名/搬家/消費者增減），該區塊「最後核對」戳更新為今日＋dev 新 hash；沒觸及任何 map 條目則跳過。
-8. **三清**（工程死亡點）：`~/.claude/bin/phase clear`、刪本工程 wip.md（未結裁示與已接受風險先搬 ADR 或 repo CLAUDE.md，否則隨檔死亡）、本案 memory 檔移至 `memory/archive/`（更新其 INDEX）並刪 MEMORY.md 索引行（若有）、刪本需求 e2e spec 目錄（`~/.claude/e2e/specs/<repo>-<需求slug>/`，若有）。
+8. **三清**（工程死亡點）：刪本工程 wip.md（未結裁示與已接受風險先搬 ADR 或 repo CLAUDE.md，否則隨檔死亡）、本案 memory 檔移至 `memory/archive/`（更新其 INDEX）並刪 MEMORY.md 索引行（若有）、刪本需求 e2e spec 目錄（`~/.claude/e2e/specs/<repo>-<需求slug>/`，若有）。
 9. 停下。push 走 **/push**。
 
 ### Commit 訊息精簡規則（dev 上那顆）
@@ -91,8 +91,3 @@ git worktree add ../<repo名>-wt-<task-slug> -b wt/<需求slug>/<task-slug> feat
 - 改 `~/.claude/settings.json`：大腦把新版寫到 scratchpad、貼 diff，由 Mike `! cp <scratchpad 檔> ~/.claude/settings.json`（hook 對 `~/.claude` 的 `state/`、`bin/install-guards`、`settings.json`、`settings.local.json` 寫入一律 deny，Edit／Write 可問卷核准）。
 - **清 worktree 前先 `git status`**：工人回報「乾淨」不一定準（實測遇過工人改完更好的版本沒 commit 就回報）。
 - 不 push 任何分支（push 只發生在 /push）。清理只用 `-d` / `remove`，絕不 `-D` / `--force`（hook 硬擋）。
-
-## 階段顯示（statusline）
-
-- 進有階段性的 lane（/solo、/feature、/bug、/mega）時宣告階段：`~/.claude/bin/phase set 'feature brief▸派工▸[驗收]▸review▸commit'`（單行、`▸` 串接、當前階段 `[]` 框、開頭 lane 名）。
-- 每次階段轉換重新 `phase set`；lane 收尾（commit 完）`~/.claude/bin/phase clear`。

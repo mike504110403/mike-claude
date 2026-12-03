@@ -15,12 +15,15 @@ description: done≠done 驗收積木：工人回報後大腦親驗的固定步�
 1. **確認 commit 存在**：`git -C <worktree> log --oneline -5`。要驗的是「即將被合併的那個 commit 裡有什麼」——用 `git show <branch>:<path>` 或 `git diff <base>..<branch>`，**不要 grep worktree 現況**（工作目錄可能有未 commit 的內容，合併進去的分支不含它）。
 2. **範圍對帳**：`~/.claude/bin/diff-surface --repo <worktree> --base <切自的 commit> --scope-from <brief.md>` 的「範圍對照」——越界檔（scope creep）與未動的範圍項都要追；brief 沒存成檔或印「未做對照」時，退回 `git diff --stat` 對 brief 範圍欄人工對。
 3. **抽讀關鍵檔**：不信回報宣稱的規格版本，以 commit 內容為準。
-4. **親跑可執行證據**：跑什麼**唯一依據全域 CLAUDE.md「改動面 × 驗證義務」矩陣**（本檔不重抄，防漂移）；指令形式如下：
-   - repo 有 `~/.claude/checks/<key>/verify.json` → 一律 `~/.claude/bin/verify-run --repo <worktree> --base <切自的 commit>`（MISSING_ENV 只在帶 `--base` 時掃描），貼結果表與 `RESULT` 行；`NEW_FAIL`、`UNPARSED_FAIL`、`NO_VERBOSE`、`MISSING_ENV` 逐行讀（旗標語意見 `verify-run --help`）。結果表 `SKIP` 欄非零 → 判讀該保證是否真的被驗到（依 VERIFICATION-TRAPS「SKIP 也是綠」），在回報明寫；kind go 的 SKIP 預設阻擋（`SKIP_FAIL`，已裁定的合法 SKIP 登記於 `skip_allow`），generic 不適用。基線本來就紅時加 `--baseline-ref <base ref>` 只讓「base 沒有的新增失敗」算 NEW（不可吸收項照擋；不可搭 `--record`，合併閘門紀錄仍須全吸收）；用 `--baseline-ref` 時，結果表前的 `BASELINE <commit> <ref>` 行要連同結果表一起貼，才分辨得出這是基線版 PASS。
-   - 沒有 → 沿用 ~/.claude/PROJECTS.md「驗證指令與已知基線」表，並在首次驗證時補一份 verify.json（格式看 `verify-run --help`）。
-   - PROJECTS.md 該 repo 條目中**依改動路徑條件執行**的指令（如「碰到 X 才加跑 Y」）verify.json 表達不了，有 verify.json 時仍照條目另跑。
+4. **可執行證據**：跑什麼**唯一依據全域 CLAUDE.md「改動面 × 驗證義務」矩陣**（本檔不重抄，防漂移）。
+   - **派工 lane、repo 有 `~/.claude/checks/<key>/verify.json` → 不重跑整套**：工人回報須附整套驗收的實際輸出（每支 exit code 與總結行），未附視同未完成。大腦只抽查兩件事：(a) 用 `verify-run --repo <worktree> --base <切自的 commit> --only <相關 name>` 重跑與本次改動直接相關的項目（env 注入與 MISSING_ENV 掃描才會生效；不要直接跑 `go test` 抽查，DSN 類會靜默 SKIP）；(b) `git -C <worktree> rev-parse HEAD` 等於工人附的 commit hash。整套由合併閘門（/feature-flow 階段四第 3 步 `verify-run --record`）負責。
+   - **派工 lane 但 repo 沒有 verify.json**：合併閘門不會跑，大腦照下方形式親跑整套（並補一份 verify.json，之後就適用上一條）。
+   - **合併後重驗**（/feature-flow 階段四第 5 步）一律跑整套。
+   - 直改 lane（沒有工人）、沒有 verify.json 的派工 lane、合併後重驗，指令形式如下：
+     - repo 有 `~/.claude/checks/<key>/verify.json` → 一律 `~/.claude/bin/verify-run --repo <worktree> --base <切自的 commit>`（MISSING_ENV 只在帶 `--base` 時掃描），貼結果表與 `RESULT` 行；`NEW_FAIL`、`UNPARSED_FAIL`、`NO_VERBOSE`、`MISSING_ENV` 逐行讀（旗標語意見 `verify-run --help`）。結果表 `SKIP` 欄非零 → 判讀該保證是否真的被驗到（依 VERIFICATION-TRAPS「SKIP 也是綠」），在回報明寫；kind go 的 SKIP 預設阻擋（`SKIP_FAIL`，已裁定的合法 SKIP 登記於 `skip_allow`），generic 不適用。基線本來就紅時加 `--baseline-ref <base ref>` 只讓「base 沒有的新增失敗」算 NEW（不可吸收項照擋；不可搭 `--record`，合併閘門紀錄仍須全吸收）；用 `--baseline-ref` 時，結果表前的 `BASELINE <commit> <ref>` 行要連同結果表一起貼，才分辨得出這是基線版 PASS。
+     - 沒有 → 沿用 ~/.claude/PROJECTS.md「驗證指令與已知基線」表，並在首次驗證時補一份 verify.json（格式看 `verify-run --help`）。
+     - PROJECTS.md 該 repo 條目中**依改動路徑條件執行**的指令（如「碰到 X 才加跑 Y」）verify.json 表達不了，有 verify.json 時仍照條目另跑。
    - **基線只決定歸屬、不決定豁免**：`known_fail` 吸收的基線紅照列順路發現，新增紅才擋驗收。
-   - 工人未附實際執行輸出，視同未完成。
    - **截圖類證據不 Read 進大腦 context**：工人／reviewer 附的截圖存檔即可，判讀交 subagent 回報結論（唯一依據全域「Context 預算紀律」截圖列）。
    - 帶變異證明的：抽查時**選工人沒做過的變異**，一律用 `~/.claude/bin/mutate --file <檔> --sed '<替換式>' --test '<測試指令>' [--cwd <目錄>]` 一鍵跑完「備份→套變異→印 diff→跑測試→還原」（單條模式 exit 0＝紅（防護有效）、4＝變異存活、3＝沒套上或編譯失敗（印 `COMPILE_RED`，不算紅）；批次模式見 `bin/mutate` 檔頭）。腳本不可用時手工循環仍守：diff 非空、非全註解、用 cp 備份還原而非 `git checkout --`。批次：`bash ~/.claude/bin/mutate --batch <brief>.mutations [--cwd <目錄>]`，結果表與逐條 log 落 `--out`（預設 `<清單檔所在目錄>/mutate-out/`）；大腦抽查仍用單條模式。
    - **多工人同時待驗**：編譯級證據可 `run_in_background` 同時發起（同時最多 3 條，RAM 考量）——背景平行只重疊等待，**merge／進下一站前必須逐一讀回每個背景任務的完整輸出**，不看 exit code（下方 gate 紀律的 FAILED-but-exit-0 實例同樣適用）。

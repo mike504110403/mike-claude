@@ -23,7 +23,7 @@
                       worktree 為 true；unborn HEAD（空樹 base＋--include-worktree 才走得到）head 與 checkout_head 記 null。
                       寫入是同目錄暫存檔＋os.replace，state 目錄新建時為 0700。最後印 RECORDED <路徑>
                       （搭配 --json 時印到 stderr，stdout 維持單一 JSON）。
-                      紀錄的讀取與放行契約（有效期、路徑比對、HEAD 綁定）見 hooks/reviewer_gate.py 檔頭。
+                      紀錄的讀取與放行契約（有效期、路徑比對）見 hooks/reviewer_gate.py 檔頭。
 
 全 repo 總審（沒有可比對的 base）：--base 給空樹 `git hash-object -t tree /dev/null`，
   比對對象就是整個 HEAD（或加 --include-worktree 含工作目錄）。

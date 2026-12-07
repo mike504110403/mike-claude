@@ -23,7 +23,7 @@ def validate():
     required = [ROOT / "assets" / "AGENTS.md", ROOT / "install.py", ROOT / "README.md", ROOT / "tests" / "test_workflow.py"]
     required += [ROOT / "assets" / "skills" / name / "SKILL.md" for name in skill_names]
     required += [ROOT / "assets" / "agents" / (name + ".toml") for name in agent_names]
-    required += [ROOT / "assets" / "hooks" / name for name in ("common.py", "guard.py", "format_changed.py")]
+    required += [ROOT / "assets" / "hooks" / name for name in ("common.py", "guard.py", "format_changed.py", "comment_check.py", "delegate_log.py")]
     missing = [str(path.relative_to(ROOT)) for path in required if not path.is_file()]
     if missing:
         raise ValueError("Missing required assets: " + ", ".join(missing))

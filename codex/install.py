@@ -158,12 +158,19 @@ def validate_hooks(value):
 def owned_groups(home):
     hook_root = home / "workflow" / "mike" / "hooks"
     result = {}
-    for event, script, matcher in (("PreToolUse", "guard.py", "^(Bash|apply_patch|Edit|Write)$"), ("PostToolUse", "format_changed.py", "^(apply_patch|Edit|Write)$")):
+    for event, script, matcher, timeout in (
+            ("PreToolUse", "guard.py", "^(Bash|apply_patch|Edit|Write)$", 90),
+            ("PostToolUse", "format_changed.py", "^(apply_patch|Edit|Write)$", 90),
+            ("PostToolUse", "comment_check.py", "^(apply_patch|Edit|Write)$", 10),
+            ("SubagentStop", "delegate_log.py", None, 10)):
         # Use Windows command-line quoting; validate the target hook runtime separately.
         command = (subprocess.list2cmdline([sys.executable, str(hook_root / script)])
                    if os.name == "nt" else
                    "{} {}".format(shlex.quote(sys.executable), shlex.quote(str(hook_root / script))))
-        result[event] = [{"matcher": matcher, "hooks": [{"type": "command", "command": command, "timeout": 90, "statusMessage": "Mike workflow: {}".format(script)}]}]
+        group = {"hooks": [{"type": "command", "command": command, "timeout": timeout, "statusMessage": "Mike workflow: {}".format(script)}]}
+        if matcher is not None:
+            group = {"matcher": matcher, **group}
+        result.setdefault(event, []).append(group)
     return result
 
 

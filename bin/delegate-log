@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""delegate-log：hooks/delegate_log.py 所寫紀錄的補記與彙總。
+
+  delegate-log mark <agent_id> --findings N --accepted M [--note TEXT]   追加 {"kind":"mark"} 一筆
+  delegate-log report [--days 14]                                         依 agent_type 彙總近 N 天
+
+路徑 $DELEGATE_LOG_PATH，預設 ~/.claude/metrics/delegate-log.jsonl。
+report 口徑：同一 agent_id 續聊會有多筆 stop，只算一次委派，以第一筆 stop 的時間決定是否在窗口內。
+  次數＝委派數（不同 agent_id 的個數）。
+  duration＝首次交付耗時（第一筆 stop 的 duration_s；續聊的 transcript 含兩次執行之間的閒置，後續 stop 不採用）。
+  mark 取同一 agent_id 檔內最後一筆，填累計值（finding 與成立都是該 agent_id 全部交付的總和）；對不到窗口內 stop 的 mark 不計。
+型別或欄位不合格的行（agent_id／agent_type 非字串或 null、ts 不帶時區、數值欄位型別錯）一律略過。
+"""
+import argparse
+import json
+import os
+import statistics
+import sys
+from datetime import datetime, timedelta, timezone
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "hooks"))
+from delegate_log import append_line, log_path
+
+NO_TYPE = "(none)"
+HEADERS = ("agent_type", "runs", "median_s", "findings", "accepted", "rate")
+
+
+def parse_ts(text):
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except (AttributeError, ValueError):
+        return None
+    return parsed if parsed.tzinfo else None
+
+
+def is_count(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def is_str_or_null(value):
+    return value is None or isinstance(value, str)
+
+
+def is_valid(record):
+    kind = record.get("kind")
+    if kind == "stop":
+        duration = record.get("duration_s")
+        return (all(key in record for key in ("agent_id", "agent_type", "duration_s"))
+                and is_str_or_null(record.get("agent_id")) and is_str_or_null(record.get("agent_type"))
+                and (duration is None or (isinstance(duration, (int, float)) and not isinstance(duration, bool))))
+    if kind == "mark":
+        return isinstance(record.get("agent_id"), str) and is_count(record.get("findings")) and is_count(record.get("accepted"))
+    return False
+
+
+def read_records(path):
+    records = []
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            ts = parse_ts(record.get("ts")) if isinstance(record, dict) else None
+            if ts and is_valid(record):
+                records.append((record, ts))
+    return records
+
+
+def positive_int(text):
+    try:
+        value = int(text)
+    except ValueError:
+        value = 0
+    if value < 1:
+        raise argparse.ArgumentTypeError("須為正整數")
+    return value
+
+
+def command_mark(args):
+    if not 0 <= args.accepted <= args.findings:
+        print("accepted 須介於 0 與 findings 之間", file=sys.stderr)
+        return 2
+    append_line(log_path(), {"kind": "mark", "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                             "agent_id": args.agent_id, "findings": args.findings, "accepted": args.accepted, "note": args.note})
+    return 0
+
+
+def window_stops(records, days):
+    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+    first_stops = {}
+    for index, (record, ts) in enumerate(records):
+        if record["kind"] == "stop":
+            first_stops.setdefault(record["agent_id"] or f"\0{index}", (record, ts))
+    return [record for record, ts in first_stops.values() if ts >= cutoff]
+
+
+def summarize(stops, marks):
+    groups = {}
+    for stop in stops:
+        groups.setdefault(stop["agent_type"] or NO_TYPE, []).append(stop)
+    rows = []
+    for agent_type, items in groups.items():
+        durations = [s["duration_s"] for s in items if s["duration_s"] is not None]
+        matched = [marks[s["agent_id"]] for s in items if s["agent_id"] in marks]
+        findings = sum(m["findings"] for m in matched)
+        accepted = sum(m["accepted"] for m in matched)
+        rows.append((agent_type, len(items),
+                     f"{statistics.median(durations):.1f}" if durations else "-",
+                     findings, accepted,
+                     f"{round(100 * accepted / findings)}%" if findings else "-"))
+    return sorted(rows, key=lambda row: (-row[1], row[0]))
+
+
+def format_table(rows):
+    cells = [HEADERS] + [tuple(str(c) for c in row) for row in rows]
+    widths = [max(len(row[i]) for row in cells) for i in range(len(HEADERS))]
+    return "\n".join("  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip() for row in cells)
+
+
+def command_report(args):
+    path = log_path()
+    records = read_records(path) if os.path.exists(path) else []
+    if not records:
+        print("尚無紀錄")
+        return 0
+    marks = {record["agent_id"]: record for record, _ in records if record["kind"] == "mark"}
+    stops = window_stops(records, args.days)
+    if not stops:
+        print(f"近 {args.days} 天尚無紀錄")
+        return 0
+    print(format_table(summarize(stops, marks)))
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="delegate-log")
+    sub = parser.add_subparsers(dest="command", required=True)
+    mark = sub.add_parser("mark")
+    mark.add_argument("agent_id")
+    mark.add_argument("--findings", type=int, required=True)
+    mark.add_argument("--accepted", type=int, required=True)
+    mark.add_argument("--note")
+    report = sub.add_parser("report")
+    report.add_argument("--days", type=positive_int, default=14)
+    args = parser.parse_args()
+    return command_mark(args) if args.command == "mark" else command_report(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

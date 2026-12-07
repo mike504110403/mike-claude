@@ -7,6 +7,7 @@
 - 本 repo 的主幹是 `main`。需求在隔離 worktree 完成，主 checkout 不切分支；合併與提交由主代理串行處理。其他專案依其自身規則決定基底，不能把本 repo 的 `main` 推廣到其他 repo。
 - 修改 Codex 行為從 `codex/` 的來源下手。只有修改共同用途或安裝入口時才碰根檔；來源與 live `~/.codex`、`~/.agents/skills` 是不同部署位置。
 - 工作流程式、技能、agent 與安裝說明進 Git；credentials、auth、sessions、SQLite、備份、log、使用者的個人設定不進 Git。
+- 新增一條文字規則（CLAUDE.md、skills、agents），同一顆 commit 要刪掉或合併一條既有規則。
 - 不把工作區已有的 `settings.json` 個人變更加入任務提交。逐檔 stage，驗收與 review 後 commit；push 必須獲得 Mike 明確授權。
 
 ## Codex 適配

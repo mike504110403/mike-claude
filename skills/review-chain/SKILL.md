@@ -72,13 +72,14 @@ reviewer 通過且改動已 commit 後，大腦親跑（證據綁檔案內容，
 - reviewer 只讀不改；發現的既有問題照「既有問題不處理」判準，列一行即可。
 - **reviewer prompt 常備一句「只跑你要驗證的具體測試或探針，不重跑整套；不跑任何 router／DB 整合測試、不對測試庫下 SQL」**：整套由工人回報與合併前的 `verify-run --record` 負責；工人與大腦的專屬測試庫同時只能有一個 `go test`，reviewer 在工人 worktree 跑 router 測試會撞掉大腦的驗收。reviewer 要 runtime 證據 → 標 PLAUSIBLE 並向大腦要；gofmt／build／vet／純單元包（無 TestMain 的 package）可跑。
 - **reviewer prompt 必內聯 `~/.claude/ledgers/<repo>.md` 裡與本次改動面相關、且已標「Mike 裁示不修／非雷／勿再報」的條目**：reviewer 看不到 ledger，漏內聯就會把已裁定項當新發現重報，浪費一輪複核。**但裁示的前提若被本次改動改變（例：GA 拿掉後，原本只是第二層的 fail-open 變成唯一授權層），該條要重新上 Mike 討論桌，不是照舊沉默。**
-- **runtime 行為斷言只能標 PLAUSIBLE**：reviewer 說「這個錯不會影響流程」這類 runtime 行為判斷，推得再細都不得作為放行理由——要 runtime 證據（實跑重現）才算定案。
+- **runtime 行為斷言要重現才定案（本條是重現判定的唯一出處）**：放行方向——「這個錯不會影響流程」推得再細都不得作為放行理由。打回方向——「會壞／會算錯／會漏擋／可被利用」的發現要附失敗測試或「具體輸入 → 實際錯誤輸出」；附不出的 reviewer 標 PLAUSIBLE。大腦處置 PLAUSIBLE：30 秒能自查就自查；查不完時，金流、認證、DB、資料遺失類 → 派工人寫失敗測試，紅了打回、綠了結案；其餘類降為建議、不打回。讀碼即可確認的結構性問題（穩定性、設計、可維護、命名、smell、註解）不需重現。
 
 ## 打回與收工
 
-- 任一 reviewer 打回 → 退回修復（重派或直改，依 lane）。修復輪指令紀律：帶測試的 major 一律要求附雙向變異輸出（移除修復→紅）；reviewer 的 MINOR 備註若指向輸入空間缺口或 30 秒可查證的邊界值，當場升級成明確要求，不放行帶病合併。
+- 任一 reviewer 打回 → 退回修復（重派或直改，依 lane）。修復輪指令紀律：帶測試的 major 一律要求附雙向變異輸出（移除修復→紅）；reviewer 的 MINOR 備註若指向 30 秒可查證的輸入空間缺口或邊界值，當場升級成明確要求，不放行帶病合併。
 - **修復輪跨軸指派**：發給每個 reviewer 的複確認訊息附**全部指派項清單**（標明各項屬哪軸、由誰確認）——只給單軸自己的條目會造成資訊差誤報 scope creep。
 - **重審與複確認一律 SendMessage 原 reviewer 續聊**（帶該 subagent 的 agent id；context 已熱、免全量重讀 repo）；原 reviewer 續聊失敗才開新 agent。
 - **重跑範圍按嚴重度分層**：修的含 **MAJOR/BLOCKER** → 修完重跑**整條觸發鏈**（修復輪是新錯高發區）；修的**只有 MINOR** → 只重跑打回的那隻確認修復。修的項目只有註解類（刪除／減量／改寫註解，未動邏輯）時，視同 MINOR 層級：只重跑 code-reviewer、不觸發整鏈重跑、不需 Mike 差異重測。
 - **Mike 手測的差異重測**：修復含 MAJOR/BLOCKER 且碰前端檔 → 給 Mike「只需重測這幾條路徑」的差異清單＋該 fix 的 `git diff --stat`（檔名讓 Mike 可自行覆核大腦的判斷）；只修 MINOR、只修註解類（見上條）或純後端修復 → 不回頭找 Mike，沿用原手測結果。
-- reviewer 全數通過 → subagent implementer 做完已自行結束、不需收；具名 teammate 才 **TaskStop** 收掉（reviewer 是 subagent，同樣不需收）；記退件依全域迴饋迴路。
+- **每個 reviewer 首輪報告判完記一筆**：`~/.claude/bin/delegate-log mark <agent_id> --findings <報告列的發現數，不含通過項與殘留候選> --accepted <大腦要求修的條數>`；每個 reviewer 只記首輪報告，續審不再記；含高風險 PLAUSIBLE 的等工人測試紅綠出來才記。
+- reviewer 全數通過 → 只有具名 teammate 要 **TaskStop**，subagent 自行結束；記退件依全域迴饋迴路。

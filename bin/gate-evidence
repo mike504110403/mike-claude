@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""push 閘門的證據工具：證據綁「路徑＋檔案內容 hash」，不綁 commit hash（/feature 合併回 dev 會壓成一顆）。
+"""push 閘門的證據工具：證據綁「路徑＋檔案內容 hash」，不綁 commit hash（/dispatch 合併回 dev 會壓成一顆）。
 
   record  為當前範圍全部敏感檔寫入一種證據
   check   exit 0＝無敏感檔或證據齊全；1＝缺證據；2＝無法判定

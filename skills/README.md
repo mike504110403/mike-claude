@@ -10,10 +10,12 @@
 
 **不採用整包／plugin**：他的體系以單 agent + issue tracker 為中心（ask-matt、triage、to-spec、to-tickets、implement、wayfinder、wizard），與大腦-工人架構衝突；plugin 是唯讀整包，與挑零件策略衝突。
 
+已封存至 `skills-archive/`（不載入）：`writing-great-skills`、`code-review`、`setup-pre-commit`、`grill-with-docs`，另有 `flutter-tester`、`owasp-mobile-security-checker`、`statusline-switch`。
+
 **更新方式**：重新 clone repo 對照 diff 手動同步。
 
 ## 借鏡改造記錄
 
 - `/office-hours` 併入 grilling 三原則（一次一題、附建議答案、事實自查）。
 - `code-reviewer` agent 加入 Spec 軸 + Fowler 12 條 smell 基線。
-- 「大工程先探路」（現 /mega lane）借鏡 wayfinder 概念；回報風格借鏡 i-have-adhd。
+- 「大工程先探路」（現 /dispatch 的「先解決策與拆波」段）借鏡 wayfinder 概念；回報風格借鏡 i-have-adhd。

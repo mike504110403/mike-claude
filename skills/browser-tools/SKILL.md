@@ -1,6 +1,6 @@
 ---
 name: browser-tools
-description: 瀏覽器與桌面自動化工具選擇的唯一 source（playwright-cli／Playwright MCP／chrome-devtools MCP／cmux 內嵌瀏覽器 tab／cmux Computer Use 原生 app 代操）。ui-reviewer、/auto-e2e、/bug、/verify、/local-stack、/crawl4ai 涉及瀏覽器時引用；大腦要開瀏覽器給 Mike 看、或選自動化工具時載入。
+description: 瀏覽器與桌面自動化工具選擇的唯一 source（playwright-cli／Playwright MCP／chrome-devtools MCP／cmux 內嵌瀏覽器 tab／cmux Computer Use 原生 app 代操）。ui-reviewer、/auto-e2e、/diagnose、/verify、/local-stack、/crawl4ai 涉及瀏覽器時引用；大腦要開瀏覽器給 Mike 看、或選自動化工具時載入。
 ---
 
 # /browser-tools — 瀏覽器工具鏈
@@ -24,7 +24,7 @@ description: 瀏覽器與桌面自動化工具選擇的唯一 source（playwrigh
 
 - 一律 `"$CMUX_BUNDLED_CLI_PATH" new-surface --type browser --pane <ref> --url <url> --focus false`。
 - `<ref>` 選法：已有瀏覽器 tab → 加進它所在 pane；沒有 → 加進右欄最上的既有 pane（`list-panes --json` 的 `pixel_frame` 判定，非主 pane）。
-- **禁用 `browser open`**（會開 split pane）；開完 `focus-pane --pane <主pane>` 拉回焦點；任務收尾 `close-surface --surface <ref>` 清掉自己開的 tab（pane 紀律唯一依據 /feature「派工紀律」）。
+- **禁用 `browser open`**（會開 split pane）；開完 `focus-pane --pane <主pane>` 拉回焦點；任務收尾 `close-surface --surface <ref>` 清掉自己開的 tab（pane 紀律唯一依據 /dispatch「派工紀律」）。
 - 非 cmux 環境（無 `$CMUX_BUNDLED_CLI_PATH`）跳過、退回回報 URL。
 
 ## cmux Computer Use

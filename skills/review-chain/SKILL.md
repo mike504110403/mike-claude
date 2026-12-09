@@ -1,6 +1,6 @@
 ---
 name: review-chain
-description: Review chain 積木：reviewer 觸發（diff-surface）、review 對照物、打回重跑與收工規則。/feature 與 /solo 在 /verify 通過後呼叫。
+description: Review chain 積木：reviewer 觸發（diff-surface）、review 對照物、打回重跑與收工規則。/dispatch 與 /direct 在 /verify 通過後呼叫。
 ---
 
 # /review-chain — 審查鏈
@@ -17,7 +17,7 @@ lane 只決定執行形態，不決定檢查強度：repo 有 `~/.claude/checks/
 
 - 大腦對該 worktree 跑 `~/.claude/bin/diff-surface --repo <worktree realpath> --base <切自的 commit> --record`；**改動未 commit（直改 lane）時加 `--include-worktree`**。以它輸出的「命中類別／reviewer」為準；清單是**下限**（`--help`：「reviewer 段是下限，不是完整清單」），下方人工補充表可加派。
 - `--record` **每個需求開審前跑一次；修復輪重派 reviewer 前一律再跑一次，確認 reviewer 組合與 `lane 下限` 沒變（修復輪新命中 migration、認證、金流等類別要加派對應 reviewer、必要時升級 lane）**。重跑結果的 `lane 下限` 高於當前 lane → 依跳線升級。
-- **/quick 例外**：不派 code-reviewer；DB schema 命中 → db-reviewer；nginx 命中 → code-reviewer 加 nginx 檢查項；其餘不派（金流／認證在 /quick 第 3 步已升級，到不了這裡）。
+- **/direct ≤3 檔例外**（≤3 檔、行為變更小、範圍一眼見底，且有既有測試／typecheck 網接得住，四條全成立）：不派 code-reviewer；DB schema 命中 → db-reviewer；nginx 命中 → code-reviewer 加 nginx 檢查項；其餘不派（金流／認證在 /direct 第 3 步已升級，到不了這裡）。
 - `reviewer_gate.py` 會擋：reviewer prompt 要**單獨寫出 worktree 根路徑**（realpath，前後以空白或標點分隔；只引用其下檔案不算）；紀錄 3 小時內有效，HEAD 前進（修復輪 commit）不失效。SendMessage 續審不經閘門。
 - 非 git 專案：prompt 寫字面「diff-surface: N/A（非 git）」。全 repo 總審：`--base` 給空樹 `git hash-object -t tree /dev/null`。
 
@@ -50,7 +50,7 @@ reviewer 通過且改動已 commit 後，大腦親跑（證據綁檔案內容，
 1. 工人完成 → /verify 機器證據。
 2. 起 /local-stack，先驗前端 API 位址指向地端——判準與 env 分層查法**唯一依據 /vue-dev「瀏覽器實測」0-1 步**。
 3. 通知 Mike：測試入口＋本次改動的重點路徑清單（brief 實測步驟彙整）。
-4. **Mike 手測確認需求**。需求有調整 → 先同步更新 brief 與邊界卡（超出邊界卡的變動依 /feature 規則回 Mike 重議）→ 再改（派工或直改）→ 回 /verify → 再手測。
+4. **Mike 手測確認需求**。需求有調整 → 先同步更新 brief 與邊界卡（超出邊界卡的變動依 /dispatch 規則回 Mike 重議）→ 再改（派工或直改）→ 回 /verify → 再手測。
 5. 需求定案後才跑 diff-surface `--record`、派 reviewer。Mike 未回覆手測 → reviewer 不先跑，停在第 4 步等人，不阻塞其他需求開工。
 
 - **截圖處理**（唯一依據全域「Context 預算紀律」截圖列）：通知 Mike 時講明「畫面問題請給**截圖檔案路徑**」，不要直接貼圖；Mike 已貼進來的圖不重複 Read、不叫重貼；reviewer／工人側視覺證據存檔交 subagent 判讀。
@@ -58,14 +58,14 @@ reviewer 通過且改動已 commit 後，大腦親跑（證據綁檔案內容，
 
 ## Review 對照物（Spec 軸拿什麼審）
 
-- /feature、/bug 大修：該工人的 **brief**。
-- /solo：大腦的**任務描述**（宣告文擴寫成 2-4 句：要做什麼、為什麼、預期行為邊界）。
+- /dispatch、/diagnose 大修：該工人的 **brief**。
+- /direct：大腦的**任務描述**（宣告文擴寫成 2-4 句：要做什麼、為什麼、預期行為邊界）。
 - 沒給對照物，reviewer 會明講「Spec 軸跳過」——那是大腦漏給，不是 reviewer 的錯。
 
 ## 派工紀律
 
-- diff-surface 命中（含人工加派）的 reviewer **一律同一則訊息一波派完**（多個 Agent 呼叫放同一 block），不逐個等回報；打回修復後重跑全鏈同樣一波派。唯一例外：動用 chrome-devtools MCP 的 agent（僅剩效能診斷）同時僅 1；ui-reviewer 與 /bug 診斷已改 playwright-cli 具名 session、/auto-e2e 是 Playwright 腳本，皆不受此限。
-- reviewer 一律 in-process subagent（/feature「派工紀律」），**報告＝最終回覆**；prompt 必帶回報條款（/brief 的 BRAIN-CHECKLIST）：沒發現問題也要回「審了哪些重點項」。
+- diff-surface 命中（含人工加派）的 reviewer **一律同一則訊息一波派完**（多個 Agent 呼叫放同一 block），不逐個等回報；打回修復後重跑全鏈同樣一波派。唯一例外：動用 chrome-devtools MCP 的 agent（僅剩效能診斷）同時僅 1；ui-reviewer 與 /diagnose 診斷已改 playwright-cli 具名 session、/auto-e2e 是 Playwright 腳本，皆不受此限。
+- reviewer 一律 in-process subagent（/dispatch「派工紀律」），**報告＝最終回覆**；prompt 必帶回報條款（/brief 的 BRAIN-CHECKLIST）：沒發現問題也要回「審了哪些重點項」。
 - diff-surface 輸出的「測試弱化訊號」非「無」時原文附進 code-reviewer prompt；有 brief 時加 `--scope-from <brief.md>`，「範圍對照」的越界檔與未動的範圍項一併附上，請 reviewer 逐條判斷。
 - diff-surface 輸出的「新增註解行」非 0 時，把該段原文附進 code-reviewer prompt，請它逐條判斷是否應改設計；超過 50 行時（diff-surface 只列前 50 筆並註明另有 N 筆）請 reviewer 從 diff 自行列出其餘新增註解逐條判斷。
 - **reviewer prompt 必附 `diff --stat` 檔案清單，並明寫「審查以 diff 涉及檔與其直接呼叫端為界，不做全 repo 探索」**——消費者枚舉已由大腦在寫 brief 時做掉（BRAIN-CHECKLIST），review 端重做是冗餘讀檔（opus 價）。

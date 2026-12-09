@@ -72,7 +72,7 @@ new_repo; put db/migrations/001_x.sql 'create table t(id int);'; commit_all; run
 assert_contains "migration 命中" "$(section 命中類別)" "migration"
 assert_contains "migration 列出檔案" "$(section 命中類別)" "db/migrations/001_x.sql"
 assert_contains "reviewer 含 db-reviewer" "$(section reviewer)" "db-reviewer"
-assert_contains "lane 下限 /feature" "$(section 'lane 下限')" "/feature（硬排除：migration）"
+assert_contains "lane 下限 /dispatch" "$(section 'lane 下限')" "/dispatch（硬排除：migration）"
 assert_contains "code-reviewer 一律列" "$(section reviewer)" "code-reviewer"
 new_repo; put tools/q.sql 'select 1;'; commit_all; run
 assert_contains "有 .sql 檔 → db-reviewer" "$(section reviewer)" "db-reviewer"
@@ -104,7 +104,7 @@ assert_contains "nginx → code-reviewer 加 nginx 檢查項" "$(section reviewe
 assert_eq "nginx 單獨不觸發 lane 下限" "無" "$(section 'lane 下限')"
 new_repo; put settings.json '{}'; commit_all; run
 assert_contains "settings.json → 全域配置" "$(section 命中類別)" "全域配置"
-assert_contains "全域配置 → lane 下限" "$(section 'lane 下限')" "/feature（硬排除：全域配置）"
+assert_contains "全域配置 → lane 下限" "$(section 'lane 下限')" "/dispatch（硬排除：全域配置）"
 new_repo; put .github/workflows/ci.yml 'on: push'; put .env.local 'A=1'; commit_all; run
 assert_contains "workflows 命中全域配置" "$(section 命中類別)" ".github/workflows/ci.yml"
 assert_contains ".env.local 命中全域配置" "$(section 命中類別)" ".env.local"
@@ -312,7 +312,7 @@ echo "--- 非 .sql 的 migration ---"
 for f in db/migrate/001_x.rb alembic/versions/x.py; do
   hit_case "migration：$f" "$f" 'x = 1' migration
   assert_contains "db-reviewer：$f" "$(section reviewer)" "db-reviewer"
-  assert_contains "lane 下限 /feature：$f" "$(section 'lane 下限')" "/feature（硬排除：migration）"
+  assert_contains "lane 下限 /dispatch：$f" "$(section 'lane 下限')" "/dispatch（硬排除：migration）"
 done
 
 echo "--- 中文檔名、rename、刪除 ---"
@@ -488,7 +488,7 @@ assert_eq "record.head 是 HEAD 的 hash" "$HEAD_HASH" "$(json_field "$REC" 'd["
 assert_eq "record.checkout_head 是 HEAD 的 hash" "$HEAD_HASH" "$(json_field "$REC" 'd["checkout_head"]')"
 assert_eq "record.worktree 預設 False" "False" "$(json_field "$REC" 'd["worktree"]')"
 assert_eq "record.reviewers" "code-reviewer,security-reviewer" "$(json_field "$REC" '",".join(d["reviewers"])')"
-assert_eq "record.lane_floor" "/feature（硬排除：金流）" "$(json_field "$REC" 'd["lane_floor"]')"
+assert_eq "record.lane_floor" "/dispatch（硬排除：金流）" "$(json_field "$REC" 'd["lane_floor"]')"
 assert_eq "record.categories 是類別名清單" "金流" "$(json_field "$REC" '",".join(d["categories"])')"
 assert_eq "record.time 是 +00:00 形 ISO8601" 1 \
   "$(json_field "$REC" 'int(d["time"].endswith("+00:00") and __import__("datetime").datetime.fromisoformat(d["time"]).utcoffset().total_seconds()==0)')"

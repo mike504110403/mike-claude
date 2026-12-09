@@ -1,6 +1,6 @@
 ---
 name: verify
-description: done≠done 驗收積木：工人回報後大腦親驗的固定步驟＋依改動面的可執行證據要求。所有 lane 的驗收（quick/solo 的自驗、feature/bug 的工人驗收）一律走這裡。
+description: done≠done 驗收積木：工人回報後大腦親驗的固定步驟＋依改動面的可執行證據要求。所有 lane 的驗收（/direct 的自驗、/dispatch 與 /diagnose 的工人驗收）一律走這裡。
 ---
 
 # /verify — done ≠ done 驗收
@@ -9,7 +9,7 @@ description: done≠done 驗收積木：工人回報後大腦親驗的固定步�
 
 工人的回報只是宣稱，驗收看的是**檔案實況與 commit 內容**。
 
-## 派工 lane（/feature、/bug 大修）四步
+## 派工 lane（/dispatch、/diagnose 大修）四步
 
 0. **（多需求／多波並行時）先查看板**：wip.md 有看板就先查——本次驗的是哪個需求、哪條分支、對照哪份 brief，不憑腦中狀態。單需求無看板則略過。
 1. **確認 commit 存在**：`git -C <worktree> log --oneline -5`。要驗的是「即將被合併的那個 commit 裡有什麼」——用 `git show <branch>:<path>` 或 `git diff <base>..<branch>`，**不要 grep worktree 現況**（工作目錄可能有未 commit 的內容，合併進去的分支不含它）。
@@ -38,7 +38,7 @@ description: done≠done 驗收積木：工人回報後大腦親驗的固定步�
 - **跨交付物時序**：多工人交付疊起來的部署劇本，照 runbook 桌面推演走一遍——單件驗收擋不住「各自正確、疊起來必炸」。
 - **oracle 正確性不能靠變異**：變異只證明「測試釘住了公式」，不證明「公式是對的」——用真實輸入形狀的實例手算對一次。
 
-## 直改 lane（/quick、/solo）裁剪
+## 直改 lane（/direct）裁剪
 
 沒有工人回報，1-3 免；自我 `git diff` 過一眼範圍 ＋ 執行第 4 步親跑證據。未 commit 時 `--base` 只掃已 commit 範圍，MISSING_ENV 不會掃到未 commit 的改動——直改 lane 人工核對相關測試的 env。
 
@@ -50,4 +50,4 @@ description: done≠done 驗收積木：工人回報後大腦親驗的固定步�
 
 ## 通過之後
 
-派工 lane → 呼叫 /review-chain；直改 /solo → 呼叫 /review-chain；直改 /quick → 依 /review-chain 的「/quick 例外」，之後收尾。
+派工 lane → 呼叫 /review-chain；直改 /direct → 呼叫 /review-chain（符合其「/direct ≤3 檔例外」者照該例外），之後收尾。

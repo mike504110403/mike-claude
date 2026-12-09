@@ -9,6 +9,8 @@
 !statusline-dispatch.sh
 !statuslines/
 !statuslines/**
+!skills-archive/
+!skills-archive/**
 !install.sh
 !tmux.conf
 !skills/

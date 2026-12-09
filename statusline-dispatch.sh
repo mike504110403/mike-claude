@@ -1,6 +1,6 @@
 #!/bin/bash
 # statusline 總機：settings.json 固定指到這裡，實際顯示哪條看 ~/.claude/statuslines/.active
-# 切換用 /statusline-switch（只改 .active，不動 settings.json）；指標無效時退回 mike
+# 切換只改 .active（不動 settings.json）；指標無效時退回 mike
 # phase 段統一在此附加到第一行尾（~/.claude/bin/phase，key＝claude session_id），
 # 不依賴各註冊項自己實作，切哪條 statusline 都會顯示。
 dir="$HOME/.claude/statuslines"

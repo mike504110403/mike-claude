@@ -68,7 +68,7 @@ description: 起／停／查地端全棧環境（後端＋周邊 infra），供�
 
 ## prod 資料副本（宣告檔有 `prod_data` 區塊時）
 
-專案若在宣告檔標明 `prod_data`（地端持有生產資料副本），**起棧一律以該副本為 DB**——feature 等級以上或含 migration 的改動，起棧測試就同時是「prod 的下一次啟動」彩排（online 看沒問題 ≠ prod 能上，差的就是資料與環境）。照宣告執行：
+專案若在宣告檔標明 `prod_data`（地端持有生產資料副本），**起棧一律以該副本為 DB**——/dispatch（含 /diagnose 轉派工）或含 migration 的改動，起棧測試就同時是「prod 的下一次啟動」彩排（online 看沒問題 ≠ prod 能上，差的就是資料與環境）。照宣告執行：
 
 - `prod_data.equivalence_cmds`：起棧後逐條執行（如補 GLOBAL sql_mode——容器重啟就失效的環境等價設定）。
 - `prod_data.rehearsal_checks`：就緒後逐項驗證並納入回報（如 migration 全過、健檢告警符合已知清單）。

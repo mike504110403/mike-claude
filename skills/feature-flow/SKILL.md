@@ -1,6 +1,6 @@
 ---
 name: feature-flow
-description: 工程的分支與 worktree 生命週期：主 checkout 恆站整合分支（公司 repo 為測試站分支，其餘為 dev），每個需求一個 feature worktree、每個工人一個 wt/ worktree；合併回 feature 即清工人 worktree，合併回整合分支（含重驗＋三清）即清 feature worktree；公司 repo 的上測試站／上正式站也在此。所有 lane（含 quick/solo 直改）與同 repo 多需求並行都走這個拓撲。
+description: 工程的分支與 worktree 生命週期：主 checkout 恆站整合分支（公司 repo 為測試站分支，其餘為 dev），每個需求一個 feature worktree、每個工人一個 wt/ worktree；合併回 feature 即清工人 worktree，合併回整合分支（含重驗＋三清）即清 feature worktree；公司 repo 的上測試站／上正式站也在此。所有 lane（含 /direct 直改）與同 repo 多需求並行都走這個拓撲。
 ---
 
 # /feature-flow — 分支 / worktree 生命週期
@@ -8,7 +8,7 @@ description: 工程的分支與 worktree 生命週期：主 checkout 恆站整�
 ## 拓撲不變式
 
 - **主 checkout 永遠站整合分支**（依下方「分支政策」：雙站公司 repo 為 T，其餘為 dev；`~/.claude` 為 main）：只做 /sync-dev 與合併，HEAD 不切換、不直接改 code。主 checkout 為 `~/.claude` 時同樣由大腦執行，但守衛只允許白名單（status／log／diff 等唯讀類加 commit／add／branch -d／worktree／fetch）、`merge --ff-only <分支>`（改到受保護檔需核准）與 push，其他由 Mike `!`（細節見 /guards），sync 與合併的寫法見 /sync-dev 與本檔階段四第 4 步。
-- **每個需求一個 feature worktree**（quick/solo 直改也在裡面做）；**同一波有 ≥2 個 implementer 時，每個工人一個 wt/ worktree** 從 feature 掛出；**一波只有一個 implementer → 直接在 feature worktree 工作，不開 wt/**（與 dev 的隔離不變）。任何 checkout 的 HEAD 從開到收都不變——`git -C` 打錯路徑時，HEAD 也不會是意料外的分支。
+- **每個需求一個 feature worktree**（/direct 直改也在裡面做）；**同一波有 ≥2 個 implementer 時，每個工人一個 wt/ worktree** 從 feature 掛出；**一波只有一個 implementer → 直接在 feature worktree 工作，不開 wt/**（與 dev 的隔離不變）。任何 checkout 的 HEAD 從開到收都不變——`git -C` 打錯路徑時，HEAD 也不會是意料外的分支。
 - 同 repo 多需求並行＝多個 feature worktree 並存；**合併回整合分支（含 T）一律由大腦串行執行**；每 repo 同時至多一個大腦 session（全域不變式）。
 - 派 Agent 不帶 `isolation: "worktree"`——worktree 由本 skill 手動開、手動收，生命週期才可控。
 
@@ -58,7 +58,7 @@ git worktree add ../<repo名>-wt-<task-slug> -b wt/<需求slug>/<task-slug> feat
 
 ## 階段四：壓成一顆 ＋ 合併回 dev ＋ 重驗 ＋ 三清（需求全部驗收＋review 通過後；個人 repo 與 `~/.claude`）
 
-1. **需求壓成一顆**（**一個 /feature 落 dev 恆一顆 commit**）：先 `git -C <feature worktree> status` 確認無未 commit 改動 → `git -C <feature worktree> reset --soft $(git -C <feature worktree> merge-base HEAD dev)` → `git commit`，訊息依下方精簡規則。
+1. **需求壓成一顆**（**一個 /dispatch 落 dev 恆一顆 commit**）：先 `git -C <feature worktree> status` 確認無未 commit 改動 → `git -C <feature worktree> reset --soft $(git -C <feature worktree> merge-base HEAD dev)` → `git commit`，訊息依下方精簡規則。
 2. dev 自本需求切出以來**前進過**（比對看板「切自 dev hash」）→ `git -C <feature worktree> rebase dev`（衝突依 /resolving-merge-conflicts；feature 未推 remote，rebase 安全）；沒前進 → 跳過。
 3. **合併閘門證據**（repo 有 `~/.claude/checks/<key>/verify.json` 時）：在 feature worktree（已壓成一顆、rebase 完、工作區乾淨）跑 `~/.claude/bin/verify-run --repo <feature worktree> --record`，要 `RESULT PASS` 且印 `RECORDED`。
 4. 在主 checkout：`git -C <主checkout> branch --show-current` 確認是 dev → `git merge --ff-only feature/<需求slug>`（必為 fast-forward；不能 ff 代表前兩步沒做對，停下查）。

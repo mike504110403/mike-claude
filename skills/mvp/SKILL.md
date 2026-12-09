@@ -11,13 +11,13 @@ description: 新專案 MVP lane：專案未上線、無真實用戶、無真實�
 - 無真實用戶
 - 無真實資料（DB 裡沒有不能丟的東西）
 
-**第一次判入**要問 Mike 一次（本 lane 豁免硬排除，實質是降級）；點頭後在專案 `CLAUDE.md` 頂部標一行 `stage: mvp` 作為記錄。標記只是記錄不是判準——**每次開工先重確認三條仍成立**，任一不成立即走「畢業」。之後該專案的工程任務一律走本 lane，不再逐次判 quick／solo／feature。
+**第一次判入**要問 Mike 一次（本 lane 豁免硬排除，實質是降級）；點頭後在專案 `CLAUDE.md` 頂部標一行 `stage: mvp` 作為記錄。標記只是記錄不是判準——**每次開工先重確認三條仍成立**，任一不成立即走「畢業」。之後該專案的工程任務一律走本 lane，不再逐次判 direct／dispatch。
 
 ## 本 lane 覆寫的全域規則（2026-10-30 Mike 裁示）
 
 | 全域規則 | MVP 期間 |
 | --- | --- |
-| 硬排除 | 只豁免 `金流`、`認證授權`、`DB migration`（無真實資料；migration 執行 hook 仍一律 deny，由 Mike `!` 執行）——直接寫，畢業總審補；`全域配置`、`不可逆操作` **照舊至少 /feature** |
+| 硬排除 | 只豁免 `金流`、`認證授權`、`DB migration`（無真實資料；migration 執行 hook 仍一律 deny，由 Mike `!` 執行）——直接寫，畢業總審補；`全域配置`、`不可逆操作` **照舊至少 /dispatch** |
 | 邊界卡、A/B 方案、影響面證據卡 | 不出。需求不清才問，問完就做 |
 | 改動面 × 驗證義務矩陣 | 改為：能 build、能跑起來＋Mike 試用一輪（前端不必 /local-stack、不記驗證債）。宣告仍帶改動面 |
 | 主 checkout 恆 dev＋worktree 拓撲（/feature-flow） | 不走——直接在 `main` 上小顆 commit |
@@ -49,7 +49,7 @@ description: 新專案 MVP lane：專案未上線、無真實用戶、無真實�
 
 1. 派 code-reviewer＋security-reviewer 對全 repo 總審（對照物＝專案 `CLAUDE.md`），BLOCKER 修完才部署。
 2. 補 ADR（三條件）、開 `dev` 分支建立 /feature-flow 拓撲、開 ledger 收總審的非阻斷問題與 MVP 期間的 TODO。
-3. 專案 `CLAUDE.md` 移除 `stage: mvp`。之後一律走 quick／solo／feature／bug／mega。
+3. 專案 `CLAUDE.md` 移除 `stage: mvp`。之後一律走 direct／dispatch／diagnose。
 
 ## 回報格式（一段式）
 

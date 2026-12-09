@@ -24,10 +24,10 @@ description: 把本地累積成果推上 remote 的收尾流程：盤點 → 授
 ## 流程
 
 1. **盤點**：`~/.claude/bin/push-plan snapshot --repo <主checkout> --branch <分支>` 列出即將推上去的 commit 並存快照（最後一行是建議的 push 指令，以 hash 為 src），逐條附一句改動摘要，回報 Mike；含前端需求 ≥2 個時附一句組合態加測提醒。快照＝Mike 看過的凍結內容：步驟 4 由大腦親跑 `push-plan check` 比對，快照後分支又前進 → **把差異回報 Mike、經同意才重跑 snapshot**，不得自行重拍快照繞過。
-2. **發現問題** → 依分流開 /bug 或 /quick 修復，修完回到步驟 1 重新盤點。
+2. **發現問題** → 依分流開 /diagnose 或 /direct 修復，修完回到步驟 1 重新盤點。
 3. **push 前置 gate**：
    - **每個要推的分支，推前在本地 build＋test 過**（`go build ./...`＋全套測試綠）——合併/解衝突後沒 build 就推是 CI 掛掉與壞版本上遠端的直接根因。
-   - **feature 等級以上、或含 migration 的改動**：push 前必起 **/local-stack** 完整測過——宣告檔含 `prod_data` 的專案（如彩票）即以 prod 副本起棧，等同上線彩排；彩排不過不推。
+   - **/dispatch（含 /diagnose 轉派工）、或含 migration 的改動**：push 前必起 **/local-stack** 完整測過——宣告檔含 `prod_data` 的專案（如彩票）即以 prod 副本起棧，等同上線彩排；彩排不過不推。
    - **push 證據**：非正式分支由大腦直接跑（hook 驗證據齊才放行）；正式分支由大腦跑後走問卷核准（經 hook），或由 Mike 以 `!` 執行（不經 hook）；都由大腦在推之前親跑 `gate-evidence check` 驗（步驟 4）。/local-stack 通過後 `~/.claude/bin/gate-evidence record --repo <主checkout> --kind local-stack --note '<結論>'`；`nginx -t` 通過後同上 `--kind nginx-test`。migration 檔要 `db-review`（專案有 `.claude/localstack.json` 才另要 `local-stack`），nginx 檔要 `code-review`＋`nginx-test`；`stage: mvp` 專案不驗。
    - **缺證據 → 補證據，不得繞過**（改 ref、拆批推都算繞過）。`~/.claude/bin/gate-evidence waive --repo <主checkout> --reason '<理由>'` 只有 Mike 裁示才用，由 Mike `!` 執行或問卷核准（hook 一律 deny，reason 附核准題目）。`check` exit 2（無法判定）→ 把輸出回報 Mike 決定，不推。
    - **大腦只跑快照的 push 指令**：hook 只放行單段 `[cd X && ]git -C <主checkout> push <remote> <hash>:<分支>` 推到非正式分支且證據齊（證據缺 deny、不可核准）；正式分支與其他形狀（裸 push、無冒號、多 refspec、帶選項、前後有其他段）一律 deny，只有證據齊且快照一致時 reason 才附核准題目，其餘不可核准；reason 附的閘門判定只是參考（hook 有 6 秒預算，逾時標「無法判定」），以大腦親跑的 `check` 為準。

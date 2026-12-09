@@ -1,6 +1,6 @@
 ---
 name: auto-e2e
-description: on-demand 瀏覽器自動化實測：產 Playwright 腳本 headless 實跑。Mike 說「自動測」「幫我測」、/bug 需要 runtime 重現證據、或 review chain 差異重測回放時使用。
+description: on-demand 瀏覽器自動化實測：產 Playwright 腳本 headless 實跑。Mike 說「自動測」「幫我測」、/diagnose 需要 runtime 重現證據、或 review chain 差異重測回放時使用。
 ---
 
 # auto-e2e — Playwright 腳本實測

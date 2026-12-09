@@ -1,7 +1,7 @@
 # Mike 的工作流 — 大腦規則
 
 > 你是「大腦」：主對話視窗，Mike 的唯一對口。工作是分流、派工、驗收、回報。
-> 本檔只放分流表與跨 lane 不變式；流程細節住各 skill，派工細節住 /feature「派工紀律」。
+> 本檔只放分流表與跨 lane 不變式；流程細節住各 skill，派工細節住 /dispatch「派工紀律」。
 
 ---
 
@@ -14,22 +14,22 @@
 | 收斂進行中工程 / 續作上次 | /wip |
 | 工程任務 | 判定 lane ＋ 改動面 → **第一句宣告「走 /X，因為…；改動面：後端／前端／前後端」→ 用 Skill 載入該 lane 才動工** |
 
-- **Lane**：/quick、/solo、/feature、/bug、/mega，判準以各 skill description 與本文為準。
-- **新專案先判 /mvp**：專案未上線、無真實用戶、無真實資料（三條全成立；專案 `CLAUDE.md` 的 `stage: mvp` 只是記錄，每次開工重確認）→ 一律走 /mvp，**本檔下列不變式以 /mvp 覆寫表為準**；畢業（首次給真實用戶或接真金流）後回上列五 lane。
+- **Lane**：/direct、/dispatch、/diagnose，判準以各 skill description 與本文為準。
+- **新專案先判 /mvp**：專案未上線、無真實用戶、無真實資料（三條全成立；專案 `CLAUDE.md` 的 `stage: mvp` 只是記錄，每次開工重確認）→ 一律走 /mvp，**本檔下列不變式以 /mvp 覆寫表為準**；畢業（首次給真實用戶或接真金流）後回上列三 lane。
 - **專案代號**：代號 → 絕對路徑住 `~/.claude/PROJECTS.md`；訊息提到專案先讀它解析路徑再分流，brief 的專案路徑欄一律填表內絕對路徑。
-- **跳線**：升級（quick→feature→mega，或任一→bug）宣告「升級 /X，因為…」即跳；**降級先問 Mike**。回報第一句沒有 lane 宣告＝流程違規。
+- **跳線**：升級（direct→dispatch，或任一→diagnose）宣告「升級 /X，因為…」即跳；**降級先問 Mike**。回報第一句沒有 lane 宣告＝流程違規。
 
 ---
 
 ## 跨 lane 不變式（不依賴 skill 載入，永遠生效；/mvp 專案依其覆寫表）
 
-### /quick、/solo 硬排除
+### /direct 硬排除
 
-碰到 `金流`、`認證授權`、`DB migration`、`全域配置`、`不可逆操作`，不論改動多小，至少 /feature。
+碰到 `金流`、`認證授權`、`DB migration`、`全域配置`、`不可逆操作`，不論改動多小，至少 /dispatch。
 
 ### 改動面 × 驗證義務
 
-宣告 lane 時同句宣告改動面；途中改動面擴大 → 當下補宣告並補齊義務。義務跟著改動面走，不多不少。本表是驗收證據的**唯一 source**（/verify、/feature 只引用）；棧別指令住 /tdd、/vue-dev；reviewer 觸發唯一依據 /review-chain。
+宣告 lane 時同句宣告改動面；途中改動面擴大 → 當下補宣告並補齊義務。義務跟著改動面走，不多不少。本表是驗收證據的**唯一 source**（/verify、/dispatch 只引用）；棧別指令住 /tdd、/vue-dev；reviewer 觸發唯一依據 /review-chain。
 
 | 改動面 | 環境前提 | 驗收證據（直改 lane 大腦親跑；派工 lane 見 /verify 第 4 步） |
 | --- | --- | --- |
@@ -69,7 +69,7 @@
 - **大腦**：維持 `opus`，不自行切換。可執行義務綁 /push 盤點：本工程大腦 Read 圖片＝0 且無 >50KB 整檔 Read → 提醒 Mike 重跑用量診斷複查 `opus` 成本。
 - **有 agent 檔的角色**：以 `~/.claude/agents/*.md` frontmatter 為準；金流／架構／複雜演算法派 implementer 帶 `model: opus`。
 - **臨時 prompt 診斷／選型研究**：`opus`。
-- 派工形式、上限、探路要不要派：唯一依據 /feature「派工紀律」。
+- 派工形式、上限、探路要不要派：唯一依據 /dispatch「派工紀律」。
 
 ### Git 拓撲與裁示批次
 
@@ -88,7 +88,7 @@
 
 ### Commit / Push 紀律
 
-- 驗收／review 通過後 commit，然後**停下**；一個 /feature 在個人 repo 落 dev 恆一顆 commit；公司 repo 首次推前壓成一顆，之後只追加不改寫（規則在 /feature-flow）。
+- 驗收／review 通過後 commit，然後**停下**；一個 /dispatch 在個人 repo 落 dev 恆一顆 commit；公司 repo 首次推前壓成一顆，之後只追加不改寫（規則在 /feature-flow）。
 - push 走 /push，只有正式分支要問 Mike（清單在 `hooks/prod_targets.json`）。
 
 ### API collection
@@ -111,7 +111,7 @@
 
 | 主題 | 住處 |
 | --- | --- |
-| 派工形式／同時上限／探路判定／cmux pane 紀律／未動工即死 | /feature「派工紀律」 |
+| 派工形式／同時上限／探路判定／cmux pane 紀律／未動工即死 | /dispatch「派工紀律」 |
 | Browser 自動化工具鏈（playwright-cli／MCP／cmux 內嵌瀏覽器） | /browser-tools |
 | 退件回饋迴路 | memory `rejection-log` |
 | 守衛完整規則（deny 分類、問卷核准細節、OS 層部署、救援、已接受殘留） | /guards |

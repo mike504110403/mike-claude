@@ -490,7 +490,7 @@ def pick_reviewers(categories):
 
 def lane_floor(categories):
     hit = [c for c in LANE_FLOOR_CATEGORIES if c in categories]
-    return f"/feature（硬排除：{'、'.join(hit)}）" if hit else "無"
+    return f"/dispatch（硬排除：{'、'.join(hit)}）" if hit else "無"
 
 
 def bruno_sync(repo, paths):

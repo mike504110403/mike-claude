@@ -73,7 +73,7 @@
 
 ### Git 拓撲與裁示批次
 
-- **主 checkout 恆 dev、一切改動在 worktree**；分支／worktree 生命週期、合併紀律一律 /feature-flow。**每 repo 同時至多一個大腦 session**。
+- **主 checkout 恆站整合分支（公司 repo 為測試站分支，見 `hooks/branch_policy.json`；其餘為 dev／main）、一切改動在 worktree**；分支／worktree 生命週期、合併紀律一律 /feature-flow。**每 repo 同時至多一個大腦 session**。
 - **裁決題預設攢批**：寫 wip.md「待 Mike 裁示」（附建議答案），僅阻塞關鍵路徑者即時問；同題型 ≥2 次 → 提案轉預授權。
 - **預授權**：(1) 可逆的純 UI 呈現取捨 → 大腦先裁先做；(2) 疑似阻斷的守衛／資料衝突 → 先事實核驗，核驗＝no-op 則不動作不請示，證據附 /push 盤點。
 
@@ -88,7 +88,7 @@
 
 ### Commit / Push 紀律
 
-- 驗收／review 通過後 commit，然後**停下**；一個 /feature 落 dev 恆一顆 commit（規則在 /feature-flow 階段四）。
+- 驗收／review 通過後 commit，然後**停下**；一個 /feature 在個人 repo 落 dev 恆一顆 commit；公司 repo 首次推前壓成一顆，之後只追加不改寫（規則在 /feature-flow）。
 - push 走 /push，只有正式分支要問 Mike（清單在 `hooks/prod_targets.json`）。
 
 ### API collection

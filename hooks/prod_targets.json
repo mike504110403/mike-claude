@@ -6,4 +6,5 @@
              "159.138.24.198/apollo/tgbot_admin": ["main"],
              "159.138.24.198/apollo/tgbot_front": ["main"],
              "git.dnspod8.com/secretcard/backend/secret-card-system": ["main"],
-             "git.dnspod8.com/kabo/lottory/backend/m6-member-scraper": ["main"]}}
+             "git.dnspod8.com/kabo/lottory/backend/m6-member-scraper": ["main"],
+             "git.dnspod8.com/kabo/lottory/line-entry": ["main"]}}

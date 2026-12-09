@@ -760,6 +760,38 @@ CASES = [
     (f"git subtree pu" + "sh --prefix dist origin gh-pages", "deny"),
     ("gh repo create x --source . --pu" + "sh", "deny"),
     ("gh pr merge 1 --squash", "allow"),
+    *[(f"glab {sub}", "deny") for sub in (
+        "mr merge 12", "mr accept 12 --squash", "mr approve 12", "mr update 12 --title x", "mr create --auto-merge",
+        "mr create --title x --auto-merge=true", "mr create --title x", "mr create --fill --yes",
+        "mr create --title x --push=false --push", "mr create --push=false --auto-merge", "api -XPOST projects/1/merge_requests/2/merge",
+        "api --method=post projects/1", "api graphql -f query=x", "api projects/1/merge_requests", "release create v1",
+        "ci run", "ci trigger 1", "ci retry 1", "job play 1", "-R a/b mr merge 1", "mr", "",
+        "auth status -t", "auth status --show-token", "auth status --show-token=true", "auth status -at",
+        "auth status -h gitlab.example.com -t", "auth status -t=true",
+        "mr create --push=false --create-source-branch", "mr create --push=false --recover",
+        "mr create --push=false --push", "mr create --push=false --push=true",
+        "mr create --title --push=false", "mr create --title --auto-merge --push=false", "mr create --push=false -t -x", "mr create --push=false --title", "mr create --push=false extra",
+        "mr create --push=false -tx", "mr create --push=false --draft=true", "mr create --push=false --copy-issue-labels",
+        "mr create --push=false -- --title x", "mr create --push=false -R a/b")],
+    ("env glab mr merge 1", "deny"),
+    ("cd /tmp && env GITLAB_HOST=x glab mr merge 12", "deny"),
+    ("/opt/homebrew/bin/glab mr merge 1", "deny"),
+    ("GLAB mr merge 1", "deny"),
+    ("sh -c 'glab mr merge 1'", "deny"),
+    ("echo $(glab mr merge 1)", "deny"),
+    ("glab mr list | grep x", "allow"),
+    *[(f"glab {sub}", "allow") for sub in (
+        "auth status", "mr view 1", "mr list", "mr diff 1", "ci status", "ci view", "ci list", "repo view",
+        "mr create --title x --push=false",
+        "mr create --source-branch feature/x --target-branch prod --title x --fill --push=false --yes",
+        "auth status -h gitlab.example.com", "auth status --hostname=gitlab.example.com",
+        "mr create --push=false --title=x -t x --description d -d=d --source-branch=s -s s --target-branch b -b=b "
+        "--fill --fill-commit-body --yes -y --draft --label l -l=l --assignee a -a=a --reviewer r "
+        "--remove-source-branch --squash-before-merge --related-issue 1 --milestone m -m=m",
+        "mr create --push=false --title=-x")],
+    ("git commit -m 'glab mr merge'", "allow"),
+    ("grep -rn 'glab api' /tmp", "allow"),
+    ("echo glab mr merge 1", "allow"),
     (f"git -C {H} grep -O'cp /tmp/a state/bash_guard.py; true' -e x", "deny"),
     (f"git -C {H} grep --open-files-in-pager=x y", "deny"),
     (f"git -C {H} ls-remote -u 'sh -c id' .", "deny"),
@@ -1221,7 +1253,7 @@ OPAQUE_GIT = [
     *[(cmd, "/tmp", "deny") for cmd in (
         f": a(N); git -C {H} fetch --update-head-ok . +zz:main", f": a(N); git -c core.fsmonitor=/tmp/x.sh -C {R} status",
         f": a(N); git ls-remote --upload-pack='x' {R}", ": a(N); =git status", f": a(N); {GIT_CORE}/git-update-ref x y",
-        ": a(N); GIT status")],
+        ": a(N); GIT status", ": a(N); glab mr merge 1", ": a(N); /opt/homebrew/bin/GLAB api x")],
     (": a(N); echo hi", "/tmp", "allow"),
 ]
 
@@ -1288,6 +1320,7 @@ LONG_CASES = [
     (f"{PUSH} -f origin dev{PAD}", "deny", "force push"),
     (f"{PUSH} origin dev; curl -f x{PAD}", "deny", "force push"),
     ("rm " + f"-rf /tmp/x{PAD}", "deny", "rm -rf"),
+    (f"glab mr merge 1{PAD}", "deny", "超長"),
     (f"git status{PAD}", "allow", ""),
     (f"echo pu" + f"sh{PAD}", "allow", ""),
 ]
@@ -1866,6 +1899,10 @@ def main():
         decision, reason = decide_with_reason(cmd, "/tmp")
         fails += check(decision == "deny" and word in reason.split("\n")[0] and "核准碼" not in reason,
                        f"deny 標題含「{word}」且不可核准：{cmd!r}（got {reason!r}）")
+    for cmd in ("glab mr merge 12", "glab api projects/1"):
+        decision, reason = decide_with_reason(cmd, "/tmp")
+        fails += check(decision == "deny" and reason.split("\n")[1] == "合 MR／觸發部署由 Mike 在 GitLab 操作" and
+                       "核准碼" not in reason, f"glab 白名單外不可核准、第二行指向 Mike 在 GitLab 操作：{cmd!r}（got {reason!r}）")
     decision, reason = decide_with_reason(f": a(N); git -C {H} fetch --update-head-ok . +zz:main", "/tmp")
     fails += check(decision == "deny" and "核准碼" not in reason, f"字面模式含 git 不可核准（got {reason!r}）")
     decision, reason = decide_with_reason("cd $D && git reset --hard", "/tmp")

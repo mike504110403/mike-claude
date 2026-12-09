@@ -1,6 +1,6 @@
 ---
 name: sync-dev
-description: 把要改動的專案的 dev 分支同步到 remote 最新（fetch + ff-only），是每次工程派工前的前置步驟。Mike 說「拉最新 dev」「同步 dev」或 /feature-flow 開工前使用。
+description: 把要改動的專案的整合分支（個人 repo 為 dev，雙站公司 repo 為測試站分支）同步到 remote 最新（fetch + ff-only），是每次工程派工前的前置步驟。Mike 說「拉最新 dev」「同步 dev」或 /feature-flow 開工前使用。
 ---
 
 # /sync-dev — 拉目標專案最新 dev
@@ -8,6 +8,8 @@ description: 把要改動的專案的 dev 分支同步到 remote 最新（fetch 
 ## 目標專案
 
 args 有給路徑就用該路徑；沒給就用當前專案根目錄。多 repo 任務對每個要改動的 repo 各跑一次。
+
+repo 在 `~/.claude/hooks/branch_policy.json` 內（雙站公司 repo）→ 下文的「dev」一律代入該 repo 的 T（第 4 步主 checkout 原站別的分支也照切，這是 /feature-flow 的首次套用）；第 3 步的 fetch 同時更新 `origin/<P>`。
 
 ## 步驟
 

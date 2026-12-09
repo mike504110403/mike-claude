@@ -14,7 +14,7 @@ hook 例外、壞 payload、逾 TIME_LIMIT 秒 → deny 附 file_guard.RESCUE。
 不以賦值或 env 開頭的簡單指令），或解析後任何段帶賦值、任何 token 的 basename 是 FORWARDERS 的包裝指令，一律不可核准。可核准：
 gate-evidence waive、正式路徑的 push 證據齊且組得出快照 push 指令、migration（核准不綁定 migration 檔內容）、主 checkout 的
 merge --ff-only 改到受保護檔。不可核准：硬擋、超長、Bash 寫入受保護路徑（題目看不到寫入內容）、寫入對話紀錄、主 checkout
-白名單外的 git、合併閘門缺紀錄、非正式分支的 push 證據缺或無法判定、寫入目標判不出
+白名單外的 git、glab 白名單外、合併閘門缺紀錄、非正式分支的 push 證據缺或無法判定、寫入目標判不出
 （變數、glob、inline 程式）、例外與逾時。
 寫入對話紀錄（~/.claude/projects 下的 .jsonl，核准的來源）與第 5 類同形判定（TRANSCRIPT_WRITES），第二行固定為
 file_guard.TRANSCRIPT_NEXT_STEP。
@@ -56,6 +56,13 @@ deny 類別（排在既有 ask 之前；寫入與 migration 兩類在單純唯�
    filter、clone／init --template，與 GIT_EXEC_ENV（任何段）、PAGER／EDITOR／VISUAL（git 段）的賦值或 export（值恰為
    空字串、true、:、cat 除外）→ GIT_EXEC_DENIAL；`git config` 寫入的鍵不在 SAFE_CONFIG_KEY（長選項依唯一前綴展開，認不得的
    當判不出）→ CONFIG_UNSAFE_KEY。
+3c. glab（任何段，head_of 剝殼後是 glab）：只放行 GLAB_READS（`mr view|list|diff`、`ci status|view|list`、`repo view`）、
+   不帶 GLAB_SHOW_TOKEN（`-t`、含 t 的短選項群、`--show-token[=…]`）的 `auth status`，與 `mr create`：每個字都要是
+   GLAB_MR_CREATE_SWITCHES 或 GLAB_MR_CREATE_VALUED（值寫在 `=` 後或下一個字，下一個字一律當值），且開關裡有
+   `--push=false`（glab 預設會先 push 目前分支）。其餘（mr merge／accept／approve／update、任何 api、release、
+   ci run／trigger／retry、job play、子命令前帶選項、mr create 的 --auto-merge／--push／--recover 等）與切不開的字面含
+   glab（OPAQUE_GLAB）→ GLAB_DENIAL、不可核准。
+   只是字面提到（commit 訊息、grep 引數、echo）不算。
 4. push：git（含轉交）子命令是 push、`git subtree push`、`gh repo create --push`、段首是 `$…`／反引號且接 push（切不開時
    字面同時含 git 與 push）、send-pack、http-push、remote-*（含直接執行 `git-remote-*`）、for-each-repo、git alias、help.autocorrect →
    跑 push 閘門。repo 內任何 git alias 一律當 push（不解析值、不可核准），要用 alias 請改寫成原指令。除 push 與
@@ -68,7 +75,7 @@ deny 類別（排在既有 ask 之前；寫入與 migration 兩類在單純唯�
    只有一個 push、整條以 `&&` 串接、至多開頭一個 cd、push 前沒有移動 HEAD 的 git 時才判得出目標（repo 取 GitCall），
    否則 deny、標無法判定。
    非正式路徑只認整條指令恰為 `[cd <tok> && ]git -C /<路徑> push <remote> <src>:<dst>`（/push 與 push-plan 印出的形狀，
-   合 approval.simple_command 的文法），且 remote 是名稱、`remote.<remote>.url` 有設、`remote.<remote>.mirror` 沒設，
+   合 approval.simple_command 的文法；可夾 push option，見下），且 remote 是名稱、`remote.<remote>.url` 有設、`remote.<remote>.mirror` 沒設，
    dst 是單純分支名（不以 refs/、heads/、-、/ 開頭，不含 `..`、`//`，不是 HEAD）、不是同名 tag、casefold 後不 fnmatch
    prod_targets.json 的 branch_patterns，也不 fnmatch remotes 裡 key 的 path（`host/` 之後）與任一 push URL 的 path 整段相等
    的值（同 path 的 key 分支清單合併）——push URL 取自 `git remote get-url --push --all`（已套用 pushurl、insteadOf、
@@ -76,10 +83,29 @@ deny 類別（排在既有 ask 之前；寫入與 migration 兩類在單純唯�
    每段 `[A-Za-z0-9_.-]+`、非 `.`／`..`、無空段）與本機絕對路徑／`file:///`（GIT_REPO_SUFFIXES 每個候選 realpath 後都當身分，
    任一候選是檔案＝gitfile → 正式）；整串含 URL_FORBIDDEN → 正式。身分一律 casefold、去結尾 `.git` 與 `/`（repo_identity）。
    branch_patterns 命中就判正式、不呼叫 git。remote.<remote>.url／pushurl 的值含控制字元、push.recurseSubmodules 或
-   submodule.recurse 有設且值不是 no／false（不分大小寫）→ 正式（與 remote.* 同一次 `git config --get-regexp` 讀出）。
+   submodule.recurse 有設且值不是 no／false（不分大小寫）、push.pushOption 有設（任何值）→ 正式（與 remote.* 同一次
+   `git config --get-regexp` 讀出）。
    prod_targets.json 只從本檔所在目錄讀，缺檔、讀不到或格式錯、任何 git 呼叫失敗、URL 不合文法 → 正式。非正式路徑只跑 gate-evidence：證據齊 → 不擋（也不發
    字面提到 push 的 ask），證據缺或無法判定 → deny、不可核准。其餘一律走正式路徑：證據齊且快照一致附快照的 hash 指令
-   給 Mike 並可核准；快照後分支前進請大腦先回報差異；沒快照或無法判定請大腦先盤點；其餘請大腦先補證據。
+   給 Mike 並可核准（指令不帶 push option）；快照後分支前進請大腦先回報差異；沒快照或無法判定請大腦先盤點；其餘請大腦先補證據。
+   push option（without_push_options，push_target 與 nonprod_shape 共用）：只按位置剝 `-o <v>`（v 是緊接其後的那一個字）
+   與 `--push-option=<v>` 這一個字，v 須 fullmatch MERGE_REQUEST_OPTION（`merge_request.create`、
+   `merge_request.remove_source_branch`、`merge_request.target=<單純分支名>`）；其他值、`--push-option <v>`、`-o<v>`
+   不剝，留下 `-` 開頭的字 → 判不出目標。剝完不影響 dst 的正式判定與 gate-evidence。
+   認得的形狀（shaped_push，remote 是不以 `-` 開頭的名稱）全部條件成立 → 不擋、不跑 gate-evidence／push-plan；任一不成立、
+   branch_policy.json 缺檔或格式錯 → 照上段判定，reason 多一行寫明哪一條不成立、下一步改為 REPORT_REFUSED_SHAPE
+   （回報 Mike，由 Mike `!` 執行）。兩種形狀共用的 repo 條件（listed_repo）：remote 的設定合上段非正式路徑的條件
+   （url 有設、沒設 mirror、無控制字元、不遞迴 submodule、沒設 push.pushOption）；`get-url --all`
+   與 `get-url --push --all` 的每個 URL 都合上段 URL 文法（gitfile 不收）且 path 對到 branch_policy.json（只從本檔所在目錄讀，
+   比對法同 prod_targets.json 的 key）的同一個 key；該條目的 prod 是單純分支名 P，test 是字串或沒有、forbidden_bases 是字串
+   清單或沒有；refs/remotes/<remote>/P 存在。
+   - 上線 tag：整條恰為 `[cd <tok> && ]git -C /<路徑> push <remote> refs/tags/<名>:refs/tags/<名>`，<名> fullmatch
+     RELEASE_TAG（`prod-YYYY-MM-DD.N`，只認 ASCII 數字）、本地 refs/tags/<名> 存在且 `cat-file -t` 為 tag（annotated）、
+     tag 指向的 commit 是 refs/remotes/<remote>/P 的祖先（force 已硬擋，git 不會覆寫遠端同名 tag）；不呼叫 ls-remote。
+   - 刪除已上線的分支：整條恰為 `[cd <tok> && ]git -C /<路徑> push <remote> --delete <名>`（只一個名、沒有其他選項），<名>
+     fullmatch DELETABLE_BRANCH（`feature/…`、`release/…`、`hotfix/…`）、不含 `..`、不以 `.lock` 結尾，casefold 後不等於該
+     條目的 test、P 或 forbidden_bases，refs/remotes/<remote>/<名> 存在且是 refs/remotes/<remote>/P 的祖先，且預算內
+     `ls-remote --exit-code <remote> refs/heads/<名>` 回的 commit 等於 refs/remotes/<remote>/<名>（遠端沒有、失敗、逾時都不放行）。
    只是字面提到（commit 訊息、grep 引數、heredoc 內文）→ 其他 deny 類別都沒中時 ask。
 5. 寫入受保護路徑（file_guard.protected_kind：~/.claude 的 PROTECTED_NAMES）：
    重導向目標（含 `>&` 檔名）、
@@ -136,7 +162,10 @@ shell 啟動檔或 snapshot 裡 export 的 CDPATH（指令字面看不到）、z
 目錄判不出時只看字面、大小寫內建命令（`git STATUS`）在不裝 dashed 內建的 git 上可能走到 alias、同一條指令先寫 git 設定
 （alias、include、remote）或改變 includeIf 條件再執行、`git --bare <子命令>` 讀 cwd 的 config 而 hook 讀 `<cwd>/.git/config`、
 zsh glob 拼出的子命令在引號拼接、續行、巢狀 shell（zsh -c、eval、反引號、"$(…)"、<(…)、heredoc）或數字範圍（`p<->`）裡未被辨識；非正式 push
-只比對本地同名 tag（遠端同名 tag 不看）；
+只比對本地同名 tag（遠端同名 tag 不看）；上線 tag 與刪除分支的祖先判定信任本地 refs/remotes（可被本地 update-ref 等改寫）；刪除分支在 ls-remote 之後、push
+之前遠端又前進（TOCTOU），新 commit 會一起刪掉；mr create 帶值旗標以空格分開時，值以 - 開頭一律擋（不依賴 glab 是否吞字），
+值本身是 glab 未列入的帶值旗標則判定與實際不符；
+glab 經變數、命令替換當指令頭（`$(which glab) mr merge`）；
 外部 repo 的 core.worktree 指向 ~/.claude、checkout-index --prefix／merge-file／bundle create／apply --directory 寫任意路徑、
 gh repo sync／gh api 改遠端 ref；hook 判定後、執行前的 TOCTOU（背景改
 .git/config 改變 push 目標、背景 fetch 改寫主 checkout merge 的 ref）。
@@ -198,11 +227,22 @@ TIME_LIMIT = 7
 PUSH_HEADLINE = "Push 閘門：正式分支或判不出目的端的 push 由 Mike 執行或問卷核准（{}）"
 NONPROD_PUSH_HEADLINE = "Push 閘門：非正式分支的 push 證據未齊（{}）"
 PROD_TARGETS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "prod_targets.json")
+BRANCH_POLICY = os.path.join(os.path.dirname(os.path.abspath(__file__)), "branch_policy.json")
+TAG_PREFIX = "refs/tags/"
+RELEASE_TAG = re.compile(r"prod-[0-9]{4}-[0-9]{2}-[0-9]{2}\.[0-9]+")
+RELEASE_TAG_REFUSED = "上線 tag 未放行：{}"
+BRANCH_DELETION_REFUSED = "刪除已上線的遠端分支未放行：{}"
+DELETE_FLAG = "--delete"
+DELETABLE_BRANCH = re.compile(r"(?:feature|release|hotfix)/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*")
+LOCK_SUFFIX = ".lock"
+PUSH_OPTION_FLAG = "--push-option="
+MERGE_REQUEST_OPTION = re.compile(r"merge_request\.(?:create|remove_source_branch|target=(?P<target>.*))")
 NONPROD_REMOTE = re.compile(r"[A-Za-z0-9._-]+")
 NONPROD_BRANCH = re.compile(r"[A-Za-z0-9._/-]+")
 URL_FORBIDDEN = re.compile(r"::|[%?#\\\s\x00-\x1f\x7f]")
 CONTROL_CHARACTER = re.compile(r"[\x00-\x1f\x7f]")
-PUSH_CONFIG = r"^(remote\.|push\.recursesubmodules$|submodule\.recurse$)"
+PUSH_CONFIG = r"^(remote\.|push\.recursesubmodules$|submodule\.recurse$|push\.pushoption$)"
+PUSH_OPTION_CONFIG = "push.pushoption"
 SUBMODULE_RECURSION = frozenset({"push.recursesubmodules", "submodule.recurse"})
 RECURSION_OFF = frozenset({"no", "false"})
 URL_PATH = r"(?P<path>[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*)/?"
@@ -212,9 +252,23 @@ LOCAL_URL = re.compile(r"(?:file://)?(?P<path>/.*)", re.DOTALL)
 GIT_REPO_SUFFIXES = ("/.git", "", ".git/.git", ".git")
 PUSH_MENTION_ASK = "Push 閘門：指令字面提到 git push，但不是在執行它。\npush 閘門無法判定，請人工確認證據"
 NON_SIMPLE_PUSH = "非單純形式的 push，閘門未驗證據"
+GLAB_DENIAL = "glab 白名單外的子命令（合併／核准 MR、寫入 API、觸發 CI、發版等）或切不開的 glab，一律不由大腦執行"
+GLAB_NEXT_STEP = "合 MR／觸發部署由 Mike 在 GitLab 操作"
+GLAB_READS = frozenset({("mr", "view"), ("mr", "list"), ("mr", "diff"), ("ci", "status"), ("ci", "view"), ("ci", "list"),
+                        ("repo", "view")})
+GLAB_AUTH_STATUS = ("auth", "status")
+GLAB_SHOW_TOKEN = re.compile(r"--show-token(?:=.*)?|-[A-Za-z]*t.*", re.DOTALL)
+GLAB_MR_CREATE = ("mr", "create")
+GLAB_NO_PUSH = "--push=false"
+GLAB_MR_CREATE_VALUED = frozenset({"--title", "-t", "--description", "-d", "--source-branch", "-s", "--target-branch", "-b",
+                                   "--label", "-l", "--assignee", "-a", "--reviewer", "--related-issue", "--milestone", "-m"})
+GLAB_MR_CREATE_SWITCHES = frozenset({GLAB_NO_PUSH, "--fill", "--fill-commit-body", "--yes", "-y", "--draft",
+                                     "--remove-source-branch", "--squash-before-merge"})
+OPAQUE_GLAB = re.compile(r"(?<![\w-])glab(?!\w)", re.IGNORECASE)
 INDIRECT_PUSH = "send-pack、http-push、remote-*、subtree push、git alias 或 help.autocorrect 可能執行的 push，閘門判不出目的端"
 REWRITE_AS_PUSH = "請改用 `git -C <主checkout> push <remote> <hash>:<分支>` 形狀，或 Mike `!`"
 SNAPSHOT_FIRST = "請大腦先執行：{}（盤點並回報 Mike 後再判定；Mike 不必執行）"
+REPORT_REFUSED_SHAPE = "請大腦先回報 Mike，由 Mike `!` 執行"
 REPORT_DIFF_FIRST = "請大腦先把差異回報 Mike，經同意後才重跑 push-plan snapshot；Mike 不必執行"
 EVIDENCE_FIRST = ("請大腦先補證據（依下列閘門說明跑 gate-evidence record，或親跑 ~/.claude/bin/gate-evidence check 確認）"
                   "後再判定；Mike 不必執行")
@@ -385,7 +439,8 @@ TRANSCRIPT_TEXT = re.compile(r"\.claude/+projects(?![\w.-])", re.IGNORECASE)
 PROJECTS_WORD = re.compile(r"(?<![\w.-])projects(?![\w-])", re.IGNORECASE)
 PROJECTS_COMPONENT = re.compile(r"(?:^|/)projects(?:/|$)", re.IGNORECASE)
 GUARD_NAME = "bash_guard"
-TOO_LONG_KEYWORDS = re.compile(r"\.claude|waive|migrat|alembic|flyway|goose|supabase|psql|mysql|mariadb", re.IGNORECASE)
+TOO_LONG_KEYWORDS = re.compile(r"\.claude|waive|migrat|alembic|flyway|goose|supabase|psql|mysql|mariadb|glab",
+                               re.IGNORECASE)
 HEREDOC = re.compile(r"(?<!<)<<(?!<)(-?)\s*(['\"]?)([A-Za-z_][\w.-]*)\2")
 ASSIGNMENT = re.compile(r"[A-Za-z_]\w*=.*", re.DOTALL)
 SAFE_WORD = re.compile(r"[\w@%+=:,./~${}-]+")
@@ -618,9 +673,9 @@ class Budget:
         return min(CLI_TIMEOUT, left)
 
 
-def run_cli(argv, budget):
+def run_cli(argv, budget, **spawn):
     """以 bytes 讀再解碼：text=True 的 universal newlines 會把輸出裡的 \\r 變成換行，跳脫就來不及了。"""
-    p = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=budget.timeout())
+    p = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=budget.timeout(), **spawn)
     return subprocess.CompletedProcess(argv, p.returncode, p.stdout.decode("utf-8", "replace"),
                                        p.stderr.decode("utf-8", "replace"))
 
@@ -635,9 +690,9 @@ def error_summary(exc):
     return printable(f"{type(exc).__name__}: {exc}")[:ERROR_LIMIT]
 
 
-def git_exit(repo, args, budget, meaning):
+def git_exit(repo, args, budget, meaning, **spawn):
     """meaning 把 git 的 exit code 對到回傳值；其他 exit code 是 git 錯誤，raise。"""
-    p = run_cli(["git", "-C", repo, *args], budget)
+    p = run_cli(["git", "-C", repo, *args], budget, **spawn)
     if p.returncode not in meaning:
         raise RuntimeError(f"git {' '.join(args)} 失敗（exit {p.returncode}）：{p.stderr.strip()}")
     return meaning[p.returncode], p.stdout.strip()
@@ -807,11 +862,29 @@ def push_target(parsed):
     earlier = parsed.top[:index] + [s for s in parsed.segments if s.nested]
     if any(git_call(s) and git_call(s).subcommand in HEAD_MOVING for s in earlier):
         return None
-    args = [t for t in call.args if t not in ("-u", "--set-upstream")]
+    args = [t for t in without_push_options(call.args) if t not in ("-u", "--set-upstream")]
     if any(not t or t.startswith(("-", ":", "^")) or re.search(r"[$`]", t) for t in args):
         return None
     pairs = [(t.split(":", 1)[0], t.split(":", 1)[-1]) for t in args[1:]]
     return PushTarget(repo, args[0] if args else None, pairs)
+
+
+def merge_request_option(value):
+    found = MERGE_REQUEST_OPTION.fullmatch(value)
+    return bool(found) and (found.group("target") is None or plain_branch(found.group("target")))
+
+
+def without_push_options(args):
+    kept, index = [], 0
+    while index < len(args):
+        word = args[index]
+        if word == "-o" and index + 1 < len(args) and merge_request_option(args[index + 1]):
+            index += 2
+            continue
+        if not (word.startswith(PUSH_OPTION_FLAG) and merge_request_option(word.removeprefix(PUSH_OPTION_FLAG))):
+            kept.append(word)
+        index += 1
+    return kept
 
 
 class NonprodShape(NamedTuple):
@@ -837,9 +910,12 @@ def single_git_c(cmd, subcommand):
 def nonprod_shape(cmd):
     """/push 與 push-plan 印出的形狀。"""
     found = single_git_c(cmd, "push")
-    if not found or len(found.args) != 2 or not found.path.startswith("/"):
+    if not found or not found.path.startswith("/"):
         return None
-    remote, refspec = found.args
+    args = without_push_options(found.args)
+    if len(args) != 2:
+        return None
+    remote, refspec = args
     src, colon, dst = refspec.partition(":")
     if not src or not colon or not NONPROD_REMOTE.fullmatch(remote) or not plain_branch(dst):
         return None
@@ -860,10 +936,10 @@ def is_string_list(value):
     return isinstance(value, list) and all(isinstance(item, str) for item in value)
 
 
-def key_path(key):
+def key_path(key, source=PROD_TARGETS):
     path = repo_identity(key.partition("/")[2])
     if not path:
-        raise ValueError(f"{PROD_TARGETS} 的 key 沒有 path：{key}")
+        raise ValueError(f"{source} 的 key 沒有 path：{key}")
     return path
 
 
@@ -908,12 +984,16 @@ def remote_paths(url):
     return paths
 
 
-def push_paths(repo, remote, budget):
-    p = run_cli(["git", "-C", repo, "remote", "get-url", "--push", "--all", remote], budget)
+def remote_urls(repo, remote, budget, *options):
+    p = run_cli(["git", "-C", repo, "remote", "get-url", *options, "--all", remote], budget)
     urls = [line for line in p.stdout.split("\n") if line]
     if p.returncode != 0 or not urls:
-        raise Undetermined(f"{remote} 讀不出 push URL：{p.stderr.strip()}")
-    return {path for url in urls for path in remote_paths(url)}
+        raise Undetermined(f"{remote} 讀不出 URL（get-url {' '.join([*options, '--all'])}）：{p.stderr.strip()}")
+    return urls
+
+
+def push_paths(repo, remote, budget):
+    return {path for url in remote_urls(repo, remote, budget, "--push") for path in remote_paths(url)}
 
 
 def matches_any(branch, patterns):
@@ -936,6 +1016,11 @@ def recurses_submodules(entries):
     return any(key in SUBMODULE_RECURSION and value.casefold() not in RECURSION_OFF for key, value in entries)
 
 
+def push_config_is_plain(entries, remote):
+    return remote_is_plain(entries, remote) and not recurses_submodules(entries) and \
+        not any(key == PUSH_OPTION_CONFIG for key, _ in entries)
+
+
 def nonprod_push(cmd, budget):
     shape = nonprod_shape(cmd)
     if shape is None:
@@ -943,8 +1028,7 @@ def nonprod_push(cmd, budget):
     targets = prod_targets()
     if matches_any(shape.branch, targets.branch_patterns):
         return False
-    entries = push_config_entries(shape.repo, budget)
-    if recurses_submodules(entries) or not remote_is_plain(entries, shape.remote):
+    if not push_config_is_plain(push_config_entries(shape.repo, budget), shape.remote):
         return False
     listed = [pattern for path in push_paths(shape.repo, shape.remote, budget) for pattern in targets.remotes.get(path, [])]
     return not matches_any(shape.branch, listed) and not ref_exists(shape.repo, f"refs/tags/{shape.branch}", budget)
@@ -955,6 +1039,139 @@ def production_push(cmd, budget):
         return not nonprod_push(cmd, budget)
     except Exception:
         return True
+
+
+class PushRefused(Exception):
+    pass
+
+
+class ShapedPush(NamedTuple):
+    repo: str
+    remote: str
+    name: str
+    check: Callable
+    headline: str
+
+
+def remote_name(word):
+    return bool(NONPROD_REMOTE.fullmatch(word)) and not word.startswith("-")
+
+
+def shaped_push(cmd):
+    found = single_git_c(cmd, "push")
+    if not found or not found.path.startswith("/") or not found.args or not remote_name(found.args[0]):
+        return None
+    remote, rest = found.args[0], found.args[1:]
+    if len(rest) == 1:
+        src, colon, dst = rest[0].partition(":")
+        if colon and src == dst and src.startswith(TAG_PREFIX):
+            return ShapedPush(found.path, remote, src.removeprefix(TAG_PREFIX), check_release_tag, RELEASE_TAG_REFUSED)
+    if len(rest) == 2 and rest[0] == DELETE_FLAG:
+        return ShapedPush(found.path, remote, rest[1], check_branch_deletion, BRANCH_DELETION_REFUSED)
+    return None
+
+
+def shaped_push_refusal(shaped, budget):
+    try:
+        shaped.check(shaped, budget)
+    except PushRefused as refused:
+        return shaped.headline.format(refused)
+    except Exception as exc:
+        return shaped.headline.format(f"無法判定（{error_summary(exc)}）")
+    return None
+
+
+def policy_repos():
+    with open(BRANCH_POLICY, encoding="utf-8") as f:
+        repos = json.load(f)["repos"]
+    if not isinstance(repos, dict) or not all(isinstance(entry, dict) for entry in repos.values()):
+        raise ValueError(f"{BRANCH_POLICY} 格式錯")
+    return repos
+
+
+def policy_key(repos, urls):
+    matched = [{key for key in repos if key_path(key, BRANCH_POLICY) in remote_paths(url)} for url in urls]
+    keys = set().union(*matched)
+    return keys.pop() if len(keys) == 1 and all(matched) else None
+
+
+class ListedRepo(NamedTuple):
+    prod: str
+    protected: frozenset
+
+
+def listed_repo(shaped, budget):
+    if not push_config_is_plain(push_config_entries(shaped.repo, budget), shaped.remote):
+        raise PushRefused(f"remote {shaped.remote} 未設 url、設了 mirror 或 URL 含控制字元，"
+                          "或 repo 設了 push.recurseSubmodules／submodule.recurse／push.pushOption")
+    repos = policy_repos()
+    urls = remote_urls(shaped.repo, shaped.remote, budget) + remote_urls(shaped.repo, shaped.remote, budget, "--push")
+    key = policy_key(repos, urls)
+    if key is None:
+        raise PushRefused(f"{shaped.remote} 的 fetch 與 push URL 沒有全部對到 branch_policy.json 的同一個 repo")
+    entry = repos[key]
+    prod, test, forbidden = entry.get("prod"), entry.get("test"), entry.get("forbidden_bases", [])
+    if not isinstance(prod, str) or not plain_branch(prod):
+        raise PushRefused(f"branch_policy.json 的 {key} 沒有單純分支名的 prod")
+    if not isinstance(test, (str, type(None))) or not is_string_list(forbidden):
+        raise PushRefused(f"branch_policy.json 的 {key} 的 test 或 forbidden_bases 格式錯")
+    protected = {prod, *forbidden} | ({test} if test else set())
+    return ListedRepo(prod, frozenset(branch.casefold() for branch in protected))
+
+
+class TrackedRef(NamedTuple):
+    ref: str
+    commit: str
+
+
+def tracked(shaped, branch, budget):
+    ref = f"refs/remotes/{shaped.remote}/{branch}"
+    commit = resolve_commit(shaped.repo, ref, budget)
+    if commit is None:
+        raise PushRefused(f"沒有 {ref}")
+    return TrackedRef(ref, commit)
+
+
+def check_release_tag(tag, budget):
+    ref = TAG_PREFIX + tag.name
+    if not RELEASE_TAG.fullmatch(tag.name):
+        raise PushRefused(f"名稱不合 prod-YYYY-MM-DD.N：{tag.name}")
+    if not ref_exists(tag.repo, ref, budget):
+        raise PushRefused(f"本地沒有 {ref}")
+    if git_exit(tag.repo, ["cat-file", "-t", ref], budget, {0: True})[1] != "tag":
+        raise PushRefused(f"{ref} 不是 annotated tag")
+    prod = tracked(tag, listed_repo(tag, budget).prod, budget)
+    tagged = resolve_commit(tag.repo, ref, budget)
+    if tagged is None or not is_ancestor(tag.repo, tagged, prod.commit, budget):
+        raise PushRefused(f"tag 指向的 commit 不在 {prod.ref} 上")
+
+
+def check_branch_deletion(deletion, budget):
+    name = deletion.name
+    if not DELETABLE_BRANCH.fullmatch(name) or ".." in name or name.endswith(LOCK_SUFFIX):
+        raise PushRefused(f"分支名不合 feature/…、release/… 或 hotfix/…：{name}")
+    listed = listed_repo(deletion, budget)
+    if name.casefold() in listed.protected:
+        raise PushRefused(f"{name} 是 branch_policy.json 的 test、prod 或 forbidden_bases")
+    branch = tracked(deletion, name, budget)
+    prod = tracked(deletion, listed.prod, budget)
+    if not is_ancestor(deletion.repo, branch.commit, prod.commit, budget):
+        raise PushRefused(f"{branch.ref} 還沒合進 {prod.ref}")
+    remote_ref = f"refs/heads/{name}"
+    remote_commit = remote_head(deletion, remote_ref, budget)
+    if remote_commit is None:
+        raise PushRefused(f"遠端 {deletion.remote} 已沒有 {remote_ref}")
+    if remote_commit != branch.commit:
+        raise PushRefused(f"遠端 {deletion.remote} 的 {remote_ref} 是 {remote_commit}，不是 {branch.ref} 的 {branch.commit}")
+
+
+def remote_head(shaped, ref, budget):
+    try:
+        _, out = git_exit(shaped.repo, ["ls-remote", "--exit-code", shaped.remote, ref], budget, {0: True, 2: False},
+                            start_new_session=True, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+    except Exception as exc:
+        raise PushRefused(f"ls-remote {shaped.remote} {ref} 失敗：{error_summary(exc)}") from exc
+    return next((commit for commit, _, name in (line.partition("\t") for line in out.splitlines()) if name == ref), None)
 
 
 MVP_PROBE = """
@@ -1161,6 +1378,17 @@ def push_gate(parsed, budget=None, forms=None):
     budget = budget or Budget(GATE_BUDGET)
     if PushForm.INDIRECT in (push_forms(parsed, budget) if forms is None else forms):
         return PushVerdict(Evidence.UNDECIDED, REWRITE_AS_PUSH, [INDIRECT_PUSH])
+    shaped = shaped_push(parsed.cmd)
+    refusal = shaped_push_refusal(shaped, budget) if shaped else None
+    if shaped and refusal is None:
+        return None
+    verdict = refspec_push_gate(parsed, budget)
+    if refusal and verdict:
+        return verdict._replace(next_step=REPORT_REFUSED_SHAPE, lines=[refusal] + verdict.lines)
+    return verdict
+
+
+def refspec_push_gate(parsed, budget):
     try:
         target = push_target(parsed)
     except Exception:
@@ -3153,6 +3381,35 @@ def too_long_keyword(cmd, cwd):
     return found.group(0) if found else None
 
 
+def glab_mr_create_permitted(flags):
+    switches = []
+    words = iter(flags)
+    for word in words:
+        name, equals, _ = word.partition("=")
+        if name in GLAB_MR_CREATE_VALUED:
+            if equals or not next(words, "-").startswith("-"):
+                continue
+            return False
+        if word not in GLAB_MR_CREATE_SWITCHES:
+            return False
+        switches.append(word)
+    return GLAB_NO_PUSH in switches
+
+
+def glab_permitted(words):
+    command, flags = tuple(words[1:3]), words[3:]
+    if command == GLAB_MR_CREATE:
+        return glab_mr_create_permitted(flags)
+    if command == GLAB_AUTH_STATUS:
+        return not any(GLAB_SHOW_TOKEN.fullmatch(word) for word in flags)
+    return command in GLAB_READS
+
+
+def glab_outside_whitelist(parsed):
+    return any(OPAQUE_GLAB.search(text) for text in parsed.opaque) or \
+        any(head_of(segment) == "glab" and not glab_permitted(segment.words) for segment in parsed.segments)
+
+
 def hit_denial(parsed, hit, approvable):
     return Denial(deny_reason(hit.headline, *handoff(parsed, hit.segment)), approvable)
 
@@ -3167,6 +3424,8 @@ def gate_denials(parsed, readonly, push, main_denials):
         denials.append(Denial(deny_reason(OPAQUE_GIT_DENIAL, MIKE_REVIEW), False))
     hazard = git_hazard_hit(parsed)
     denials += [hit_denial(parsed, hazard, False)] if hazard else []
+    if glab_outside_whitelist(parsed):
+        denials.append(Denial(deny_reason(GLAB_DENIAL, GLAB_NEXT_STEP), False))
     if readonly:
         return denials
     protected, transcript, migration = (write_hit(parsed, PROTECTED_WRITES), write_hit(parsed, TRANSCRIPT_WRITES),

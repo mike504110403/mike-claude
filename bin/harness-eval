@@ -1,0 +1,560 @@
+#!/usr/bin/env python3
+"""harness-eval：同一任務 × 某種 harness 變體，用 headless claude 在拋棄式 clone 重跑 N 次，量隱藏驗收、改動落點、成本。
+
+  harness-eval run <case_dir> --variant <name> [--runs N] [--out <jsonl>]   跑 N 次，每次追加一行 JSONL
+  harness-eval report [--out <jsonl>]                                        依 case × variant 彙總
+
+案例目錄格式與一次 run 的流程見 evals/README.md。
+路徑：--out ＞ $HARNESS_EVAL_LOG ＞ ~/.claude/metrics/harness-eval.jsonl。claude 執行檔：$HARNESS_EVAL_CLAUDE ＞ PATH 上的 claude。
+harness_rev／harness_dirty／harness_diff_sha256 取自 $HARNESS_EVAL_HARNESS_REPO ＞ ~/.claude（git status 非空＝dirty；雜湊為 git diff HEAD，不含未追蹤檔內容）；不是 git repo 則三欄皆 null。
+exit：0 正常；1 未預期例外（traceback）；2 設定、參數或 git 操作錯（EvalError）；3 原 repo 在 run 前後有差異（已寫 repo_touched 並中止後續 run）；
+  129／130／143 被 SIGHUP／SIGINT／SIGTERM 中斷（已寫 aborted 行）。
+claude 與 accept 結束後（逾時、中斷、正常皆然）都會殺掉：claude 的 process group、其子孫樹裡出現的各 process group（含自成 group 者），
+  以及 cwd 在 clone 下的程序（只單殺，不波及其 group）。掃描失敗（ps／lsof 缺或逾時）時該行 reap_degraded 為 true。
+  收不到的程序：Bash 工具裡在 clone 外起的背景孤兒（cd /tmp; cmd & 後 shell 結束者）、docker 容器、launchd 服務、雙 fork／setsid 後 cwd 離開 clone 者。
+  run 進行中不要在 clone 內開 shell 或編輯器，會被殺。
+  評測期間原 repo 不要有 dev server 或 IDE 寫 ignored 檔，否則會誤判 repo_touched；repo 建議指向專供評測的 clone。
+report 口徑（一列＝一個 case × variant，被中斷或出錯而缺欄位的行略過）：
+  accept＝通過數／run 數，含被逾時或預算截斷的 run。
+  jaccard_ref＝改動檔集合對參考解 Jaccard 的平均，未改檔的 run 計 0；參考集合扣掉 heldout 後為空的 run 記 null，不納入平均。
+  jaccard_pairwise＝只取有改檔的 run，兩兩 Jaccard 平均；不足 2 個 run 為 -。
+  cost_median_usd＝有成本值的 run 的中位數，括號內為有效樣本／run 數。
+改動檔集合與參考解集合都扣掉 heldout 檔、以 --no-renames 計。
+"""
+import argparse
+import collections
+import hashlib
+import itertools
+import json
+import math
+import os
+import shutil
+import signal
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "hooks"))
+from delegate_log import append_line
+
+DEFAULT_LOG = "~/.claude/metrics/harness-eval.jsonl"
+HARNESS_REPO = "~/.claude"
+DEFAULT_BUDGET_USD = 5
+DEFAULT_TIMEOUT_S = 1800
+DEFAULT_ACCEPT_TIMEOUT_S = 600
+KILL_DRAIN_S = 5
+SCAN_TIMEOUT_S = 30
+PS = "/bin/ps"
+LSOF = "/usr/sbin/lsof"
+STDERR_TAIL_CHARS = 2048
+REPO_DIFF_LIMIT = 50
+EXIT_CONFIG = 2
+EXIT_REPO_TOUCHED = 3
+USAGE_KEYS = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+HEADERS = ("case", "variant", "runs", "accept", "jaccard_ref", "jaccard_pairwise", "cost_median_usd")
+
+
+class EvalError(Exception):
+    pass
+
+
+ProcessResult = collections.namedtuple("ProcessResult", "code out err timed_out degraded")
+
+
+def log_path(override):
+    return os.path.expanduser(override or os.environ.get("HARNESS_EVAL_LOG") or DEFAULT_LOG)
+
+
+def claude_executable():
+    found = shutil.which(os.environ.get("HARNESS_EVAL_CLAUDE") or "claude")
+    if not found:
+        raise EvalError("找不到 claude：設定 HARNESS_EVAL_CLAUDE 或把 claude 放進 PATH")
+    return os.path.abspath(found)
+
+
+def process_table():
+    try:
+        out = subprocess.run([PS, "-Ao", "pid=,ppid=,pgid="], capture_output=True, text=True, timeout=SCAN_TIMEOUT_S).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    rows = (line.split() for line in out.splitlines())
+    return [tuple(int(field) for field in row) for row in rows if len(row) == 3]
+
+
+def descendants(table, root):
+    children = {}
+    for pid, ppid, _ in table:
+        children.setdefault(ppid, []).append(pid)
+    found, stack = {root}, [root]
+    while stack:
+        for child in children.get(stack.pop(), []):
+            if child not in found:
+                found.add(child)
+                stack.append(child)
+    return found
+
+
+def pids_with_cwd_under(directory):
+    try:
+        out = subprocess.run([os.environ.get("HARNESS_EVAL_LSOF") or LSOF, "-a", "-d", "cwd", "-Fpn"],
+                             capture_output=True, text=True, errors="replace", timeout=SCAN_TIMEOUT_S).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    root, pid, found = os.path.realpath(directory), None, set()
+    for line in out.splitlines():
+        if line.startswith("p") and line[1:].isdigit():
+            pid = int(line[1:])
+        elif line.startswith("n") and pid and (line[1:] == root or line[1:].startswith(root + os.sep)):
+            found.add(pid)
+    return found if out else None
+
+
+def signal_quietly(send, target):
+    try:
+        send(target, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def reap(cwd, root_pid=None, root_alive=False):
+    table, scanned = process_table(), pids_with_cwd_under(cwd)
+    degraded = table is None or scanned is None
+    table, scanned = table or [], scanned or set()
+    scanned = scanned.union(*(descendants(table, s) for s in scanned))
+    tree = descendants(table, root_pid) if root_pid and root_alive else set()
+    root_groups = {pgid for _, _, pgid in table if root_pid and pgid == root_pid} | ({root_pid} if root_pid and root_alive else set())
+    groups = {pgid for pid, _, pgid in table if pid in tree} | root_groups
+    for group in groups - {0, 1, os.getpgrp()}:
+        signal_quietly(os.killpg, group)
+    for pid in (tree | scanned) - {os.getpid()}:
+        signal_quietly(os.kill, pid)
+    return degraded
+
+
+def drain(proc):
+    try:
+        return proc.communicate(timeout=KILL_DRAIN_S)
+    except subprocess.TimeoutExpired:
+        return "", ""
+
+
+def run_process(argv, cwd, timeout, stdin=None):
+    proc = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True)
+    try:
+        out, err = proc.communicate(stdin, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        degraded = reap(cwd, proc.pid, root_alive=True)
+        out, err = drain(proc)
+        return ProcessResult(None, out, err, True, degraded)
+    except BaseException:
+        reap(cwd, proc.pid, root_alive=proc.returncode is None)
+        drain(proc)
+        raise
+    return ProcessResult(proc.returncode, out, err, False, reap(cwd, proc.pid))
+
+
+def git(repo, *args, check=True):
+    proc = subprocess.run(["git", "--no-optional-locks", "-C", repo, *args], capture_output=True, text=True, errors="replace")
+    if check and proc.returncode != 0:
+        raise EvalError(f"git {' '.join(args)} 失敗：{proc.stderr.strip()}")
+    return proc
+
+
+def git_paths(repo, *args):
+    return {p for p in git(repo, *args, "-z").stdout.split("\0") if p}
+
+
+def jaccard(a, b):
+    if not a and not b:
+        return 1.0
+    return len(a & b) / len(a | b)
+
+
+def is_positive_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0
+
+
+def load_case(case_dir):
+    case_dir = os.path.abspath(case_dir)
+    try:
+        with open(os.path.join(case_dir, "case.json"), encoding="utf-8") as f:
+            spec = json.load(f)
+    except (OSError, ValueError) as e:
+        raise EvalError(f"讀不到 {case_dir}/case.json：{e}")
+    if not isinstance(spec, dict):
+        raise EvalError("case.json 須為 JSON 物件")
+    missing = [k for k in ("repo", "base", "reference", "accept") if not isinstance(spec.get(k), str) or not spec[k]]
+    if missing:
+        raise EvalError(f"case.json 缺欄位或型別錯：{', '.join(missing)}")
+    bad = [k for k in ("max_budget_usd", "timeout_s", "accept_timeout_s") if k in spec and not is_positive_number(spec[k])]
+    if bad:
+        raise EvalError(f"case.json 的 {', '.join(bad)} 須為正數")
+    if not os.path.isabs(spec["repo"]):
+        raise EvalError("case.json 的 repo 須為絕對路徑")
+    spec["name"] = os.path.basename(case_dir)
+    spec["dir"] = case_dir
+    spec["base"] = git(spec["repo"], "rev-parse", "--verify", spec["base"] + "^{commit}").stdout.strip()
+    spec["reference"] = git(spec["repo"], "rev-parse", "--verify", spec["reference"] + "^{commit}").stdout.strip()
+    spec["heldout_files"] = heldout_files(case_dir)
+    spec["reference_files"] = without_heldout(
+        git_paths(spec["repo"], "diff", "--name-only", "--no-renames", spec["base"], spec["reference"]), spec)
+    return spec
+
+
+def heldout_files(case_dir):
+    root = os.path.join(case_dir, "heldout")
+    return sorted(os.path.relpath(os.path.join(d, f), root) for d, _, files in os.walk(root) for f in files)
+
+
+def without_heldout(paths, case):
+    return set(paths) - set(case["heldout_files"])
+
+
+def has_permission_mode(args):
+    for index, arg in enumerate(args):
+        if arg == "--dangerously-skip-permissions" or (arg.startswith("--permission-mode=") and len(arg) > len("--permission-mode=")):
+            return True
+        if arg == "--permission-mode" and index + 1 < len(args):
+            return True
+    return False
+
+
+def has_budget_flag(args):
+    return any(arg == "--max-budget-usd" or arg.startswith("--max-budget-usd=") for arg in args)
+
+
+def load_variant(case, name):
+    variant_dir = os.path.join(case["dir"], "variants", name)
+    try:
+        with open(os.path.join(variant_dir, "prompt.md"), encoding="utf-8") as f:
+            prompt = f.read()
+    except OSError as e:
+        raise EvalError(f"讀不到變體 prompt：{e}")
+    args = []
+    args_file = os.path.join(variant_dir, "args.json")
+    if os.path.exists(args_file):
+        try:
+            with open(args_file, encoding="utf-8") as f:
+                args = json.load(f)["args"]
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            raise EvalError(f"{args_file} 格式錯（須為 {{\"args\": [...]}}）：{e}")
+        if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+            raise EvalError(f"{args_file} 的 args 須為字串陣列")
+        args = [a.replace("{variant_dir}", variant_dir) for a in args]
+    if not has_permission_mode(args):
+        raise EvalError(f"變體 {name} 的 args.json 必須明寫權限模式（--permission-mode X、--permission-mode=X 或 --dangerously-skip-permissions）")
+    if has_budget_flag(args):
+        raise EvalError(f"變體 {name} 不得帶 --max-budget-usd，預算只由 case.json 的 max_budget_usd 決定")
+    return prompt, args
+
+
+def worktree_entries(repo):
+    entries = []
+    for line in git(repo, "worktree", "list", "--porcelain", check=False).stdout.splitlines():
+        if line.startswith("worktree "):
+            entries.append({"path": line[len("worktree "):], "lines": []})
+        elif line and entries:
+            entries[-1]["lines"].append(line)
+    return entries
+
+
+def worktree_paths(repo):
+    return [entry["path"] for entry in worktree_entries(repo) if "bare" not in entry["lines"]]
+
+
+def home_spellings(path):
+    spellings = set()
+    for home in {os.path.expanduser("~"), os.path.realpath(os.path.expanduser("~"))}:
+        if path.startswith(home + os.sep):
+            rest = path[len(home):]
+            spellings |= {"~" + rest, "$HOME" + rest, "${HOME}" + rest}
+    return spellings
+
+
+def check_prompt_paths(case, prompt):
+    paths = {case["repo"], os.path.realpath(case["repo"]), *worktree_paths(case["repo"])}
+    forbidden = paths.union(*(home_spellings(p) for p in paths))
+    hit = sorted(p for p in forbidden if p in prompt)
+    if hit:
+        raise EvalError(f"prompt 含原 repo 或其 worktree 路徑，拒跑：{', '.join(hit)}")
+
+
+def claude_argv(case, variant_args):
+    return [claude_executable(), "-p", "--output-format", "json",
+            "--max-budget-usd", str(case.get("max_budget_usd", DEFAULT_BUDGET_USD)), *variant_args]
+
+
+def harness_state():
+    repo = os.path.expanduser(os.environ.get("HARNESS_EVAL_HARNESS_REPO") or HARNESS_REPO)
+    rev = git(repo, "rev-parse", "HEAD", check=False)
+    if rev.returncode != 0:
+        return {"harness_rev": None, "harness_dirty": None, "harness_diff_sha256": None}
+    status = git(repo, "status", "--porcelain", check=False).stdout
+    diff = git(repo, "diff", "HEAD", check=False).stdout
+    return {"harness_rev": rev.stdout.strip(), "harness_dirty": bool(status.strip()),
+            "harness_diff_sha256": hashlib.sha256(diff.encode("utf-8")).hexdigest()}
+
+
+def file_digest(path):
+    try:
+        if os.path.islink(path):
+            return "link:" + os.readlink(path)
+        digest = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+    except OSError:
+        return "unreadable"
+
+
+def ignored_stat(path):
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return "unreadable"
+    return f"{info.st_size} {info.st_mtime_ns}"
+
+
+def worktree_state(path):
+    status = git(path, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", check=False).stdout
+    dirty = [f"{entry[:2]} {entry[3:]} {file_digest(os.path.join(path, entry[3:]))}" for entry in status.split("\0") if entry]
+    ignored = git(path, "ls-files", "--others", "--ignored", "--exclude-standard", "-z", check=False).stdout
+    return dirty, [f"{name} {ignored_stat(os.path.join(path, name))}" for name in ignored.split("\0") if name]
+
+
+def snapshot(repo):
+    entries = worktree_entries(repo)
+    snap = {
+        "worktrees": [f"{entry['path']}: {line}" for entry in entries for line in ["worktree", *entry["lines"]]],
+        "refs": git(repo, "for-each-ref", "--format=%(refname) %(objectname)", check=False).stdout.splitlines(),
+        "stash": git(repo, "stash", "list", check=False).stdout.splitlines(),
+        "config": git(repo, "config", "--local", "--list", check=False).stdout.splitlines(),
+    }
+    for path in worktree_paths(repo):
+        snap[f"dirty {path}"], snap[f"ignored {path}"] = worktree_state(path)
+    return snap
+
+
+def snapshot_diff(before, after):
+    diff = []
+    for key in sorted(set(before) | set(after)):
+        old, new = set(before.get(key, [])), set(after.get(key, []))
+        diff += [f"{key}: -{line}" for line in sorted(old - new)] + [f"{key}: +{line}" for line in sorted(new - old)]
+    return diff[:REPO_DIFF_LIMIT]
+
+
+def prepare_clone(case, clone):
+    git(clone, "init", "-q")
+    git(clone, "-c", "protocol.version=2", "fetch", "--no-tags", "-q", case["repo"], case["base"])
+    git(clone, "checkout", "-q", "--detach", "FETCH_HEAD")
+    os.remove(os.path.join(clone, ".git", "FETCH_HEAD"))
+
+
+def parse_result(stdout):
+    try:
+        data = json.loads(stdout)
+    except ValueError:
+        return None
+    if isinstance(data, list):
+        data = next((d for d in reversed(data) if isinstance(d, dict) and d.get("type") == "result"), None)
+    return data if isinstance(data, dict) else None
+
+
+def result_fields(result, stderr):
+    result = result or {}
+    usage = result.get("usage") if isinstance(result.get("usage"), dict) else {}
+    model_usage = result.get("modelUsage") if isinstance(result.get("modelUsage"), dict) else {}
+    duration_ms = result.get("duration_ms")
+    return {
+        "result_subtype": result.get("subtype"),
+        "is_error": result.get("is_error"),
+        "budget_exceeded": result.get("subtype") == "error_max_budget_usd",
+        "models": sorted(model_usage),
+        "cost_usd": result.get("total_cost_usd"),
+        "usage": {key: usage.get(key) for key in USAGE_KEYS},
+        "num_turns": result.get("num_turns"),
+        "claude_duration_s": round(duration_ms / 1000, 1) if isinstance(duration_ms, (int, float)) else None,
+        "stderr_tail": None if result else stderr[-STDERR_TAIL_CHARS:],
+    }
+
+
+def changed_files(clone, case):
+    paths = git_paths(clone, "diff", "--name-only", "--no-renames", case["base"]) | git_paths(clone, "ls-files", "--others", "--exclude-standard")
+    return sorted(without_heldout(paths, case))
+
+
+def copy_heldout(case, clone):
+    for rel in case["heldout_files"]:
+        target = os.path.join(clone, rel)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        shutil.copy2(os.path.join(case["dir"], "heldout", rel), target)
+
+
+def run_in_clone(case, clone, argv, prompt):
+    started = time.monotonic()
+    claude = run_process(argv, clone, case.get("timeout_s", DEFAULT_TIMEOUT_S), stdin=prompt)
+    wall_s = round(time.monotonic() - started, 1)
+    changed = changed_files(clone, case)
+    copy_heldout(case, clone)
+    accept = run_process(["bash", "-c", case["accept"]], clone, case.get("accept_timeout_s", DEFAULT_ACCEPT_TIMEOUT_S))
+    return {
+        "accept_pass": accept.code == 0,
+        "accept_exit": accept.code,
+        "accept_timed_out": accept.timed_out,
+        "changed_files": changed,
+        "reference_files": sorted(case["reference_files"]),
+        "jaccard_ref": jaccard(set(changed), case["reference_files"]) if case["reference_files"] else None,
+        "claude_exit": claude.code,
+        "timed_out": claude.timed_out,
+        **result_fields(parse_result(claude.out), claude.err),
+        "wall_s": wall_s,
+        "reap_degraded": claude.degraded or accept.degraded,
+    }
+
+
+def execute_run(case, variant, prompt, argv, harness, index, out_path):
+    record = {
+        "case": case["name"], "variant": variant, "run": index,
+        "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "argv": argv, "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(), **harness,
+        "aborted": None, "clone_path": None, "reap_degraded": None,
+    }
+    before = snapshot(case["repo"])
+    try:
+        clone = tempfile.mkdtemp(prefix="harness-eval-")
+        record["clone_path"] = clone
+        prepare_clone(case, clone)
+        record.update(run_in_clone(case, clone, argv, prompt))
+    except BaseException as e:
+        record["aborted"] = type(e).__name__
+        raise
+    finally:
+        record["repo_diff"] = snapshot_diff(before, snapshot(case["repo"]))
+        record["repo_touched"] = bool(record["repo_diff"])
+        append_line(out_path, record)
+        if record["repo_touched"]:
+            print("harness-eval: 原 repo 在 run 前後有差異：\n  " + "\n  ".join(record["repo_diff"]), file=sys.stderr)
+    return record
+
+
+def command_run(args):
+    case = load_case(args.case_dir)
+    prompt, variant_args = load_variant(case, args.variant)
+    argv = claude_argv(case, variant_args)
+    check_prompt_paths(case, prompt)
+    harness = harness_state()
+    path = log_path(args.out)
+    for index in range(1, args.runs + 1):
+        record = execute_run(case, args.variant, prompt, argv, harness, index, path)
+        verdict = "PASS" if record["accept_pass"] else "FAIL"
+        print(f"run {index}/{args.runs}: accept {verdict}  files={len(record['changed_files'])}  "
+              f"jaccard_ref={record['jaccard_ref']}  cost={record['cost_usd']}  wall={record['wall_s']}s  clone={record['clone_path']}")
+        if record["repo_touched"]:
+            return EXIT_REPO_TOUCHED
+    return 0
+
+
+def is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def is_valid(record):
+    return (isinstance(record, dict) and isinstance(record.get("case"), str) and isinstance(record.get("variant"), str)
+            and isinstance(record.get("accept_pass"), bool) and (record.get("jaccard_ref") is None or is_number(record["jaccard_ref"]))
+            and isinstance(record.get("changed_files"), list) and all(isinstance(f, str) for f in record["changed_files"])
+            and (record.get("cost_usd") is None or is_number(record["cost_usd"])))
+
+
+def read_records(path):
+    records = []
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            if is_valid(record):
+                records.append(record)
+    return records
+
+
+def mean_or_dash(values):
+    return f"{statistics.mean(values):.3f}" if values else "-"
+
+
+def summarize(records):
+    groups = {}
+    for record in records:
+        groups.setdefault((record["case"], record["variant"]), []).append(record)
+    rows = []
+    for (case, variant), items in sorted(groups.items()):
+        passed = sum(r["accept_pass"] for r in items)
+        edited = [set(r["changed_files"]) for r in items if r["changed_files"]]
+        pairwise = [jaccard(a, b) for a, b in itertools.combinations(edited, 2)]
+        costs = [r["cost_usd"] for r in items if r["cost_usd"] is not None]
+        median = f"{statistics.median(costs):.4f}" if costs else "-"
+        rows.append((case, variant, len(items), f"{passed}/{len(items)}",
+                     mean_or_dash([r["jaccard_ref"] for r in items if r["jaccard_ref"] is not None]), mean_or_dash(pairwise),
+                     f"{median} ({len(costs)}/{len(items)})"))
+    return rows
+
+
+def format_table(rows):
+    cells = [HEADERS] + [tuple(str(c) for c in row) for row in rows]
+    widths = [max(len(row[i]) for row in cells) for i in range(len(HEADERS))]
+    return "\n".join("  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip() for row in cells)
+
+
+def command_report(args):
+    path = log_path(args.out)
+    records = read_records(path) if os.path.exists(path) else []
+    if not records:
+        print("尚無紀錄")
+        return 0
+    print(format_table(summarize(records)))
+    return 0
+
+
+def positive_int(text):
+    try:
+        value = int(text)
+    except ValueError:
+        value = 0
+    if value < 1:
+        raise argparse.ArgumentTypeError("須為正整數")
+    return value
+
+
+def exit_on_signal(signum, frame):
+    raise SystemExit(128 + signum)
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="harness-eval")
+    sub = parser.add_subparsers(dest="command", required=True)
+    run = sub.add_parser("run")
+    run.add_argument("case_dir")
+    run.add_argument("--variant", required=True)
+    run.add_argument("--runs", type=positive_int, default=1)
+    run.add_argument("--out")
+    report = sub.add_parser("report")
+    report.add_argument("--out")
+    args = parser.parse_args()
+    signal.signal(signal.SIGTERM, exit_on_signal)
+    signal.signal(signal.SIGHUP, exit_on_signal)
+    try:
+        return command_run(args) if args.command == "run" else command_report(args)
+    except EvalError as e:
+        print(f"harness-eval: {e}", file=sys.stderr)
+        return EXIT_CONFIG
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

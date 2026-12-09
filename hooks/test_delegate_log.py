@@ -76,10 +76,15 @@ def cases_hook(root):
     check(len(read_records(log)) == 2 and proc.returncode == 0, "第二次觸發為 append 不覆蓋")
 
     log2 = os.path.join(root, "m2", "log.jsonl")
-    proc = run_hook(log2, {"session_id": "s9"})
+    proc = run_hook(log2, {"session_id": "s9", "agent_type": "Explore"})
     rec = read_records(log2)[0]
-    check(proc.returncode == 0 and proc.stdout == "" and rec["session_id"] == "s9" and rec["agent_id"] is None and rec["agent_type"] is None
-          and rec["cwd"] is None and rec["duration_s"] is None and rec["model"] is None, f"欄位缺漏 → null（got {rec}）")
+    check(proc.returncode == 0 and proc.stdout == "" and rec["session_id"] == "s9" and rec["agent_id"] is None and rec["agent_type"] == "Explore"
+          and rec["cwd"] is None and rec["duration_s"] is None and rec["model"] is None, f"agent_type 以外欄位缺漏 → null（got {rec}）")
+
+    for label, internal in (("空字串", dict(full, agent_type="")), ("缺值", {k: v for k, v in full.items() if k != "agent_type"}), ("null", dict(full, agent_type=None))):
+        log_internal = os.path.join(root, "internal", "log.jsonl")
+        proc = run_hook(log_internal, internal)
+        check(proc.returncode == 0 and proc.stdout == "" and proc.stderr == "" and not os.path.exists(log_internal), f"agent_type {label} → 內部 agent 不落檔")
 
     log3 = os.path.join(root, "m3", "log.jsonl")
     proc = run_hook(log3, dict(full, agent_transcript_path=os.path.join(root, "nope", "x.jsonl")))

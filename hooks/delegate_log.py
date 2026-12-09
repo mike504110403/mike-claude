@@ -7,7 +7,8 @@ SubagentStop payload（官方 hooks 文件）：共通欄位 session_id、transc
 duration_s 與 model 取自 agent_transcript_path 的首尾各一段（不整檔載入）：首筆與末筆帶 timestamp 的紀錄相差秒數、
 最後一則 assistant 訊息的 message.model；讀不到填 null。
 同一 agent_id 續聊會再觸發 SubagentStop 並寫進同一份 transcript，所以同一 agent_id 可能有多筆 stop；彙總口徑見 bin/delegate-log。
-已知限制：單行超過 WINDOW_BYTES 的紀錄會被頭尾窗口切掉；Claude Code 內部 agent（agent_type 為空字串）也會落一筆。
+agent_type 為空字串或缺值的是 Claude Code 內部 agent（沒有 transcript），不落紀錄。
+已知限制：單行超過 WINDOW_BYTES 的紀錄會被頭尾窗口切掉。
 永遠 exit 0、stdout 空，自身錯誤不影響 subagent 收尾。
 """
 import json
@@ -92,7 +93,7 @@ def append_line(path, record):
 def main():
     try:
         payload = json.load(sys.stdin)
-        if not isinstance(payload, dict):
+        if not isinstance(payload, dict) or not payload.get("agent_type"):
             return
         duration, model = None, None
         transcript = payload.get("agent_transcript_path")

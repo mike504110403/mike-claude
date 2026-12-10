@@ -25,7 +25,7 @@ description: 工程的分支與 worktree 生命週期：主 checkout 恆站整�
 1. 先跑 /sync-dev 把 dev 拉到最新。
 2. `git worktree add ../<repo名>-feature-<需求slug> -b feature/<需求slug> dev`
    - 接著 `~/.claude/bin/trust-dir ../<repo名>-feature-<需求slug>`（claude 2.1.258 起 trust 走訪到 git root 即停，每個 worktree 都要各自信任，否則在裡面開的 claude／teammate 會卡在 trust dialog）。
-   - 主 checkout 有 `graft/.graph/wiring.json` 的 repo：在新 worktree 內 `graft build --lsp --no-gitignore --no-ignore .`（cache 共用、秒級）——`graft/` 是 per-directory 產物，worktree 不會繼承；階段二的 wt/ worktree 同樣各建一次。
+   - **未追蹤檔補齊**（worktree 不繼承未追蹤的檔；階段二的 wt/ worktree 同樣各做一次）：主 checkout 有 `graft/.graph/wiring.json` → 在新 worktree 內 `graft build --lsp --no-gitignore --no-ignore .`（cache 共用、秒級）；主 checkout 有 `docs/domain.md`（領域口徑）且 `git -C <主checkout> check-ignore -q docs/domain.md` 成立 → `mkdir -p <worktree>/docs && ln -s <主checkout 絕對路徑>/docs/domain.md <worktree>/docs/domain.md`；檔在但未被 ignore → 停下先在 `.git/info/exclude` 補 `/docs/domain.md`（已 tracked 則跳過不 link）。
 3. 在 /wip 看板記一行（多需求並行時必開）：需求、feature 分支、**切自 hash**（起點 commit：`git -C <主checkout> rev-parse dev`；公司 repo 為起點 ref）。
 4. 個人 repo 的 feature 分支不推 remote（公司 repo 見下）。前端專案順手依 lock 檔裝依賴（如 `pnpm install --frozen-lockfile`）並確認 `node_modules/.bin/` 有驗證工具（/brief 的 VERIFICATION-TRAPS #6）。
 
@@ -39,7 +39,7 @@ description: 工程的分支與 worktree 生命週期：主 checkout 恆站整�
 git worktree add ../<repo名>-wt-<task-slug> -b wt/<需求slug>/<task-slug> feature/<需求slug>
 ```
 
-- 開完立刻 `~/.claude/bin/trust-dir ../<repo名>-wt-<task-slug>`，再派工。
+- 開完立刻 `~/.claude/bin/trust-dir ../<repo名>-wt-<task-slug>` 並做階段一第 2 步「未追蹤檔補齊」，再派工。
 - worktree 放 repo 外側 sibling 目錄，不污染 repo；前端專案同樣先裝依賴再派工。
 - brief 的「工作環境」欄必寫：worktree 絕對路徑、`wt/<需求slug>/<task-slug>` 分支、commit 全留在此分支、不 merge / 不 push / 不切分支 / 不動 worktree 之外的目錄。
 
@@ -85,12 +85,12 @@ git worktree add ../<repo名>-wt-<task-slug> -b wt/<需求slug>/<task-slug> feat
 
 **首次套用**：主 checkout 不在 T（例：彩票原站 dev）→ 跑 /sync-dev，由它確認乾淨並切到 T；這是主 checkout 唯一一次切換。
 
-**重開 feature worktree**（測試中續改、每週合 P）：`git -C <主checkout> worktree add ../<repo名>-feature-<slug> feature/<slug>`（不帶 `-b`），再照開需求第 2 步跑 trust-dir、graft、裝依賴。
+**重開 feature worktree**（測試中續改、每週合 P）：`git -C <主checkout> worktree add ../<repo名>-feature-<slug> feature/<slug>`（不帶 `-b`），再照階段一第 2 步全部子項（trust-dir、未追蹤檔補齊）與第 4 步裝依賴。
 
 ### 開需求
 
 1. /sync-dev（同步 T、順帶 fetch P）。
-2. `git -C <主checkout> worktree add ../<repo名>-feature-<slug> -b feature/<slug> origin/<P>`；正式站緊急修改用 `hotfix/<slug>`，流程同 feature。trust-dir、graft、裝依賴照階段一第 2、4 步。
+2. `git -C <主checkout> worktree add ../<repo名>-feature-<slug> -b feature/<slug> origin/<P>`；正式站緊急修改用 `hotfix/<slug>`，流程同 feature。照階段一第 2 步全部子項與第 4 步。
    - 跨 repo 同一功能：各 repo 分支同名，上正式站同批。
    - 依賴未上線的功能 A：起點改 `origin/feature/<A>`；上正式站時 A 先上或同批。
 3. 看板記一行，「切自」記起點 ref 與 hash（`origin/<P>` 或 `origin/feature/<A>`）。
@@ -113,7 +113,7 @@ git worktree add ../<repo名>-wt-<task-slug> -b wt/<需求slug>/<task-slug> feat
 ### 上正式站（release 總發版；只在 Mike 說要上線時）
 
 1. **Mike 指定本批功能**（例：A＋C）；沒點到的 MR 留著等下次。選了依賴別人的功能，被依賴的功能要同批或已上線。
-2. **開 release**：`git -C <主checkout> fetch origin` → `git -C <主checkout> worktree add ../<repo名>-release-prod-YYYY-MM-DD.N -b release/prod-YYYY-MM-DD.N origin/<P>`，照開需求第 2 步跑 trust-dir、graft、裝依賴；N 取當日 `prod-YYYY-MM-DD.*` tag 與 `release/prod-YYYY-MM-DD.*` 分支（本地＋遠端）兩者的最大號＋1（`git -C <主checkout> for-each-ref --format='%(refname)' 'refs/tags/prod-YYYY-MM-DD.*' 'refs/heads/release/prod-YYYY-MM-DD.*' 'refs/remotes/origin/release/prod-YYYY-MM-DD.*'`，沒有就是 1），同日再發版不撞名；本次要打的 tag 用同一個 N；記下起點 hash（下稱 P0）。
+2. **開 release**：`git -C <主checkout> fetch origin` → `git -C <主checkout> worktree add ../<repo名>-release-prod-YYYY-MM-DD.N -b release/prod-YYYY-MM-DD.N origin/<P>`，照階段一第 2 步全部子項與第 4 步；N 取當日 `prod-YYYY-MM-DD.*` tag 與 `release/prod-YYYY-MM-DD.*` 分支（本地＋遠端）兩者的最大號＋1（`git -C <主checkout> for-each-ref --format='%(refname)' 'refs/tags/prod-YYYY-MM-DD.*' 'refs/heads/release/prod-YYYY-MM-DD.*' 'refs/remotes/origin/release/prod-YYYY-MM-DD.*'`，沒有就是 1），同日再發版不撞名；本次要打的 tag 用同一個 N；記下起點 hash（下稱 P0）。
 3. **逐一合進 release**：每個選中的功能 `git -C <release worktree> merge --no-ff -m "Merge branch 'feature/<slug>' into release/prod-YYYY-MM-DD.N（YYYY-MM-DD 上線批次）：<首條 commit 標題> 等 N 項" -m "<逐條 - <commit 標題>>" feature/<slug>`（條目取 `git log --no-merges --reverse --format='- %s' P0..feature/<slug>`）。衝突在 release worktree 解；合完照上測試站第 5 步查重。
 4. **驗收**：release worktree 跑整套驗收，通過後 `~/.claude/bin/verify-run --repo <release worktree> --record`。
 5. **推 release 開總發版 MR**：/push「上正式站」。CI 綠後 Mike 在 GitLab 按 Merge。**glab 只用唯讀指令（如 `glab mr view`、`glab ci status`）；合 MR、觸發部署都由 Mike 在 GitLab 操作，大腦不跑 `glab mr merge`／`glab api` 寫入。**

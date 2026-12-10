@@ -353,6 +353,13 @@ class TestRejectionLogEvidence(Case):
         for fragment in fragments + ["BRAIN-CHECKLIST（§機械核對 (5)；(27)）", ":33"]:
             self.assertIn("`%s`" % fragment, block)
 
+    def test_placeholder_sources_are_not_listed(self):
+        self.write_rejection_log([("A", "12-01", "無"), ("B", "12-01", "—")])
+        _, text = self.scan()
+        block = self.section(text, "無法對應的規則源頭")
+        self.assertNotIn("`無`", block)
+        self.assertNotIn("`—`", block)
+
     def test_annotated_citation_is_digested_not_listed(self):
         self.write_rejection_log([("A", "12-01", "BRAIN-CHECKLIST:3（原標 :33，已漂一行）")])
         _, text = self.scan()
@@ -378,6 +385,22 @@ class TestRejectionLogEvidence(Case):
         self.write_rejection_log([("A", "02-29", "agents/old.md:1")])
         _, text = self.scan(today="2028-02-01")
         self.assertIn("agents/old.md:1-1", self.candidates(text))
+
+
+class TestAgentLoadEvidence(Case):
+    def test_agent_spawn_by_subagent_type_saves_that_agent_file_only(self):
+        self.repo.commit(OLD, {"agents/code-reviewer.md": "- 審\n", "agents/ui-reviewer.md": "- 測\n"})
+        spawn = {"type": "tool_use", "name": "Agent", "input": {"subagent_type": "code-reviewer", "prompt": "審"}}
+        self.write_transcript("p/a.jsonl", [assistant("2026-12-05T01:00:00.000Z", spawn)])
+        _, text = self.scan()
+        self.assertEqual(self.candidates(text), ["agents/ui-reviewer.md:1-1"])
+
+    def test_agent_spawn_outside_window_does_not_count(self):
+        self.repo.commit(OLD, {"agents/code-reviewer.md": "- 審\n"})
+        spawn = {"type": "tool_use", "name": "Task", "input": {"subagent_type": "code-reviewer", "prompt": "審"}}
+        self.write_transcript("p/a.jsonl", [assistant("2026-09-01T01:00:00.000Z", spawn)])
+        _, text = self.scan()
+        self.assertEqual(self.candidates(text), ["agents/code-reviewer.md:1-1"])
 
 
 class TestSkillLoadEvidence(Case):

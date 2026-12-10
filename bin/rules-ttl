@@ -48,6 +48,7 @@ BOLD = re.compile(r"\*\*(.+?)\*\*")
 MIN_BOLD_LENGTH = 4
 CHUNK_BYTES = 16 * 1024 * 1024
 SPAWN_TOOLS = ("Agent", "Task")
+PLACEHOLDER_SOURCES = {"無", "—", "-"}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -63,6 +64,11 @@ class Rule:
     def skill(self):
         parts = self.file.split("/")
         return parts[1] if parts[0] == "skills" else None
+
+    @property
+    def agent(self):
+        parts = self.file.split("/")
+        return "agent:" + parts[1][: -len(".md")] if parts[0] == "agents" and len(parts) == 2 else None
 
     def age_days(self, today):
         return (today - self.last_modified).days
@@ -302,6 +308,8 @@ def rejection_evidence(path, today, window_start, tracked):
         date = recent_date(recent, today)
         family_recent = date is not None and window_start <= date <= today
         for fragment in source_fragments(sources):
+            if fragment in PLACEHOLDER_SOURCES:
+                continue
             m = SOURCE_FRAGMENT.fullmatch(fragment)
             if not m:
                 report(family, recent, fragment, "§ 形式引用" if "§" in fragment else "沒有可解析的 檔:行號")
@@ -365,8 +373,13 @@ def tool_use_skills(block, skill_names):
         return {tool_input["skill"]}
     if name == "Read" and isinstance(tool_input.get("file_path"), str):
         return set(SKILL_DIR_IN_PATH.findall(tool_input["file_path"]))
-    if name in SPAWN_TOOLS and isinstance(tool_input.get("prompt"), str):
-        return set(SLASH_COMMAND.findall(tool_input["prompt"])) & skill_names
+    if name in SPAWN_TOOLS:
+        found = set()
+        if isinstance(tool_input.get("subagent_type"), str):
+            found.add("agent:" + tool_input["subagent_type"])
+        if isinstance(tool_input.get("prompt"), str):
+            found |= set(SLASH_COMMAND.findall(tool_input["prompt"])) & skill_names
+        return found
     if is_brief_path(str(tool_input.get("file_path"))):
         return {n for body in written_bodies(name, tool_input) for n in SLASH_COMMAND.findall(body)} & skill_names
     return set()
@@ -461,7 +474,7 @@ def transcript_evidence(rules, cited, transcripts, window_start, today, repo, sk
             if fragment in text:
                 quoted.add(rule)
                 del pending[rule]
-    alive = {r for r in rules if r in quoted or r.skill in loaded or covers(merged, r)}
+    alive = {r for r in rules if r in quoted or r.skill in loaded or r.agent in loaded or covers(merged, r)}
     return alive, loaded
 
 

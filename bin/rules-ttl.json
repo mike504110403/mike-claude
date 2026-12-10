@@ -1,0 +1,21 @@
+{
+  "exempt_sections": [
+    {"file": "CLAUDE.md", "heading": "/direct 硬排除"},
+    {"file": "CLAUDE.md", "heading": "改動面 × 驗證義務"},
+    {"file": "CLAUDE.md", "heading": "Commit / Push 紀律"},
+    {"file": "CLAUDE.md", "heading": "Hooks 全程防護"}
+  ],
+  "exempt_files": [
+    "skills/guards/SKILL.md",
+    "skills/push/SKILL.md",
+    "agents/security-reviewer.md",
+    "agents/db-reviewer.md"
+  ],
+  "risk_keywords": [
+    "金流", "認證", "授權", "migration", "正式", "prod", "push", "守衛", "deny", "核准", "不可逆", "secrets",
+    "金額", "扣款", "注入", "injection", "token", "越權", "IDOR", "密碼", "金鑰", "credential", "rm -rf", "硬擋"
+  ],
+  "limit": 15,
+  "days": 60,
+  "skill_limit": 5
+}

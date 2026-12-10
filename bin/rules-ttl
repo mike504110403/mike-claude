@@ -1,0 +1,618 @@
+#!/usr/bin/env python3
+"""rules-ttl — 找出久未修改且近期無引用證據的工作流規則，產生刪除候選提案（只提案、不改任何規則）。
+
+用法：
+  rules-ttl scan [--repo DIR] [--transcripts DIR] [--rejection-log FILE]
+                 [--today YYYY-MM-DD] [--out DIR] [--config FILE]
+                 [--limit N] [--days N] [--skill-limit N]
+
+掃描 HEAD 內 CLAUDE.md、skills/*/*.md、agents/*.md 的條列項與表格資料列。規則最晚修改日（git blame）
+早於 today 超過 days 天、未被設定豁免、且 days 天內沒有活證據者列為候選。
+活證據：退件家族表近期家族引用的規則源頭、transcripts 中載入過的 skill（Skill、Read、Agent／Task、斜線指令）、
+transcripts 中對規則的字面引用。
+輸出 <out>/rules-ttl-<today>.md，stdout 印路徑與候選數。設定檔預設為本腳本旁的 rules-ttl.json。
+"""
+import argparse
+import dataclasses
+import datetime as dt
+import errno
+import json
+import os
+import re
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+DEFAULT_CONFIG = os.path.join(HERE, "rules-ttl.json")
+DEFAULT_TRANSCRIPTS = os.path.expanduser("~/.claude/projects")
+DEFAULT_REJECTION_LOG = os.path.expanduser("~/.claude/projects/-Users-mike/memory/rejection-log.md")
+DEFAULT_OUT = os.path.expanduser("~/.claude/proposals")
+PARAM_DEFAULTS = {"limit": 15, "days": 60, "skill_limit": 5}
+RULE_FILE_PATTERNS = (r"CLAUDE\.md", r"skills/[^/]+/[^/]+\.md", r"agents/[^/]+\.md")
+EXCLUDED_CITATION_ROOTS = ("codex/", "windows/")
+MAX_RULE_TEXT = 300
+PATH_CHARS = r"A-Za-z0-9_./~$\-"
+
+BULLET = re.compile(r"^(\s*)(?:[-*]|\d+\.)\s+\S")
+HEADING = re.compile(r"^(#{1,6})\s+(.*\S)\s*$")
+FENCE = re.compile(r"^\s*(?:```|~~~)")
+TABLE_ROW = re.compile(r"^\s*\|")
+TABLE_SEPARATOR = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)*\|?\s*$")
+BLAME_HEADER = re.compile(r"^[0-9a-f]{40} \d+ (\d+)")
+SOURCE_FRAGMENT = re.compile(r"([%s]+):(\d+)(?:-(\d+))?\s*(?:[（(][^（()）]*[）)])?" % PATH_CHARS)
+MD_LINE_CITATION = re.compile(r"([%s]+\.md):(\d+)" % PATH_CHARS)
+SLASH_COMMAND = re.compile(r"(?<![A-Za-z0-9])/([A-Za-z0-9][A-Za-z0-9_-]*)")
+SKILL_DIR_IN_PATH = re.compile(r"/skills/([^/]+)/")
+COMMAND_NAME = re.compile(r"<command-name>/?([^<]+)</command-name>")
+BOLD = re.compile(r"\*\*(.+?)\*\*")
+MIN_BOLD_LENGTH = 4
+CHUNK_BYTES = 16 * 1024 * 1024
+SPAWN_TOOLS = ("Agent", "Task")
+
+
+@dataclasses.dataclass(frozen=True)
+class Rule:
+    file: str
+    start: int
+    end: int
+    headings: tuple
+    text: str
+    last_modified: dt.date = None
+
+    @property
+    def skill(self):
+        parts = self.file.split("/")
+        return parts[1] if parts[0] == "skills" else None
+
+    def age_days(self, today):
+        return (today - self.last_modified).days
+
+
+@dataclasses.dataclass
+class OpenRule:
+    start: int
+    indent: int
+    last: int
+    headings: tuple
+
+
+@dataclasses.dataclass
+class ScanResult:
+    today: dt.date
+    window_start: dt.date
+    config: dict
+    rules: list
+    expired: list
+    exempt: set
+    alive: set
+    candidates: list
+    skill_candidates: list
+    unmapped: list
+
+    @property
+    def shown(self):
+        return self.candidates[: self.config["limit"]]
+
+
+def git_output(repo, *args):
+    return subprocess.run(
+        ["git", "-C", repo, *args], check=True, capture_output=True, encoding="utf-8"
+    ).stdout
+
+
+def tracked_markdown(repo):
+    out = git_output(repo, "ls-tree", "-r", "-z", "--name-only", "HEAD")
+    return [p for p in out.split("\0") if p.endswith(".md")]
+
+
+def is_rule_file(path):
+    return any(re.fullmatch(p, path) for p in RULE_FILE_PATTERNS)
+
+
+def extract_rules(path, lines):
+    rules = []
+    chain = {}
+    current = None
+    in_fence = False
+    fence_in_rule = False
+    frontmatter_end = 0
+    if lines and lines[0].strip() == "---":
+        frontmatter_end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), len(lines) - 1) + 1
+
+    def snapshot():
+        return tuple(chain[k] for k in sorted(chain))
+
+    def close():
+        nonlocal current
+        if current:
+            rules.append(Rule(path, current.start, current.last, current.headings, "\n".join(lines[current.start - 1:current.last])))
+            current = None
+
+    for idx in range(frontmatter_end, len(lines)):
+        lineno = idx + 1
+        line = lines[idx].expandtabs(4)
+        if FENCE.match(line):
+            if in_fence:
+                in_fence = False
+                if fence_in_rule:
+                    current.last = lineno
+                fence_in_rule = False
+            else:
+                in_fence = True
+                fence_in_rule = current is not None and len(line) - len(line.lstrip()) > current.indent
+                if fence_in_rule:
+                    current.last = lineno
+                else:
+                    close()
+            continue
+        if in_fence:
+            if fence_in_rule:
+                current.last = lineno
+            continue
+        if not line.strip():
+            close()
+            continue
+        heading = HEADING.match(line)
+        if heading:
+            close()
+            level = len(heading.group(1))
+            for k in [k for k in chain if k >= level]:
+                del chain[k]
+            if level <= 4:
+                chain[level] = heading.group(2)
+            continue
+        indent = len(line) - len(line.lstrip())
+        if current and indent > current.indent:
+            current.last = lineno
+            continue
+        close()
+        if BULLET.match(line):
+            current = OpenRule(lineno, indent, lineno, snapshot())
+        elif TABLE_ROW.match(line) and not TABLE_SEPARATOR.match(line):
+            next_line = lines[idx + 1] if idx + 1 < len(lines) else ""
+            if not TABLE_SEPARATOR.match(next_line):
+                rules.append(Rule(path, lineno, lineno, snapshot(), lines[idx]))
+    close()
+    return rules
+
+
+def blame_file(repo, path):
+    out = git_output(repo, "blame", "--line-porcelain", "HEAD", "--", path)
+    texts, dates = {}, {}
+    final = epoch = tz = None
+    for line in out.split("\n"):
+        header = BLAME_HEADER.match(line)
+        if header:
+            final = int(header.group(1))
+        elif line.startswith("author-time "):
+            epoch = int(line.split()[1])
+        elif line.startswith("author-tz "):
+            tz = line.split()[1]
+        elif line.startswith("\t") and final is not None:
+            sign = -1 if tz.startswith("-") else 1
+            offset = sign * (int(tz[1:3]) * 3600 + int(tz[3:5]) * 60)
+            dates[final] = dt.datetime.fromtimestamp(epoch + offset, dt.timezone.utc).date()
+            texts[final] = line[1:]
+    return [texts[n] for n in range(1, len(texts) + 1)], dates
+
+
+def load_rules(repo, tracked):
+    rules = []
+    for path in tracked:
+        if not is_rule_file(path):
+            continue
+        try:
+            lines, dates = blame_file(repo, path)
+        except subprocess.CalledProcessError as e:
+            print("略過 %s：git blame 失敗 %s" % (path, e.stderr.strip()), file=sys.stderr)
+            continue
+        for rule in extract_rules(path, lines):
+            last_modified = max(dates[n] for n in range(rule.start, rule.end + 1))
+            rules.append(dataclasses.replace(rule, last_modified=last_modified))
+    return rules
+
+
+def resolve_markdown(name, tracked):
+    candidates = [p for p in tracked if not p.startswith(EXCLUDED_CITATION_ROOTS)]
+    ext = os.path.splitext(name)[1]
+    if ext == ".md":
+        matches = [p for p in candidates if p == name or name.endswith("/" + p) or p.endswith("/" + name)]
+    elif ext or "/" in name:
+        return None, "不是 .md 檔"
+    else:
+        matches = [p for p in candidates if os.path.basename(p) == name + ".md"]
+    if len(matches) == 1:
+        return matches[0], None
+    return None, "找不到對應檔" if not matches else "對應到多個檔"
+
+
+def recent_date(text, today):
+    m = re.fullmatch(r"(\d{1,2})-(\d{1,2})", text.strip())
+    if not m:
+        return None
+    month, day = int(m.group(1)), int(m.group(2))
+    year = today.year if (month, day) <= (today.month, today.day) else today.year - 1
+    try:
+        return dt.date(year, month, day)
+    except ValueError:
+        return None
+
+
+def table_cells(line):
+    cells = [c.strip() for c in re.split(r"(?<!\\)\|", line.strip())]
+    return cells[1:-1] if line.strip().endswith("|") else cells[1:]
+
+
+def rejection_families(path):
+    if not os.path.isfile(path):
+        print("略過退件家族表：找不到 %s" % path, file=sys.stderr)
+        return
+    with open(path, encoding="utf-8") as f:
+        lines = f.read().split("\n")
+    start = next((i for i, l in enumerate(lines) if l.startswith("## 家族表")), None)
+    if start is None:
+        return
+    columns = None
+    for line in lines[start + 1:]:
+        if line.startswith("## "):
+            break
+        if not TABLE_ROW.match(line):
+            continue
+        cells = table_cells(line)
+        if columns is None:
+            if "最近" in cells and "規則源頭" in cells:
+                columns = {name: cells.index(name) for name in ("家族", "最近", "規則源頭") if name in cells}
+            continue
+        if TABLE_SEPARATOR.match(line) or len(cells) <= max(columns.values()):
+            continue
+        yield (
+            cells[columns["家族"]] if "家族" in columns else "?",
+            cells[columns["最近"]],
+            cells[columns["規則源頭"]],
+        )
+
+
+def source_fragments(cell):
+    fragments, depth, buffer = [], 0, []
+    for ch in cell:
+        if ch in "（(":
+            depth += 1
+        elif ch in "）)":
+            depth = max(0, depth - 1)
+        if ch in "；;" and depth == 0:
+            fragments.append("".join(buffer))
+            buffer = []
+        else:
+            buffer.append(ch)
+    fragments.append("".join(buffer))
+    return [f.strip() for f in fragments if f.strip()]
+
+
+def rejection_evidence(path, today, window_start, tracked):
+    cited = {}
+    unmapped = []
+    seen = set()
+
+    def report(family, recent, fragment, reason):
+        if (family, fragment) not in seen:
+            seen.add((family, fragment))
+            unmapped.append("`%s`（家族 %s，最近 %s：%s）" % (fragment, family, recent, reason))
+
+    for family, recent, sources in rejection_families(path):
+        date = recent_date(recent, today)
+        family_recent = date is not None and window_start <= date <= today
+        for fragment in source_fragments(sources):
+            m = SOURCE_FRAGMENT.fullmatch(fragment)
+            if not m:
+                report(family, recent, fragment, "§ 形式引用" if "§" in fragment else "沒有可解析的 檔:行號")
+                continue
+            file, reason = resolve_markdown(m.group(1), tracked)
+            if file is None:
+                report(family, recent, fragment, reason)
+            elif family_recent:
+                first = int(m.group(2))
+                cited.setdefault(file, set()).add((first, int(m.group(3) or first)))
+    return cited, unmapped
+
+
+def local_date(timestamp):
+    if not isinstance(timestamp, str):
+        return None
+    try:
+        return dt.datetime.fromisoformat(timestamp.replace("Z", "+00:00")).astimezone().date()
+    except ValueError:
+        return None
+
+
+def message_texts(record):
+    content = record.get("message", {}).get("content")
+    if isinstance(content, str):
+        return [content]
+    if not isinstance(content, list):
+        return []
+    texts = []
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        if block.get("type") == "text":
+            texts.append(str(block.get("text", "")))
+        elif block.get("type") == "tool_use":
+            texts.append(json.dumps(block.get("input"), ensure_ascii=False))
+    return texts
+
+
+def is_brief_path(path):
+    return "/briefs/" in path or os.path.basename(path).lower().startswith("brief")
+
+
+def written_bodies(name, tool_input):
+    if name == "Write":
+        bodies = [tool_input.get("content")]
+    elif name == "Edit":
+        bodies = [tool_input.get("new_string")]
+    elif name == "MultiEdit" and isinstance(tool_input.get("edits"), list):
+        bodies = [e.get("new_string") for e in tool_input["edits"] if isinstance(e, dict)]
+    else:
+        bodies = []
+    return [b for b in bodies if isinstance(b, str)]
+
+
+def tool_use_skills(block, skill_names):
+    name, tool_input = block.get("name"), block.get("input")
+    if not isinstance(tool_input, dict):
+        return set()
+    if name == "Skill" and isinstance(tool_input.get("skill"), str):
+        return {tool_input["skill"]}
+    if name == "Read" and isinstance(tool_input.get("file_path"), str):
+        return set(SKILL_DIR_IN_PATH.findall(tool_input["file_path"]))
+    if name in SPAWN_TOOLS and isinstance(tool_input.get("prompt"), str):
+        return set(SLASH_COMMAND.findall(tool_input["prompt"])) & skill_names
+    if is_brief_path(str(tool_input.get("file_path"))):
+        return {n for body in written_bodies(name, tool_input) for n in SLASH_COMMAND.findall(body)} & skill_names
+    return set()
+
+
+def loaded_skills_of(record, skill_names):
+    if record.get("type") == "assistant":
+        content = record.get("message", {}).get("content")
+        found = set()
+        for block in content if isinstance(content, list) else []:
+            if isinstance(block, dict) and block.get("type") == "tool_use":
+                found |= tool_use_skills(block, skill_names)
+        return found
+    if record.get("type") == "user":
+        return {name.strip() for t in message_texts(record) for name in COMMAND_NAME.findall(t)}
+    return set()
+
+
+def transcript_chunks(root, window_start, today, skill_names):
+    if not os.path.isdir(root):
+        print("略過 transcripts：找不到 %s" % root, file=sys.stderr)
+        return
+    for dirpath, _, names in sorted(os.walk(root)):
+        for name in sorted(names):
+            path = os.path.join(dirpath, name)
+            if name.endswith(".jsonl") and dt.date.fromtimestamp(os.path.getmtime(path)) >= window_start:
+                yield from file_chunks(path, window_start, today, skill_names)
+
+
+def file_chunks(path, window_start, today, skill_names):
+    skills, parts, size = set(), [], 0
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            if "assistant" not in line and "command-name" not in line:
+                continue
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(record, dict):
+                continue
+            date = local_date(record.get("timestamp"))
+            if date is None or not window_start <= date <= today:
+                continue
+            skills |= loaded_skills_of(record, skill_names)
+            if record.get("type") == "assistant":
+                texts = message_texts(record)
+                parts.extend(texts)
+                size += sum(len(t) for t in texts)
+            if size > CHUNK_BYTES:
+                yield skills, "\n".join(parts)
+                skills, parts, size = set(), [], 0
+    if skills or parts:
+        yield skills, "\n".join(parts)
+
+
+def first_bold_fragment(rule):
+    m = BOLD.search(rule.text)
+    return m.group(1) if m and len(m.group(1)) >= MIN_BOLD_LENGTH else None
+
+
+def covers(cited, rule):
+    return any(a <= rule.end and b >= rule.start for a, b in cited.get(rule.file, ()))
+
+
+def repo_prefix_pattern(repo):
+    roots = ("~/.claude", os.path.expanduser("~/.claude"), repo, os.path.realpath(repo))
+    return re.compile("(?:%s)(?:-[^/]+)?/" % "|".join(re.escape(r) for r in roots))
+
+
+def repo_relative(path, prefix_pattern):
+    prefix = prefix_pattern.match(path)
+    if prefix:
+        return path[prefix.end():]
+    return None if path.startswith(("/", "~", "$")) else path
+
+
+def transcript_evidence(rules, cited, transcripts, window_start, today, repo, skill_names):
+    prefix_pattern = repo_prefix_pattern(repo)
+    rule_files = {r.file for r in rules}
+    merged = {f: set(v) for f, v in cited.items()}
+    pending = {r: first_bold_fragment(r) for r in rules if not covers(cited, r)}
+    pending = {r: f for r, f in pending.items() if f}
+    loaded, quoted = set(), set()
+    for skills, text in transcript_chunks(transcripts, window_start, today, skill_names):
+        loaded |= skills
+        for m in MD_LINE_CITATION.finditer(text):
+            file = repo_relative(m.group(1), prefix_pattern)
+            if file in rule_files:
+                merged.setdefault(file, set()).add((int(m.group(2)), int(m.group(2))))
+        for rule, fragment in list(pending.items()):
+            if fragment in text:
+                quoted.add(rule)
+                del pending[rule]
+    alive = {r for r in rules if r in quoted or r.skill in loaded or covers(merged, r)}
+    return alive, loaded
+
+
+def is_exempt(rule, config):
+    if rule.file in config["exempt_files"]:
+        return True
+    return any(
+        s["file"] == rule.file and any(h.startswith(s["heading"]) for h in rule.headings)
+        for s in config["exempt_sections"]
+    )
+
+
+def risk_label(rule, config):
+    lowered = rule.text.lower()
+    risky = any(k.lower() in lowered for k in config["risk_keywords"])
+    return "疑似風險控制" if risky else "能力假設"
+
+
+def clip(text):
+    return text if len(text) <= MAX_RULE_TEXT else text[:MAX_RULE_TEXT] + "…"
+
+
+def render(result):
+    config, today = result.config, result.today
+    lines = [
+        "# rules-ttl 刪除候選提案",
+        "",
+        "- 產生日：%s" % today,
+        "- 窗口：%s ～ %s（%d 天）" % (result.window_start, today, config["days"]),
+        "- 掃描規則總數：%d" % len(result.rules),
+        "- 過期數：%d" % len(result.expired),
+        "- 豁免數：%d" % len(result.exempt),
+        "- 有活證據數：%d" % len(result.alive),
+        "- 候選數：%d（本檔列出 %d）" % (len(result.candidates), len(result.shown)),
+        "",
+        "## 規則候選",
+        "",
+    ]
+    for rule in result.shown:
+        lines += [
+            "### %s:%d-%d" % (rule.file, rule.start, rule.end),
+            "- 標題鏈：%s" % (" > ".join(rule.headings) or "（無）"),
+            "- 最晚修改日：%s（%d 天）" % (rule.last_modified, rule.age_days(today)),
+            "- 初判：%s" % risk_label(rule, config),
+            "- 原文：",
+        ]
+        lines += ["  > " + t for t in clip(rule.text).split("\n")]
+        lines += ["- 建議：（待大腦初判）", ""]
+    lines += ["## 整個 skill 候選", ""]
+    lines += ["- skills/%s（規則數 %d，最晚修改日 %s）" % c for c in result.skill_candidates] or ["（無）"]
+    lines += ["", "## 無法對應的規則源頭", ""]
+    lines += ["- %s" % u for u in result.unmapped] or ["（無）"]
+    return "\n".join(lines) + "\n"
+
+
+def skill_candidates_of(rules, expired, loaded_skills, config):
+    by_skill = {}
+    for rule in rules:
+        if rule.skill:
+            by_skill.setdefault(rule.skill, []).append(rule)
+    exempt_skills = {
+        f.split("/")[1] for f in config["exempt_files"] if f.startswith("skills/") and f.count("/") >= 2
+    }
+    found = []
+    for name, group in by_skill.items():
+        if name in loaded_skills or name in exempt_skills:
+            continue
+        if all(r in expired for r in group):
+            found.append((name, len(group), max(r.last_modified for r in group)))
+    found.sort(key=lambda c: (c[2], c[0]))
+    return found[: config["skill_limit"]]
+
+
+def build_parser():
+    p = argparse.ArgumentParser(prog="rules-ttl")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("scan")
+    s.add_argument("--repo")
+    s.add_argument("--transcripts", default=DEFAULT_TRANSCRIPTS)
+    s.add_argument("--rejection-log", default=DEFAULT_REJECTION_LOG)
+    s.add_argument("--today", type=dt.date.fromisoformat, default=None)
+    s.add_argument("--out", default=DEFAULT_OUT)
+    s.add_argument("--config", default=DEFAULT_CONFIG)
+    s.add_argument("--limit", type=int)
+    s.add_argument("--days", type=int)
+    s.add_argument("--skill-limit", type=int)
+    return p
+
+
+def load_config(args):
+    with open(args.config, encoding="utf-8") as f:
+        config = json.load(f)
+    config.setdefault("exempt_sections", [])
+    config.setdefault("exempt_files", [])
+    config.setdefault("risk_keywords", [])
+    for key, default in PARAM_DEFAULTS.items():
+        config.setdefault(key, default)
+    for key in PARAM_DEFAULTS:
+        override = getattr(args, key)
+        if override is not None:
+            config[key] = override
+    return config
+
+
+def analyze(args, config, today, repo):
+    window_start = today - dt.timedelta(days=config["days"])
+    tracked = tracked_markdown(repo)
+    rules = load_rules(repo, tracked)
+    expired = [r for r in rules if r.age_days(today) > config["days"]]
+    exempt = {r for r in expired if is_exempt(r, config)}
+    live = [r for r in expired if r not in exempt]
+    cited, unmapped = rejection_evidence(args.rejection_log, today, window_start, tracked)
+    skill_names = {r.skill for r in rules if r.skill}
+    alive, loaded_skills = transcript_evidence(live, cited, args.transcripts, window_start, today, repo, skill_names)
+    candidates = sorted(
+        (r for r in live if r not in alive), key=lambda r: (r.last_modified, r.file, r.start)
+    )
+    return ScanResult(
+        today, window_start, config, rules, expired, exempt, alive, candidates,
+        skill_candidates_of(rules, set(expired), loaded_skills, config), unmapped,
+    )
+
+
+def write_proposal(path, text):
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            raise SystemExit("拒絕寫入：%s 是 symlink" % path)
+        raise
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+def scan(args):
+    config = load_config(args)
+    today = args.today or dt.date.today()
+    repo = args.repo or git_output(HERE, "rev-parse", "--show-toplevel").strip()
+    result = analyze(args, config, today, repo)
+    os.makedirs(args.out, exist_ok=True)
+    path = os.path.join(args.out, "rules-ttl-%s.md" % today)
+    write_proposal(path, render(result))
+    print(path)
+    print("候選數：%d" % len(result.candidates))
+    return 0
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    return scan(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

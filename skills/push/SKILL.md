@@ -1,6 +1,6 @@
 ---
 name: push
-description: 把本地累積成果推上 remote 的收尾流程：盤點 → 授權 → push → ls-remote 驗證；雙站公司 repo 分「上測試站」「上正式站」兩段。Mike 說「推」「上線」「push」時使用。
+description: 把本地累積成果推上 remote 的收尾流程：盤點 → 授權 → push → ls-remote 驗證；公司 repo 只推功能分支與測試站分支（發版由負責人）。Mike 說「推」「推上」「上線」「push」時使用。
 ---
 
 # /push — push 前批次收尾
@@ -9,16 +9,11 @@ description: 把本地累積成果推上 remote 的收尾流程：盤點 → 授
 
 ## 公司 repo（`~/.claude/hooks/branch_policy.json` 內為雙站；單站見 /feature-flow「公司 repo（單站）」）
 
-對應 /feature-flow「公司 repo（雙站）」各段的 push 形狀；`-o` 只收 `merge_request.create`、`merge_request.target=<P>`（不用 `merge_request.remove_source_branch`）。
+對應 /feature-flow「公司 repo（雙站）」各段的 push 形狀。公司 repo 只在 Mike 說「推上」後推，/feature-flow 上測試站第 3 步的回報即本 skill 的盤點；不推 P、不推 tag、不刪遠端分支（發版由負責人統一做）。
 
 - **上測試站**：
-  - 功能分支：`git -C <主checkout> push origin feature/<slug>:feature/<slug> -o merge_request.create -o merge_request.target=<P>`（`<hash>:` 推新分支 git 要完整 refname，`refs/heads/` 形狀又會被閘門判成正式路徑）。輸出沒有 GitLab 回的 merge request 連結（例：分支早已推過）→ 回報 Mike 到 GitLab 開。
+  - 功能分支：`git -C <主checkout> push origin <功能分支>:<功能分支>`（佔位符定義見 /feature-flow「公司 repo（雙站）」；`<hash>:` 推新分支 git 要完整 refname，`refs/heads/` 形狀又會被閘門判成正式路徑），推完照 /feature-flow 上測試站第 4 步開 MR 並確認。
   - T：照下方流程推，單站沒有這步。
-- **上正式站**：`git -C <主checkout> push origin release/prod-YYYY-MM-DD.N:release/prod-YYYY-MM-DD.N -o merge_request.create -o merge_request.target=<P>` 開總發版 MR；沒有 MR 連結同上回報。
-- **上線後收尾**：
-  - tag：一律 `git -C <主checkout> push origin refs/tags/prod-YYYY-MM-DD.N:refs/tags/prod-YYYY-MM-DD.N`（閘門只收這個形狀）。合格 tag（annotated、已在 remote 的 P 上）自動放行。
-  - 遠端分支刪除：`git -C <主checkout> push origin --delete feature/<a>`，一條指令一個分支，release 分支同樣處理；閘門放行已合進 P、且遠端仍停在本地追蹤那顆的 `feature/*`、`release/*`、`hotfix/*`。
-  - 兩者被擋 → 回報 Mike，由 Mike `!` 執行（刪除的拒絕原因是「遠端已沒有」→ GitLab 已代刪，跳過）；單站公司 repo 不在 `branch_policy.json`，閘門不認得它的 P，兩者一律由 Mike `!`。
 - 盤點時另列待上線清單（取法見 /release-summary 盤點第 2 步）。
 
 ## 流程

@@ -26,13 +26,14 @@ for f in agents/*.md; do
   fi
 done
 
-# memory 索引死連結
-idx="projects/C--Users-User/memory/MEMORY.md"
-if [ -f "$idx" ]; then
+# memory 索引死連結（T3 依專案目錄開 session，每個專案各有一份 memory，逐一檢查）
+for idx in projects/*/memory/MEMORY.md; do
+  [ -f "$idx" ] || continue
+  d=${idx%/MEMORY.md}
   for m in $(grep -oE '\(([a-z0-9-]+\.md)\)' "$idx" | tr -d '()'); do
-    if [ ! -f "projects/C--Users-User/memory/$m" ]; then echo "FAIL: MEMORY.md 指向不存在的 $m"; fail=1; fi
+    if [ ! -f "$d/$m" ]; then echo "FAIL: $idx 指向不存在的 $m"; fail=1; fi
   done
-fi
+done
 
 # hooks：python 語法可載入
 for f in hooks/*.py; do

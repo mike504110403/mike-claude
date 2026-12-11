@@ -140,5 +140,9 @@
   "remoteControlAtStartup": true,
   "inputNeededNotifEnabled": true,
   "agentPushNotifEnabled": true,
-  "autoUpdatesChannel": "latest"
+  "autoUpdatesChannel": "latest",
+  "enabledPlugins": {
+    "telegram@claude-plugins-official": false
+  },
+  "switchModelsOnFlag": false
 }

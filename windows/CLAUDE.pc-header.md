@@ -1,1 +1,20 @@
-> **PC 版（Windows 11 原生，2026-10-11 移植）**：以下段落不適用——`~/.claude/PROJECTS.md` 專案代號表（PC 無此檔，專案路徑直接問 Mike）、`/local-stack` 地端棧（前端驗證退到降級階梯）、cmux pane／tmux／cmux 內嵌瀏覽器、`sips` 縮圖（改用 subagent 判讀，或 Python Pillow 縮圖）、graft hooks（PC 未裝）、`phase` 階段顯示。Shell 有 Git Bash（Bash 工具）與 PowerShell 兩種，hook 對兩者都守。「模型選配」的大腦模型在 PC 改用 `opus[1m]`（2026-10-11 Mike 裁示），不算違規。
+> **PC 版（Windows 11 原生，2026-10-11 移植；2026-12-12 改以 T3 Code 為主環境）**：下文共用規則在 PC 依本段覆寫，衝突時以本段為準。
+>
+> - **環境**：Claude Code 由 T3 Code 啟動，沒有 CLI 的 `!` 輸入模式、statusline、TUI。下文「交 Mike `!` 執行」在 PC 一律改成「附上完整指令原文，請 Mike 在 T3 內建終端機或 Git Bash 貼上執行」。瀏覽器照 /browser-tools「T3 內嵌瀏覽器」。
+> - **Shell**：有 Git Bash（Bash 工具）與 PowerShell 兩種，hook 兩種都守。**工具呼叫一律優先用 Bash 工具**，PowerShell 工具只在需要 cmdlet（Defender、排程工作、登錄檔、WMI）時才用：PowerShell 5.1 每次啟動約 250ms，bash.exe 約 65ms（2026-10-16 實測）。`python3` 是 Store stub，一律寫 `python`。
+> - **PC 沒有的東西**：`~/.claude/PROJECTS.md`（專案路徑直接問 Mike，或用 T3 的 `t3_project_list` 查）、/local-stack 地端棧（前端驗證退到降級階梯）、`sips`（改交 subagent 判讀，或用 Python Pillow 縮圖）、graft hooks、`phase`、/lottery-proddata。
+> - **守衛**：PC 只有使用者層的簡版 `bash_guard`／`file_guard`／`send_guard`，掛在 `~/.claude/settings.json`。共用規則「Hooks 全程防護」與 /guards 裡的以下機制在 PC 都不存在：managed 守衛、問卷核准、`install-guards`、Terminal.app／root 指令、`~/.claude` 主 checkout 白名單、verify-run 合併閘門、remote_access_guard、`hooks/branch_policy.json`、`hooks/prod_targets.json`。PC 守衛只會回兩種結果：
+>   - 硬擋（deny）：不可核准，也不要繞過。
+>   - ask：由 T3 跳核准，Mike 按允許才會執行。
+>
+>   PC 版硬擋清單另外包含 PowerShell／cmd 的遞迴強制刪除；系統權限動作與改 `~/.claude` 的 settings.json／hooks 一律 ask。判斷「沒有守衛」的方式也不同：`~/.claude/settings.json` 的 PreToolUse 沒掛 `bash_guard`／`file_guard` 才算，此時照共用規則該段處理。
+> - **Push**：PC 的 `bash_guard` 對所有 `git push` 都回 ask，Mike 沒有明確說「推」就不跑。/push 的 `push-plan`、`gate-evidence` 在 PC 沒移植，改成：
+>   - 盤點：`git log --oneline <remote>/<分支>..<分支>`
+>   - push 後：`git ls-remote` 比對 hash
+> - **未移植的 bin**：`diff-surface`、`verify-run`、`push-plan`、`gate-evidence`、`trust-dir`、`worker-env`、`delegate-log`、`rules-ttl`、`harness-eval`、`install-guards`、`usage-diag`。共用 skill 叫到它們的步驟在 PC 跳過，並在 wip.md 記一行：
+>   - /review-chain：reviewer 觸發改由大腦看 `git diff --stat` 依觸發表手判，回報寫明。
+>   - verify-run：改照改動面矩陣親跑。
+>   - worker-env：brief 的 PATH 句改手寫。
+>   - trust-dir：T3 啟動的 session 不需要。
+> - **`~/.claude` 不是 git checkout**：PC 的工作流 repo 主 checkout 在 `D:\src\mike-claude`，`C:\Users\User\src` 是指向 `D:\src` 的 junction。/feature-flow 與 /guards 裡講「主 checkout 為 `~/.claude`」的段落在 PC 改套到這個 checkout；合併後照 `windows/README.md` 的安裝段重新部署到 `~/.claude`。
+> - **模型選配**：大腦模型在 PC 用 `opus[1m]`（2026-10-11 Mike 裁示），T3 執行緒選的模型優先，都不算違規。

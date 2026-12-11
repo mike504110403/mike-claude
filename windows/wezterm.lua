@@ -1,4 +1,4 @@
--- Mike 的 PC WezTerm 設定：對齊 Mac 的 Ghostty + cmux（原檔見 mike-claude repo terminal/mac/）
+-- Mike 的 PC WezTerm 設定（選配：主環境已改 T3 Code，只在直接開 claude CLI 時用）；配色對齊 Mac 舊 Ghostty 設定
 -- 改完存檔 WezTerm 會自動重載
 local wezterm = require 'wezterm'
 local act = wezterm.action

@@ -1,6 +1,6 @@
 #!/bin/bash
 # Claude Code statusline：模型 | 專案 | context 用量 | 5h/週 rate limit
-# 配色對齊 ~/.tmux.conf 的 Tokyo Night：藍膠囊、灰階分層、用量條依負載變色
+# Tokyo Night 配色：藍膠囊、灰階分層、用量條依負載變色（只在 claude CLI 顯示，T3 不渲染 statusline）
 input=$(cat)
 
 # PC 版：Windows 上每開一個 process 都貴，jq 只叫一次（原版 10 次約 1s）；用 0x1F（Unit Separator）分隔才能保留空欄

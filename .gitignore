@@ -52,3 +52,10 @@ statuslines/.active
 
 # Anthropic 內建 skills 同步快取（runtime 產物）
 skills/synced/
+
+# 外掛（AWS plugin）裝入的 skill 與 skill 回收桶，不是本 repo 資產
+skills/.trash/
+skills/aws-*/
+skills/amazon-bedrock/
+skills/launch-with-aws/
+skills/signing-in-to-aws/

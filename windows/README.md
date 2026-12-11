@@ -36,7 +36,7 @@ for s in quick solo feature mega bug ship $(ls $R/skills-archive); do [ -d $R/sk
 python -m venv $C/pdf-env && $C/pdf-env/Scripts/python -m pip install pymupdf4llm
 ```
 
-寫死帳號名 `User` 的地方（帳號不同要改）：`settings.json`（hook、statusline 路徑）、`bin/pdf2md` 第 1 行 shebang。
+寫死的路徑：`hooks/bash_guard.py` 讀 `D:/src/mike-claude/hooks/prod_targets.json`（repo checkout 換位置要改，讀不到時所有 push 都會被擋）。寫死帳號名 `User` 的地方（帳號不同要改）：`settings.json`（hook、statusline 路徑）、`bin/pdf2md` 第 1 行 shebang。
 
 `bin/mutate` 只支援從 Git Bash 執行：PowerShell 的 PATH 沒有 sed／patch／diff，跑到變異項目會失敗。
 
@@ -78,7 +78,8 @@ schtasks /run /tn WezTerm-Admin   # 同一個管理員 PowerShell 裡跑，立�
 | `hooks/bash_guard.py` | 加 `Remove-Item -Recurse -Force`（含縮寫）、`rd/del /s /q`（含 `/s/q` 連寫、引號包住）硬擋；`-Recurse`、`gci -Recurse \| Remove-Item`／`ForEach-Object { Remove-Item }` 詢問；Windows 的詢問排在所有 deny 之後；rm 旗標不分大小寫、認長旗標與縮寫（`-fR`、`--recursive --force`）；`SYSTEM_ADMIN` 系統權限動作詢問（安裝軟體與安裝檔、HKLM／HKCR／HKU、系統 PATH、服務、帳號、防火牆、根憑證、系統目錄寫入、排程工作、防護與開機設定）；改 `~/.claude` settings.json／hooks 詢問 | PowerShell 工具也要守；詢問不能蓋掉 stash／clean／npx 的硬擋；CC 以管理員執行時 UAC 不把關（Mac 版 rm 漏擋未修，見 ledger） |
 | `hooks/file_guard.py` | migrations 路徑也認 `\`；系統目錄（`C:\Windows`、`Program Files`、`ProgramData`）與 `~/.claude` settings.json／hooks 詢問 | Windows 路徑；CC 以管理員執行時 hosts 等系統檔無 UAC 把關 |
 | `hooks/format_on_save.py` | 用 `shutil.which` 完整路徑叫 formatter | prettier／npx 是 `.cmd` shim，裸名稱叫不起來且錯誤被吞 |
-| `hooks/report_clause.py` | stdout 強制 UTF-8 | 預設 cp950，中文條款送到 Claude 變亂碼 |
+| `hooks/report_clause.py` | stdout 強制 UTF-8；條款文字與 Mac 版相同（有 SendMessage 用它，沒有則最終回覆就是報告） | 預設 cp950，中文條款送到 Claude 變亂碼 |
+| `hooks/bash_guard.py`（2026-12-12） | 正式分支 push、`reset --hard`、遞迴刪除由 ask 改 deny，reason 第二行請 Mike 貼到終端機；push 改成分段解析（`cd`、`git -C`、shell／PowerShell／cmd 包裝、URL remote），查 git 的 remote URL 與目的分支後比對 repo checkout 的 `hooks/prod_targets.json`（路徑可用環境變數 `PC_GUARD_PROD_TARGETS` 覆寫），判不出一律當正式；`git rm -r` 維持 ask | T3 的 session 跑在 bypassPermissions，ask 自動放行等於沒擋 |
 | `hooks/test_bash_guard.py` | 路徑相對本檔、`sys.executable`、失敗時 exit 1；加 PowerShell／cmd 案例、review 回歸案例，另補 force push／stash／npx 等 Mac 版沒測的既有規則 | Mac 版寫死 `/Users/mike` 路徑；PC 新規則要有探針 |
 | `statusline.sh` | `bc` 改 `awk`；jq 合併成一次呼叫（約 1s → 0.5s） | Git Bash 無 `bc`；Windows 開 process 貴 |
 | `bin/pdf2md` | shebang 指 `pdf-env/Scripts/python.exe`；stdout 強制 UTF-8 | venv 結構與 cp950 |

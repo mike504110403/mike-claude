@@ -4,10 +4,10 @@
 
 本程式只以使用者身分執行（euid 0 一律 exit 2），一律以
   /Library/Developer/CommandLineTools/usr/bin/python3 -I -S -B ~/.claude/bin/install-guards …
-呼叫。root 只執行 stage／rollback 印出的系統指令：/usr/bin/sudo 加 /bin/mkdir、/bin/rm、/bin/cp、/bin/ln；
-不執行 repo 裡的程式。寫 managed-settings.d 的 drop-in 前一律先 /bin/rm -f（root 永不透過既有 symlink 寫檔），
-要複製版本目錄時一律先 /bin/rm -Rf 它（同一條指令重貼也從空目錄開始）。`!` 模式沒有 tty，sudo 讀不到密碼，root 指令一律請 Mike
-在終端機（cmux 另開 terminal pane 或 Terminal.app）貼上。
+呼叫。root 只執行 stage／rollback／hosts 印出的系統指令：/usr/bin/sudo 加 /bin/mkdir、/bin/rm、/bin/cp、/bin/ln，
+hosts 另加 /usr/sbin/chown -h、/bin/chmod -h；不執行 repo 裡的程式。寫 managed-settings.d 的 drop-in 與 remote-hosts.json 前
+一律先 /bin/rm -f（root 永不透過既有 symlink 寫檔），要複製版本目錄時一律先 /bin/rm -Rf 它（同一條指令重貼也從空目錄開始）。
+`!` 模式沒有 tty，sudo 讀不到密碼，root 指令一律請 Mike 在終端機（Terminal.app）貼上。
 
   install-guards [--prefix DIR] [--source-repo DIR] stage --commit <rev> [--staging DIR]
       <rev> 先正規化成完整 hash；以 CLT git 的 cat-file 逐一取 commit → tree → blob，並自行重算每個 object 的
@@ -23,6 +23,13 @@
   install-guards [--prefix DIR] rollback
       印切回前一版的 root 指令（guards 指向與該版自帶的 drop-in 一起切回）：versions/ 依目錄 ctime（安裝順序）
       排序，取目前指向版之前最近的一版；目前沒有指向 versions/ 內的版本、或已是最早一版 → exit 2
+  install-guards [--prefix DIR] [--hosts-source FILE] hosts [--staging DIR]
+      remote_access_guard 的 VM 清單：來源（預設 DEFAULT_HOSTS_SOURCE，Mike 維護、不進 git、不受信）須是一般檔、
+      不是 symlink、不超過 MAX_HOSTS_BYTES，內容恰為 `{"vms": [{"name": <字串>, "host": <字串>}]}`，name 不含控制字元，
+      host 非空、不含空白與控制字元；驗不過 exit 3。驗過的內容重新序列化寫到 <staging>/remote-hosts.json，印已部署版
+      的 diff 與 root 指令（最後一行），安裝成 <prefix>/remote-hosts.json（root:wheel、0644）。
+      status 另印一行 `hosts: UP-TO-DATE｜STALE <原因…>｜SOURCE-INVALID <原因>｜MISSING`，不影響 status 的 exit code：
+      已部署檔本身（型別、權限）有問題 → STALE；已部署但來源缺檔或驗不過 → SOURCE-INVALID；內容與來源不同 → STALE。
 
 其他錯誤（含 object hash 不符、commit 裡的守衛檔不是一般檔）exit 3。
 
@@ -30,18 +37,20 @@
   (a) Mike 貼的 /usr/bin/sudo 仍經過 Mike 的 shell：agent 可寫的 shell 啟動檔與 ~/.claude/shell-snapshots 可定義
       同名 zsh 函式劫持絕對路徑指令；
   (b) 守衛走 PATH 找 git（bash_guard、reviewer_gate、push-plan），可寫的 PATH 目錄放假 git 可影響判定；
-  (c) 守衛讀的環境變數（HOME、GATE_EVIDENCE_DIR、DIFF_SURFACE_STATE、CONNECTIONS_ENV、VERIFY_RUN_CHECKS、
-      VERIFY_RUN_EVIDENCE）與 evidence／state 可被偽造；
+  (c) 守衛讀的環境變數（HOME、GATE_EVIDENCE_DIR、DIFF_SURFACE_STATE、VERIFY_RUN_CHECKS、VERIFY_RUN_EVIDENCE）與
+      evidence／state 可被偽造；REMOTE_HOSTS_FILE 由 drop-in 的 env 釘成空字串（沿用「managed env 優先於使用者層與
+      專案層」的既有前提，未另行驗證）；
   (d) reviewer_gate、remote_access_guard 對壞 payload 放行；
   (e) CLT python 沒有 hardened runtime，DYLD_* 若傳進 hook 環境可注入（未驗證是否傳入）；
   (f) Mike 看完 diff 到貼上 root 指令之間 staging 可被改：cp 以 -P 原樣複製（symlink 不跟隨），安裝後以 status
       對 commit 驗；hard link 可讓 root 複製 agent 指定、群組可讀的 root 檔（群組繼承 admin）；drop-in 先 rm 後 cp，
-      cp 失敗時 managed drop-in 消失（status 報缺少）；
-  (g) Claude Code 本體、~/.zshrc 的 claude 函式、cmux shim 都是 mike 可寫，可讓下一個 session 不載入或繞過
-      managed hooks。"""
+      cp 失敗時 managed drop-in 消失（status 報缺少）；remote-hosts.json 同理（staging 被換成 symlink 時，安裝結果是
+      symlink，status 報 STALE；remote_access_guard 以 O_NOFOLLOW 開檔，判無法判定，所有 ssh 目的地一律擋下）；
+  (g) Claude Code 本體、~/.zshrc 的 claude 函式都是 mike 可寫，可讓下一個 session 不載入或繞過 managed hooks。"""
 import argparse
 import difflib
 import enum
+import errno
 import hashlib
 import json
 import os
@@ -55,6 +64,12 @@ from typing import Dict, List, NamedTuple, Optional
 
 DEFAULT_PREFIX = "/Library/Application Support/ClaudeCode"
 DEFAULT_SOURCE_REPO = "~/.claude"
+DEFAULT_HOSTS_SOURCE = "~/.config/mike-guards/remote-hosts.json"
+REMOTE_HOSTS_NAME = "remote-hosts.json"
+MAX_HOSTS_BYTES = 64 * 1024
+HOSTS_MODE = 0o644
+HOSTS_OWNER = "root:wheel"
+HOSTS_STATUS = "hosts:"
 STAGING_NAME = "install-guards-staging"
 GIT = "/Library/Developer/CommandLineTools/usr/bin/git"
 GIT_ENV = {"GIT_NO_REPLACE_OBJECTS": "1", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
@@ -63,10 +78,10 @@ SUDO = "/usr/bin/sudo"
 HOOK_PYTHON = "/Library/Developer/CommandLineTools/usr/bin/python3"
 HOOK_PYTHON_FLAGS = ("-I", "-S", "-B")
 SELF_COMMAND = f"{HOOK_PYTHON} {' '.join(HOOK_PYTHON_FLAGS)} ~/.claude/bin/install-guards"
-TERMINAL_PROMPT = "請 Mike 在終端機（cmux 另開 terminal pane 或 Terminal.app）執行："
+TERMINAL_PROMPT = "請 Mike 在終端機（Terminal.app）執行："
 DROP_IN_NAME = "50-mike-guards.json"
 DROP_IN_LABEL = f"managed-settings.d/{DROP_IN_NAME}"
-DROP_IN_ENV = {"CLAUDE_CODE_SHELL_PREFIX": ""}
+DROP_IN_ENV = {"CLAUDE_CODE_SHELL_PREFIX": "", "REMOTE_HOSTS_FILE": ""}
 GUARD_FILES = ("hooks/bash_guard.py", "hooks/file_guard.py", "hooks/remote_access_guard.py", "hooks/reviewer_gate.py",
                "hooks/approval.py", "hooks/push_command.py", "hooks/prod_targets.json", "hooks/branch_policy.json", "bin/gate-evidence", "bin/push-plan",
                "bin/verify-run")
@@ -139,6 +154,7 @@ class Layout:
         self.versions = os.path.join(self.prefix, "versions")
         self.drop_in_dir = os.path.join(self.prefix, "managed-settings.d")
         self.drop_in = os.path.join(self.drop_in_dir, DROP_IN_NAME)
+        self.remote_hosts = os.path.join(self.prefix, REMOTE_HOSTS_NAME)
 
     def version(self, commit):
         return os.path.join(self.versions, commit)
@@ -484,7 +500,7 @@ def stage(layout, repo, rev, staging_root, owner_uid):
     return 0
 
 
-def status(layout, repo, rev, owner_uid):
+def status(layout, repo, rev, hosts_source, owner_uid):
     commit = repo.commit(rev)
     files = repo.guard_files(commit)
     drop_in = drop_in_text(layout)
@@ -499,7 +515,109 @@ def status(layout, repo, rev, owner_uid):
         code = EXIT_STALE if problems else 0
     print(f"guards → {printable(layout.guards_target() or '（無）')}")
     print(f"versions/（安裝順序）：{' '.join(layout.versions_in_install_order()) or '（無）'}")
+    print(hosts_status_line(layout, hosts_source, owner_uid))
     return code
+
+
+def read_hosts_source(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        raise InstallError(f"VM 清單來源不存在：{path}")
+    except OSError as e:
+        reason = "是 symlink" if e.errno == errno.ELOOP else f"無法開啟（{e.strerror}）"
+        raise InstallError(f"VM 清單來源{reason}：{path}")
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise InstallError(f"VM 清單來源不是一般檔：{path}")
+        if st.st_size > MAX_HOSTS_BYTES:
+            raise InstallError(f"VM 清單來源超過 {MAX_HOSTS_BYTES} bytes：{path}")
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            raw = f.read(MAX_HOSTS_BYTES + 1)
+    except OSError as e:
+        raise InstallError(f"VM 清單來源無法讀取（{e.strerror}）：{path}")
+    finally:
+        os.close(fd)
+    if len(raw) > MAX_HOSTS_BYTES:
+        raise InstallError(f"VM 清單來源超過 {MAX_HOSTS_BYTES} bytes：{path}")
+    return raw
+
+
+def plain_text(value):
+    return isinstance(value, str) and all(c.isprintable() for c in value)
+
+
+def plain_host(value):
+    return plain_text(value) and bool(value) and not any(c.isspace() for c in value)
+
+
+def validated_hosts(raw):
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError) as e:
+        raise InstallError(f"VM 清單來源不是 UTF-8 JSON（{type(e).__name__}）")
+    if not isinstance(data, dict) or set(data) != {"vms"} or not isinstance(data["vms"], list):
+        raise InstallError('VM 清單格式須為 {"vms": [{"name": …, "host": …}]}')
+    for index, entry in enumerate(data["vms"]):
+        if not isinstance(entry, dict) or set(entry) != {"name", "host"}:
+            raise InstallError(f"vms[{index}] 須恰有 name 與 host 兩個欄位")
+        if not plain_text(entry["name"]):
+            raise InstallError(f"vms[{index}].name 須是不含控制字元的字串")
+        if not plain_host(entry["host"]):
+            raise InstallError(f"vms[{index}].host 須是非空、不含空白與控制字元的字串")
+    vms = [{"name": entry["name"], "host": entry["host"]} for entry in data["vms"]]
+    return (json.dumps({"vms": vms}, indent=2, ensure_ascii=False) + "\n").encode()
+
+
+def hosts_steps(layout, staged):
+    target = shell_quoted(layout.remote_hosts)
+    return [f"/bin/mkdir -p {shell_quoted(layout.prefix)}", f"/bin/rm -f {target}",
+            f"/bin/cp -P {shell_quoted(staged)} {target}", f"/usr/sbin/chown -h {HOSTS_OWNER} {target}",
+            f"/bin/chmod -h {HOSTS_MODE:o} {target}"]
+
+
+def hosts(layout, source, staging_root):
+    content = validated_hosts(read_hosts_source(source))
+    staged = os.path.join(staging_root, REMOTE_HOSTS_NAME)
+    steps = hosts_steps(layout, staged)
+    os.makedirs(staging_root, exist_ok=True)
+    remove(staged)
+    write_file(staged, content, HOSTS_MODE)
+    out = [f"來源：{printable(source)}\n", f"staging：{printable(staged)}\n"]
+    out += installed_diff(layout.remote_hosts, content, REMOTE_HOSTS_NAME)
+    out.append(f"安裝後大腦跑：{SELF_COMMAND} status --commit <hash>，確認最後一行是 {HOSTS_STATUS} UP-TO-DATE\n")
+    sys.stdout.writelines(out + ["\n"] + terminal_instructions(steps))
+    return 0
+
+
+def deployed_hosts_problems(layout, owner_uid):
+    st, problem = lstat_checked(layout.remote_hosts)
+    if problem:
+        return [f"{REMOTE_HOSTS_NAME}:{problem}"]
+    if stat.S_ISLNK(st.st_mode):
+        return [f"{REMOTE_HOSTS_NAME}:symlink"]
+    if not stat.S_ISREG(st.st_mode):
+        return [f"{REMOTE_HOSTS_NAME}:{NOT_REGULAR}"]
+    return permission_problems(REMOTE_HOSTS_NAME, st, owner_uid, READ)
+
+
+def hosts_state(layout, source, owner_uid):
+    if not os.path.lexists(layout.remote_hosts):
+        return "MISSING"
+    problems = deployed_hosts_problems(layout, owner_uid)
+    if problems:
+        return f"STALE {printable(' '.join(problems))}"
+    try:
+        expected = validated_hosts(read_hosts_source(source))
+    except InstallError as e:
+        return f"SOURCE-INVALID {printable(str(e))}"
+    mismatch = content_problems(REMOTE_HOSTS_NAME, read_regular(layout.remote_hosts), expected)
+    return f"STALE {printable(' '.join(mismatch))}" if mismatch else "UP-TO-DATE"
+
+
+def hosts_status_line(layout, source, owner_uid):
+    return f"{HOSTS_STATUS} {hosts_state(layout, source, owner_uid)}"
 
 
 def previous_version(layout):
@@ -527,27 +645,33 @@ def parse_args(argv: List[str]):
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--prefix", default=DEFAULT_PREFIX)
     parser.add_argument("--source-repo", default=DEFAULT_SOURCE_REPO)
+    parser.add_argument("--hosts-source", default=DEFAULT_HOSTS_SOURCE)
     commands = parser.add_subparsers(dest="command", required=True)
     stage_parser = commands.add_parser("stage")
     stage_parser.add_argument("--commit", required=True)
     stage_parser.add_argument("--staging", default=os.path.join(tempfile.gettempdir(), STAGING_NAME))
     commands.add_parser("status").add_argument("--commit", required=True)
     commands.add_parser("rollback")
+    hosts_parser = commands.add_parser("hosts")
+    hosts_parser.add_argument("--staging", default=os.path.join(tempfile.gettempdir(), STAGING_NAME))
     return parser.parse_args(argv)
 
 
 def main(argv: List[str], geteuid=os.geteuid, owner_uid=ROOT_UID) -> int:
     if geteuid() == 0:
-        print("install-guards：不以 root 執行；root 只在終端機貼 stage／rollback 印出的系統指令", file=sys.stderr)
+        print("install-guards：不以 root 執行；root 只在終端機貼 stage／rollback／hosts 印出的系統指令", file=sys.stderr)
         return EXIT_REFUSED
     args = parse_args(argv)
     layout = Layout(args.prefix)
     repo = SourceRepo(args.source_repo)
+    hosts_source = os.path.expanduser(args.hosts_source)
     try:
         if args.command == "stage":
             return stage(layout, repo, args.commit, os.path.abspath(args.staging), owner_uid)
         if args.command == "status":
-            return status(layout, repo, args.commit, owner_uid)
+            return status(layout, repo, args.commit, hosts_source, owner_uid)
+        if args.command == "hosts":
+            return hosts(layout, hosts_source, os.path.abspath(args.staging))
         return rollback(layout)
     except (InstallError, OSError, ValueError) as e:
         print(f"install-guards：{printable(str(e))}", file=sys.stderr)

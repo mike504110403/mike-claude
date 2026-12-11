@@ -9,7 +9,7 @@ description: 把本地累積成果推上 remote 的收尾流程：盤點 → 授
 
 ## 公司 repo（`~/.claude/hooks/branch_policy.json` 內為雙站；單站見 /feature-flow「公司 repo（單站）」）
 
-對應 /feature-flow「公司 repo（雙站）」各段的 push 形狀。公司 repo 只在 Mike 說「推上」後推，/feature-flow 上測試站第 3 步的回報即本 skill 的盤點；不推 P、不推 tag、不刪遠端分支（發版由負責人統一做）。
+對應 /feature-flow「公司 repo（雙站）」各段的 push 形狀。公司 repo 只在 Mike 說「推上」後推，/feature-flow 上測試站第 3 步的回報即本 skill 的盤點；不推 P、不推 tag、不刪遠端分支（發版由負責人統一做）；Mike 明確要大腦推上線 tag 或刪遠端分支時，大腦跑 `git -C <主checkout> push <remote> refs/tags/<名>:refs/tags/<名>` 或 `… push <remote> --delete <名>`，hook deny 後問卷核准或 Mike `!`（刪正式分支或判不出時只能 Mike `!`）。
 
 - **上測試站**：
   - 功能分支：`git -C <主checkout> push origin <功能分支>:<功能分支>`（佔位符定義見 /feature-flow「公司 repo（雙站）」；`<hash>:` 推新分支 git 要完整 refname，`refs/heads/` 形狀又會被閘門判成正式路徑），推完照 /feature-flow 上測試站第 4 步開 MR 並確認。

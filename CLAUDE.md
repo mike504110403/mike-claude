@@ -59,7 +59,7 @@
 | 條目 | 硬規則 |
 | --- | --- |
 | 截圖不進主 session | 截圖一律存檔，**大腦不 Read 圖片**，判讀交 subagent；Mike 點名要親看 → `sips -Z 800` 縮圖後才 Read |
-| Bash 合併呼叫 | 同一目的的連續 shell 動作併成一次呼叫。**邊界**：hook 守備動作（刪除、`reset --hard`、nginx）一律單獨呼叫、保持直接形式；正式分支 push、migration、`gate-evidence waive` 由 Mike `!` 執行，或大腦跑後依「Hooks 全程防護」的問卷核准放行（被擋 → 問卷 → 原樣重跑）；push 一律不另包進其他 Bash |
+| Bash 合併呼叫 | 同一目的的連續 shell 動作併成一次呼叫。**邊界**：hook 守備動作（刪除、`reset --hard`、nginx）一律單獨呼叫、保持直接形式；正式分支 push、migration、`gate-evidence waive`、上線 tag／刪非正式遠端分支、`~/.claude` 主 checkout 不覆蓋受保護檔的 `reset --hard`／`revert`／`restore`／`checkout -- <paths>` 與有紀錄的單段 `merge --no-ff` 由 Mike `!` 執行，或大腦跑後依「Hooks 全程防護」的問卷核准放行（被擋 → 問卷 → 原樣重跑）；push 一律不另包進其他 Bash |
 | 階段轉換點自主收斂 | 波次或驗收收工時大腦主動判斷（限 Mike 未明示）：無未竟事項 → 只提示切新 session、不落檔；有 → 落 /wip 再提示。判準唯一依據 /wip「自主收斂觸發」。新 session 比 compact 乾淨 |
 | PDF 不直開 | 原生 Read 會把每頁轉圖片——一律 `~/.claude/bin/pdf2md` 落磁碟再讀片段（/pdf） |
 | 重複讀檔 | 同 session 同路徑**第二次 Read 一律改 `sed -n` 片段**，例外只有該檔期間被改過（`git status`／mtime 為準）。不確定大小先 `wc -c`；>50KB 且必須通讀才交 subagent。「大腦直讀」一律片段形式；有 graft 圖先查圖 |
@@ -97,11 +97,11 @@
 
 ### Hooks 全程防護（managed 守衛裝著時自動生效；完整規則 /guards）
 
-- **deny＝大腦不得自行執行該動作**（問卷核准後原樣重跑除外），不得用自寫腳本、包一層或改寫法繞過（reason 或本節明示的改法除外）。**bypass 下只有 deny 擋得住**：`reset --hard`、遞迴刪除（`rm -rf` 以外）、`git checkout --`／`restore`、nginx 操作與系統 nginx 路徑都只是 ask（git 類在 `~/.claude` 主 checkout 內為 deny），會直接執行，由大腦自己把關。
+- **deny＝大腦不得自行執行該動作**（問卷核准後原樣重跑除外），不得用自寫腳本、包一層或改寫法繞過（reason 或本節明示的改法除外）。**bypass 下只有 deny 擋得住**：`reset --hard`、遞迴刪除（`rm -rf` 以外）、`git checkout --`／`restore`、nginx 操作與系統 nginx 路徑都只是 ask（git 類在 `~/.claude` 主 checkout 內為 deny、可問卷核准），會直接執行，由大腦自己把關。
 - 硬擋（不可核准）：`rm -rf`、force push、`git add .`、`git branch -D`、`git clean -f`、`git stash` 變更、裸 `npx`。**包一層（npm script、make、sh）hook 看不進**——間接執行前先讀 script。刪除用精確路徑、加檔逐一指定。
 - deny reason 第二行是下一步（`請 Mike 在輸入框執行：! <指令>` 或 `請大腦先…`）；各類 deny 可否核准、多段指令怎麼拆見 /guards；交 Mike `!` 前先照 /guards 把 `cd`／`export` 等前提段落併進那條指令，`!` 不經 hook、內容由大腦把關。
-- **問卷核准**（Mike 用手機打不了 `!` 時）：照 reason 附的題目用 AskUserQuestion **原封不動**問——一題、單選、header `核准`，選項 `放行`（description `執行上列動作`）與 `不放行`（description `不執行`），不帶 preview 等額外欄位；Mike 選放行後 10 分鐘內**原樣重跑同一個工具呼叫**（整個 tool_input 含 `description`／`timeout`／`run_in_background`，與 cwd 一字不差）。多支守衛各附題目就逐一問、全放行才重跑；任一支沒附題目＝不可核准，只能 Mike `!`。核准只認 Mike 親手在主 session 作答，大腦不得經 subagent、cmux-cua、pty 或寫對話紀錄代答。
-- root 指令一律請 Mike 在真終端機（cmux 另開 terminal pane 或 Terminal.app）貼，`!` 模式沒有 tty；只給 install-guards 印出的 `/usr/bin/sudo` 指令或 /guards 的總開關原文，不讓 root 執行 repo 裡的程式。
+- **問卷核准**（可核准的 deny 不必等 Mike 打 `!`）：照 reason 附的題目用 AskUserQuestion **原封不動**問——一題、單選、header `核准`，選項 `放行`（description `執行上列動作`）與 `不放行`（description `不執行`），不帶 preview 等額外欄位；Mike 選放行後 10 分鐘內**原樣重跑同一個工具呼叫**（整個 tool_input 含 `description`／`timeout`／`run_in_background`，與 cwd 一字不差）。多支守衛各附題目就逐一問、全放行才重跑；任一支沒附題目＝不可核准，只能 Mike `!`。核准只認 Mike 親手在主 session 作答，大腦不得經 subagent、pty、桌面自動化或寫對話紀錄代答。
+- root 指令一律請 Mike 在真終端機（Terminal.app）貼，`!` 模式沒有 tty；只給 install-guards 印出的 `/usr/bin/sudo` 指令或 /guards 的總開關原文，不讓 root 執行 repo 裡的程式。
 - **沒有守衛的狀態**：總開關已移除、部署中途失敗、或 `install-guards status` 報 `NOT-INSTALLED`、或 STALE 裡 `managed-settings.d/50-mike-guards.json` 那項為 `缺少`／`不可讀`／`不是一般檔` → 完全沒有守衛（使用者層不掛同名 hook）。此時先載入 /guards，本節與 /guards 列為 deny 或硬擋的動作一律視同已被 deny：大腦不自己跑，交 Mike `!`；記進 wip.md，照 /guards 原文修復後重新部署。其他 STALE（版本或權限不符、rollback 後的預期 STALE）不等於沒有守衛，載入 /guards 照原文處理。Mike 提到貼過總開關、或懷疑守衛沒生效 → 大腦先跑 `install-guards status`（讀取、不需 root，指令見 /guards）。
 - **何時載入 /guards**：deny 原因不足以判斷下一步或可否核准、部署／重裝系統層守衛、hook 全擋或報例外要救援、改任何 hook／守衛程式或其規則。
 
@@ -111,7 +111,7 @@
 
 | 主題 | 住處 |
 | --- | --- |
-| 派工形式／同時上限／探路判定／cmux pane 紀律／未動工即死 | /dispatch「派工紀律」 |
-| Browser 自動化工具鏈（playwright-cli／MCP／cmux 內嵌瀏覽器） | /browser-tools |
+| 派工形式／同時上限／探路判定／未動工即死 | /dispatch「派工紀律」 |
+| Browser 自動化工具鏈（playwright-cli／MCP／T3 preview） | /browser-tools |
 | 退件回饋迴路 | memory `rejection-log` |
 | 守衛完整規則（deny 分類、問卷核准細節、OS 層部署、救援、已接受殘留） | /guards |

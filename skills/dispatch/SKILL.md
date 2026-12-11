@@ -81,13 +81,10 @@ description: 派工 lane：超出 /direct（多線意圖、需派工、跨 repo�
 
 ## 派工紀律（全域唯一 source；/review-chain、/diagnose 只引用）
 
-- **派工形式**：**所有角色預設 in-process subagent**（implementer 含在內）——implementer／scout-read／scout-trace／janitor／brief-reviewer／四個 reviewer／bruno-sync 工人／臨時 prompt 診斷，Agent 呼叫**不帶 `name`**、`description` 寫「任務-角色」、`run_in_background: true`。具名 teammate 只在非 cmux 環境或 Mike 點名時才派（帶 `name`「任務-角色」，開 split pane）；cmux 下被點名時先告知 Mike 具名 teammate 在 cmux 多次開不起來，再照點名派，開不起來就改派 subagent。subagent 的**最終回覆就是報告**；續聊用 SendMessage 帶 agent id；急停 TaskStop 帶 id；盤點用 TaskList；**不用 TaskOutput**（會把整段 transcript 倒進大腦 context），進度等完成通知或 SendMessage 問。
+- **派工形式**：**所有角色預設 in-process subagent**（implementer 含在內）——implementer／scout-read／scout-trace／janitor／brief-reviewer／四個 reviewer／bruno-sync 工人／臨時 prompt 診斷，Agent 呼叫**不帶 `name`**、`description` 寫「任務-角色」、`run_in_background: true`。具名 teammate 只在 Mike 點名時才派（帶 `name`「任務-角色」）；T3 下要另一個 provider 的模型或背景代理用 `delegate_task`，判準照 T3 orchestration 系統指示，這裡不重抄。subagent 的**最終回覆就是報告**；續聊用 SendMessage 帶 agent id；急停 TaskStop 帶 id；盤點用 TaskList；**不用 TaskOutput**（會把整段 transcript 倒進大腦 context），進度等完成通知或 SendMessage 問。
 - **同時上限**按「大腦要不要逐個親驗」分（真瓶頸是大腦串行驗收）：要逐個親驗（實作工人）**5**，隊列積壓就降；不必逐個親驗（探路／掃描／文件）**8**；動用 chrome-devtools MCP 的 agent **同時 1**（共用選頁指標）。
 - **探路要不要派**：改動面 ≤3 檔、本 session 已讀過相關碼、或單一 grep 可得答案 → **大腦直讀**（片段形式，證據卡格式同 agent 檔）；跨模組呼叫鏈、不熟的 repo、要枚舉多處消費者 → 派 **scout-read**（取值）／**scout-trace**（判讀）。派了的報告仍是線索不是事實，brief 引用前只驗它引用的 `檔案:行號`。**有 graft 圖的 repo 探路一律先查圖**（`graft callers`／`graft grep`／`graft skeleton`，見 /graft）——「枚舉多處消費者」不再是派 scout-read 的理由；派 scout-trace 時把 graft 輸出附進 prompt。
 - **未動工即死**：背景具名工人零 commit、inbox 未讀，同工程累計 ≥2 次 → 視同派工基礎設施異常，停止再派背景工人，改同步派工或大腦親實作，不第三次重試。
-- **cmux pane 紀律（pane 操作唯一 source）**：pane 至多一個（Mike 點名的具名 teammate），**不跑任何 `resize-pane`**。指令全用 `"$CMUX_BUNDLED_CLI_PATH"`，非 cmux 環境跳過；幾何事實一律取 `list-panes --json` 的 `pixel_frame`（`tree` 順序≠畫面順序）。瀏覽器一律是既有 pane 裡的 tab，**永不為瀏覽器搬動任何 pane**（開法見 /browser-tools）。只做兩件事：
-  1. **焦點拉回主 pane**：每次開／關 teammate pane、開瀏覽器 tab 之後 `focus-pane --pane <主pane>`（`identify | jq -r .caller.pane_ref` 取 ref）；開瀏覽器 tab 一律帶 `--focus false`。
-  2. **清殘殼**：**TaskStop 不保證自動關 pane**——收工後 `list-panes --json` 盤點，殘留用 `close-surface --surface <ref>` 清；大腦自己開的瀏覽器 tab 同樣要清。清完焦點拉回主 pane。
 - **收工**：subagent 做完自行結束。有派具名 teammate 時驗收後用 **TaskStop**（吃工人名字）收掉，盤點讀 `~/.claude/teams/session-<id>/config.json`、進度用 SendMessage 問（TaskList 看不到具名工人）。
 - **done ≠ done**：工人回報後大腦必親自抽查＋親跑證據（/verify）。
 - **退件回饋迴路**：驗收不符或 reviewer 打回 → memory `rejection-log` 記一行（任務、原因、家族）；同家族累積成 pattern → 修規則源頭，修完刪記錄。**修法往下推**：依序考慮結構（讓錯寫不出來）→ 型別 → lint／hook → 測試 → 文字規則，前四層都不可行才寫文字；機械層要附「舊寫法會紅」的證據。

@@ -7,7 +7,7 @@ description: 工程的分支與 worktree 生命週期：主 checkout 恆站整�
 
 ## 拓撲不變式
 
-- **主 checkout 永遠站整合分支**（依下方「分支政策」：雙站公司 repo 為 T，其餘為 dev；`~/.claude` 為 main）：只做 /sync-dev 與合併，HEAD 不切換、不直接改 code。主 checkout 為 `~/.claude` 時同樣由大腦執行，但守衛只允許白名單（status／log／diff 等唯讀類加 commit／add／branch -d／worktree／fetch）、`merge --ff-only <分支>`（改到受保護檔需核准）與 push，其他由 Mike `!`（細節見 /guards），sync 與合併的寫法見 /sync-dev 與本檔階段四第 4 步。
+- **主 checkout 永遠站整合分支**（依下方「分支政策」：雙站公司 repo 為 T，其餘為 dev；`~/.claude` 為 main）：只做 /sync-dev 與合併，HEAD 不切換、不直接改 code。主 checkout 為 `~/.claude` 時同樣由大腦執行，但守衛只允許白名單（status／log／diff 等唯讀類加 commit／add／branch -d／worktree／fetch）、`merge --ff-only <分支>`（改到受保護檔需核准）與 push；不覆蓋受保護檔的 `reset --hard`、`revert`、`restore`、`checkout -- <paths>` 與有紀錄的單段 `merge --no-ff <本地分支>` 由大腦跑後問卷核准或 Mike `!`，其他由 Mike `!`（細節見 /guards），sync 與合併的寫法見 /sync-dev 與本檔階段四第 4 步。
 - **每個需求一個 feature worktree**（/direct 直改也在裡面做）；**同一波有 ≥2 個 implementer 時，每個工人一個 wt/ worktree** 從 feature 掛出；**一波只有一個 implementer → 直接在 feature worktree 工作，不開 wt/**（與 dev 的隔離不變）。任何 checkout 的 HEAD 從開到收都不變——`git -C` 打錯路徑時，HEAD 也不會是意料外的分支。
 - 同 repo 多需求並行＝多個 feature worktree 並存；**合併回整合分支（含 T）一律由大腦串行執行**；每 repo 同時至多一個大腦 session（全域不變式）。
 - 派 Agent 不帶 `isolation: "worktree"`——worktree 由本 skill 手動開、手動收，生命週期才可控。
@@ -62,9 +62,9 @@ git worktree add ../<repo名>-wt-<task-slug> -b wt/<需求slug>/<task-slug> feat
 2. dev 自本需求切出以來**前進過**（比對看板「切自 dev hash」）→ `git -C <feature worktree> rebase dev`（衝突依 /resolving-merge-conflicts；feature 未推 remote，rebase 安全）；沒前進 → 跳過。
 3. **合併閘門證據**（repo 有 `~/.claude/checks/<key>/verify.json` 時）：在 feature worktree（已壓成一顆、rebase 完、工作區乾淨）跑 `~/.claude/bin/verify-run --repo <feature worktree> --record`，要 `RESULT PASS` 且印 `RECORDED`。
 4. 在主 checkout：`git -C <主checkout> branch --show-current` 確認是 dev → `git merge --ff-only feature/<需求slug>`（必為 fast-forward；不能 ff 代表前兩步沒做對，停下查）。
-   - 主 checkout 為 `~/.claude` 時大腦直接跑 `git -C /Users/mike/.claude merge --ff-only feature/<需求slug>`（必須是這個單段形狀，`cd` 後不帶 `-C` 或其他 merge 形狀都被擋）：第 3 步的 verify-run 紀錄在就放行，缺紀錄被 deny（不可核准）→ 先補第 3 步；會改到 `state/`、`bin/install-guards`、`settings.json`、`settings.local.json` 時被 deny 並附核准題目 → 問卷核准或 Mike `!`。合併後大腦照常做第 5 步，push 另走 /push。其他 repo 不變。
+   - 主 checkout 為 `~/.claude` 時大腦直接跑 `git -C /Users/mike/.claude merge --ff-only feature/<需求slug>`（必須是這個單段形狀；除了有紀錄的單段 `merge --no-ff`，其他 merge 形狀——含 `cd` 後不帶 `-C`、其他帶 `--ff-only` 的形狀——都被擋、不可核准）：第 3 步的 verify-run 紀錄在就放行，缺紀錄被 deny（不可核准）→ 先補第 3 步；會改到 `state/`、`bin/install-guards`、`settings.json`、`settings.local.json` 時被 deny 並附核准題目 → 問卷核准或 Mike `!`。合併後大腦照常做第 5 步，push 另走 /push。其他 repo 不變。
 5. **合併後重驗**（merge queue 的後半）：dev 前進過的需求 → 在主 checkout 就地重跑本需求改動面的**整套**驗收證據（指令形式同 /verify 第 4 步「合併後重驗」）。
-   - 失敗 → **不刪 feature 分支**，`git revert <該顆 commit>` 或掛待修回報；dev 未 push，可安全回退。主 checkout 為 `~/.claude` 時 revert 交 Mike `!`。
+   - 失敗 → **不刪 feature 分支**，`git revert <該顆 commit>` 或掛待修回報；dev 未 push，可安全回退。主 checkout 為 `~/.claude` 時 revert 由大腦跑後問卷核准或 Mike `!`（該 commit 改到受保護檔時只能 Mike `!`）。
    - dev 沒前進過（單需求串行）→ 本步零成本跳過。
    - **守衛重新安裝**（主 checkout 為 `~/.claude`、重驗通過）：本需求改到 /guards 列的守衛清單檔案 → 照 /guards「部署」步驟重裝並探針；不通過不進第 6 步。
    - **graft 圖重建**（主 checkout 有 `graft/` 才做）：合併後主 checkout 的圖已過期，重驗前先 `graft build --lsp --no-gitignore --no-ignore .`；大腦 session 的 hook 不會碰主 checkout，這裡是唯一更新點。
@@ -114,7 +114,7 @@ git worktree add ../<repo名>-wt-<task-slug> -b wt/<需求slug>/<task-slug> feat
 
 ### 上正式站（負責人統一發版）
 
-- MR 開著就好；**未完成維持 Draft**，Mike 說可以發版才取消 Draft，由大腦跑 `cd <主checkout> && glab mr update <功能分支> --ready`（或 Mike 在 GitLab 按）。
+- MR 開著就好；**未完成維持 Draft**。Mike 說「標 ready」或「取消 draft」→ 大腦跑 `cd <主checkout> && glab mr update <功能分支> --ready`；說「標回 draft」→ 跑 `cd <主checkout> && glab mr update <功能分支> --draft`（Mike 也可在 GitLab 按）。跑完以 `cd <主checkout> && glab mr view <功能分支> -F json --jq .draft` 確認（`--ready` 後為 `false`、`--draft` 後為 `true`）。
 - 上線後要再改：從最新 `origin/<P>` 開一條新的功能分支，不沿用已上線的分支。
 - Mike 通知已上線：`git -C <主checkout> fetch origin` → `git -C <主checkout> merge-base --is-ancestor <功能分支> origin/<P>` exit 0 才算落地 → 三清照階段四第 8 步（本地分支留著，負責人處理遠端）；不是 exit 0（例：負責人用 squash 合）→ 回報 Mike 確認，不卡流程。
 

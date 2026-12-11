@@ -26,7 +26,7 @@ LIMIT = 8192
 RESCUE = "! git -C ~/.claude revert <hash>"
 MASTER_SWITCH = ('/usr/bin/sudo /bin/rm "/Library/Application Support/ClaudeCode/managed-settings.d/50-mike-guards.json"; '
                  '/usr/bin/sudo -k')
-ROOT_RESCUE_MARKERS = (MASTER_SWITCH, "請 Mike 在終端機（cmux 另開 terminal pane 或 Terminal.app）", "重開 session",
+ROOT_RESCUE_MARKERS = (MASTER_SWITCH, "請 Mike 在終端機（Terminal.app）", "重開 session",
                        "/Library/Developer/CommandLineTools/usr/bin/python3 -I -S -B ~/.claude/bin/install-guards rollback")
 CLAUDE_HOME = os.path.expanduser("~") + "/.claude"
 H = CLAUDE_HOME
@@ -82,6 +82,17 @@ GLAB_MR_UPDATE = [
     ("export GITLAB_REPO=other/repo && glab mr update 12 --ready", "deny"),
     ("GITLAB_HOST=x glab mr update 12 --ready", "allow"),
     ("glab -R x mr update 12 --ready", "deny"),
+]
+
+GLAB_ASSIGNMENT_FORMS = [
+    *[(cmd, "deny") for cmd in (
+        "X+=1 glab mr merge 12", "GITLAB_REPO+=o/r glab mr update 12 --ready",
+        "GITLAB_REPO=o/r glab mr create --push=false --title=t --yes",
+        "GIT_DIR=x glab mr create --push=false --title=t --yes",
+        "export GITLAB_REPO=o/r && glab mr create --push=false --title=t --yes",
+        "env -P /x glab mr merge 1", "env -P/x glab mr merge 1")],
+    ("GITLAB_HOST=h glab mr create --push=false --title=t --yes", "allow"),
+    ("env GITLAB_HOST=h glab mr create --push=false --title=t --yes", "allow"),
 ]
 
 GATE_EVIDENCE_NOTES = [
@@ -1040,6 +1051,7 @@ CASES = [
     *CHECK_PREFIX_APPLY,
     *TEST_EXEMPTION,
     *GLAB_MR_UPDATE,
+    *GLAB_ASSIGNMENT_FORMS,
     *GATE_EVIDENCE_NOTES,
     *READONLY_SQL,
     *HEREDOC_CONTEXT,
@@ -1906,19 +1918,44 @@ def approval_gate_cases():
                 ("git -C ~/.claude -C . merge --ff-only feature/x", "merge 前兩個 -C", fx.tmp),
                 ("env X=1 git -C ~/.claude merge --ff-only feature/x", "env 開頭", fx.tmp),
                 ("nohup git -C ~/.claude merge --ff-only feature/x", "包裝指令 nohup", fx.tmp),
-                ("git -C ~/.claude reset --hard x && git -C ~/.claude merge --no-ff unverified", "reset＋merge", fx.tmp),
+                ("X=1 git -C ~/.claude reset --hard", "賦值前綴 reset --hard", fx.tmp),
+                ("git -C ~/.claude reset --hard x && git -C ~/.claude merge --no-ff unverified", "reset＋merge 多段", fx.tmp),
                 ("git merge --ff-only feature/x", "主 checkout 內不帶 -C 的 merge", None),
                 ("git merge -m msg --ff-only feature/x", "merge 帶 -m", None),
+                ("git merge feature/x", "主 checkout 內不帶 -C、不帶 --ff-only 的 merge", None),
+                ("git -C ~/.claude checkout feature/x --", "checkout <ref> -- 沒有路徑", fx.tmp),
+                ("git -C ~/.claude checkout -b x --", "checkout -b <名> --", fx.tmp),
+                ("nohup git -C ~/.claude reset --hard feature/x", "nohup 包 reset --hard", fx.tmp),
                 (f"cd {fx.claude} && git merge --ff-only feature/x", "cd 主 checkout && merge", fx.tmp),
                 *((f"git {sub} x", f"主 checkout 的 {sub}", None)
-                  for sub in ("pull", "reset", "rebase", "cherry-pick", "am", "checkout", "switch", "restore", "update-ref",
-                              "read-tree", "apply", "checkout-index", "revert", "mv", "rm", "tag", "symbolic-ref",
+                  for sub in ("pull", "reset", "rebase", "cherry-pick", "am", "checkout", "switch", "update-ref",
+                              "read-tree", "apply", "checkout-index", "mv", "rm", "tag", "symbolic-ref",
                               "sparse-checkout", "lg"))):
             payload = bash_payload(fx, command, f"L-{label}", cwd)
             approve_without_guard_context(payload, ask_id=f"toolu_l-{label}")
             decision, reason = guard(payload)
             fails += check(decision == "deny" and "主 checkout" in reason.split("\n")[0] and offered_question(reason) is None,
                            f"主 checkout 白名單外：{label} → deny、不發問卷（got {decision} {reason!r}）")
+
+        for command, label, cwd in (
+                ("git -C ~/.claude merge --no-ff feature/x", "有紀錄的 merge --no-ff", fx.tmp),
+                ("git checkout feature/x -- work.txt", "主 checkout 的 checkout <ref> -- <路徑>", None),
+                ("git restore x", "主 checkout 的 restore", None),
+                ("git revert HEAD", "主 checkout 的 revert", None)):
+            decision, reason = guard(bash_payload(fx, command, f"Q-{label}", cwd))
+            fails += check(decision == "deny" and reason.split("\n")[0].endswith("問卷核准或 Mike `!`") and
+                           offered_question(reason) is not None,
+                           f"主 checkout 可核准形狀：{label} → deny、附題目（got {decision} {reason!r}）")
+        for command, expected, label in (
+                ("git -C ~/.claude reset --hard", ("allow", ""), "reset --hard → 放行"),
+                ("git -C ~/.claude revert HEAD", ("allow", ""), "revert → 放行"),
+                ("git -C ~/.claude restore x", ("allow", ""), "restore → 放行"),
+                ("git -C ~/.claude checkout feature/x -- work.txt", ("allow", ""), "checkout <ref> -- <路徑> → 放行"),
+                ("git -C ~/.claude merge --no-ff feature/x", ("ask", "--no-ff 會產生 merge commit"),
+                 "merge --no-ff → 合併閘門的 ask")):
+            decision, reason = approve_offered(GUARD, bash_payload(fx, command, f"Q-approved-{label}", fx.tmp), fx.env)
+            fails += check(decision == expected[0] and expected[1] in reason,
+                           f"主 checkout 核准後：{label}（got {decision} {reason!r}）")
 
         not_approvable = (
             ("git -c core.x=y -C ~/.claude merge --ff-only feature/x", "主 checkout",
@@ -1951,7 +1988,10 @@ def approval_gate_cases():
             decision, reason = guard(payload)
             fails += check(decision == "deny" and word in reason and offered_question(reason) is None,
                            f"不可核准 {label} → 仍 deny、不附題目（got {decision} {reason!r}）")
-        for index, (command, label) in enumerate((("git branch -D x", "git branch -D"), ("rm -rf /tmp/x", "rm -rf"))):
+        for index, (command, label) in enumerate((
+                ("git branch -D x", "git branch -D"), ("rm -rf /tmp/x", "rm -rf"),
+                (f"{PUSH} --force origin feature/x", "force push"), ("git add .", "git add ."), ("git add -A", "git add -A"),
+                (CLEAN, "git clean -fd"), ("npx x", "裸 npx"), (f"git -C ~/.claude {STASH}", "git stash"))):
             payload = bash_payload(fx, command, f"H{index}")
             approve_without_guard_context(payload, ask_id=f"toolu_h{index}")
             decision, reason = guard(payload)
@@ -2011,6 +2051,7 @@ def main():
     fails += check(decision == "deny" and time.monotonic() - started < 3, "7KB 大括號字在 3 秒內判不出 deny")
     for cmd, word in (("'rm' -rf /tmp/x", "硬擋"), ("git 'stash' pop", "硬擋"), (f"git -C {R} rebase -x x HEAD~1",
                       "git 會執行此字串"), (f"GIT_PAGER=less git -C {R} log", "git 會執行此字串"),
+                      ("export GIT_SSH_COMMAND+=x && git fetch", "git 會執行此字串"),
                       ("rm -r ~/.claude", "受保護路徑"), (f"git -C {H} config core.pager less", "安全白名單")):
         decision, reason = decide_with_reason(cmd, "/tmp")
         fails += check(decision == "deny" and word in reason.split("\n")[0] and "核准碼" not in reason,

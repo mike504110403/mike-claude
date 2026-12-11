@@ -27,7 +27,7 @@ GUARDS_DROP_IN = "/Library/Application Support/ClaudeCode/managed-settings.d/50-
 INSTALL_GUARDS = "/Library/Developer/CommandLineTools/usr/bin/python3 -I -S -B ~/.claude/bin/install-guards"
 RESCUE = ("hook 壞了：repo 端請 Mike 執行 `! git -C ~/.claude log -3` 檢視後以 `! git -C ~/.claude revert <hash>` 回退，"
           f"再由大腦跑 `{INSTALL_GUARDS} stage --commit <hash>` 重新安裝；系統層守衛壞了：大腦跑 "
-          f"`{INSTALL_GUARDS} rollback`，請 Mike 在終端機（cmux 另開 terminal pane 或 Terminal.app）貼上它印出的指令；"
+          f"`{INSTALL_GUARDS} rollback`，請 Mike 在終端機（Terminal.app）貼上它印出的指令；"
           f"hook 全擋時 Mike 在終端機貼總開關 `/usr/bin/sudo /bin/rm \"{GUARDS_DROP_IN}\"; /usr/bin/sudo -k`，"
           "刪除後仍被擋就重開 session")
 RESCUE_COMMAND = "git -C ~/.claude log -3"

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""PreToolUse hook（managed settings，matcher `Bash|Monitor`，`onFailure: block`；使用者層同名 hook 已移除）：擋 agent 繞過 cmux 直接連遠端資料庫、或 ssh 進 cmux 已登記的 VM。只會輸出 deny 或不輸出。
+"""PreToolUse hook（managed settings，matcher `Bash|Monitor`，`onFailure: block`；使用者層同名 hook 已移除）：擋 agent 直接連遠端資料庫、或 ssh 進 VM 清單（VM_LIST）登記的 VM。只會輸出 deny 或不輸出。
 Mike 用 bypass 模式，ask 會被自動放行，所以這支 hook 沒有 ask：判定命中、或命中目標工具卻無法判定，一律 deny；
-其餘不輸出任何東西。被擋時 reason 指向 `cmux db query`（CMUX_HINT）或請 Mike 在提示列打 `! <原指令>` 自己執行。
-問卷核准（approval.py）：看完所有段、收齊命中才決定。只有整條指令是可選 `cd <tok> && ` 加 `ssh <已登記 VM> <args…>`、合乎
+其餘不輸出任何東西。被擋時 reason 請 Mike 在提示列打 `! <原指令>` 自己執行；DB 另附 PRODDATA_HINT（先用 /lottery-proddata 的地端副本）。
+問卷核准（approval.py）：看完所有段、收齊命中才決定。只有整條指令是可選 `cd <tok> && ` 加 `ssh <目的地> <args…>`、合乎
 approval.simple_command 的文法、沒有任何 `-` 開頭的 token，而且 `ssh -G <dest>` 與只讀系統設定的
 `ssh -G -F /etc/ssh/ssh_config <dest>` 相比，只有 CONFIG_DIFFERENCES_ALLOWED 內的 key 不同時（系統 ssh 設定 root 擁有、視為可信；
-其餘差異來自 agent 可寫的使用者設定），連向已登記 VM 的命中可核准（reason 最後附題目）；ProxyCommand 帶出的命中、DB 客戶端、
+其餘差異來自 agent 可寫的使用者設定），連向已登記 VM 的命中與 VM 清單未部署的命中可核准（reason 最後附題目）；ProxyCommand 帶出的命中、DB 客戶端、
 scp／rsync／sftp 等其他工具、「無法確認目標主機」的命中、Undecidable 與守衛例外一律不可核准。核准路徑的任何例外都退回不附題目的
 deny。
 
@@ -32,16 +32,17 @@ host.docker.internal、127.0.0.0/8、::1、0.0.0.0／::（含 ::ffff: 映射）�
 B. SSH_TOOLS：目的地取自 `[user@]host`、`ssh://`、`scp://`、`sftp://`、`host:path`、rsync 的 `host::module` 與
 `rsync://`。每個目的地跑 `ssh -G <SSH_KEEP 等表保留的選項> <目的地>`（只留設定類選項，連線、轉發、log 檔類拿掉；
 rsync -e、mosh --ssh 的 ssh 指令也照此取選項），印出的 hostname、ProxyJump 每一跳（每跳再 ssh -G，至多 MAX_DEPTH 跳）、
-ProxyCommand（展開 %h %p %r %n 後當指令解析）連同原字串，不分大小寫等於 connections.json 中 kind=vm 的 host 就 deny，
-不論 port。rsync daemon 形式不走 ssh，只比原字串。loopback VM 不列入清單。目的地含 `$`、反引號、`{}` → 無法確認。
+ProxyCommand（展開 %h %p %r %n 後當指令解析）連同原字串，不分大小寫等於 VM 清單 `{"vms": [{"name", "host"}]}` 的 host 就
+deny，不論 port。rsync daemon 形式不走 ssh，只比原字串。loopback VM 不列入清單。目的地含 `$`、反引號、`{}` → 無法確認。
 ssh -G 會執行 ssh_config 的 `Match … exec`：那是在 hook 判定之前就跑的任意本機指令，就算最後判 deny 也已經執行、
 逾時被殺也可能留下背景行程。所以 spawn 前先掃這次會生效的設定檔：有 -F 就是所有 -F 檔（`none` 除外），否則是
 ~/.ssh/config（依 HOME）與 SYSTEM_SSH_CONFIG，連同 Include 進來的檔（展開 ~ 與 glob，相對路徑依 ssh 規則接
 ~/.ssh 或 /etc/ssh，至多 MAX_DEPTH 層）；任一檔有含 exec 的 Match 行、Include 超過層數或含 `%`／`${`、-F 檔或
 Include 到的檔讀不到、-o 帶 Match／Include → 不 spawn，判無法判定 deny。預設檔不存在不算錯（ssh 本身也略過）。
 
-失效策略：VM 清單讀 CONNECTIONS_ENV 指的檔或 DEFAULT_CONNECTIONS，只在 B 規則真的遇到目的地時才讀。檔案不存在 →
-沒有 VM 清單，B 不擋、A 照常。命中目標工具之後的任何失敗都 deny 並註明「無法判定」：connections.json 壞檔或格式不符、
+失效策略：VM 清單讀 VM_LIST_ENV 指的檔（managed drop-in 把它釘成空字串）或 VM_LIST（install-guards hosts 部署、root 擁有），
+只在 B 規則真的遇到目的地時才讀，以 O_NOFOLLOW 開檔。檔案不存在 → B 對任何目的地都 deny（MISSING_VM_LIST，可否核准同
+已登記 VM），A 照常。命中目標工具之後的任何失敗都 deny 並註明「無法判定」：VM 清單是 symlink、不是一般檔、壞檔或格式不符、
 引號或括號不成對、巢狀超過 MAX_DEPTH、設定檔掃描不過、ssh -G 逾時（每次 SSH_TIMEOUT 秒、全部共用 SSH_BUDGET 秒）、
 解析時的例外。ssh -G 非 0 結束（ssh 本身也會照樣失敗）或找不到 ssh → 只比原字串。payload 壞掉（不是 JSON、沒有
 command）→ 寫 stderr、不輸出：連指令都沒有，擋下只會讓所有 Bash 都不能用，而 bash_guard 照樣對同一個 payload 回 ask。
@@ -61,14 +62,17 @@ stdin 一律以 UTF-8 解碼（不依 locale）；解不了視同壞 payload。�
   以外的工具（managed matcher 只掛 `Bash|Monitor`）。
 - ssh 目的地之後的選項（`ssh host -o HostName=x`）、scp／sftp 的 `-S 程式`、rsync -e 不是 ssh、`GIT_SSH_COMMAND`、
   `git -c core.sshCommand`、ssh -G 非 0 結束時設定檔裡的 HostName、超過 MAX_DEPTH 跳的 ProxyJump 鏈。
-- VM 只比 kind=vm 的 host 字串，不做 DNS：VM 登記 IP、指令用 DNS 名且 ssh_config 沒有對應 HostName 就漏。
+- VM 只比清單的 host 字串，不做 DNS：VM 登記 IP、指令用 DNS 名且 ssh_config 沒有對應 HostName 就漏。
 - 掃描型包裝以「第一個目標工具字樣」當起點，容器名或映像名剛好叫 psql／ssh 時起點會錯（仍依其後參數判定）；
   容器內連 compose 服務名（`psql -h db`）算遠端，會被擋。
 - 超大或病態指令讓 hook 超過 managed drop-in 的 5 秒 timeout：hook 被殺，`onFailure: block` 擋下該次呼叫。
 - shell 語法：case 分支的 `)`、zsh 專屬語法、`<<<` here-string 餵給 shell、`(( ))` 被 bash 退回解成巢狀子殼。"""
+import errno
+import functools
 import json
 import os
 import re
+import stat
 import sys
 import time
 from typing import Dict, Iterator, List, NamedTuple, Optional, Tuple
@@ -87,8 +91,9 @@ CONFIG_DIFFERENCES_ALLOWED = frozenset({"hostname", "user", "port", "identityfil
                                         "serveralivecountmax", "connecttimeout", "stricthostkeychecking",
                                         "userknownhostsfile", "addkeystoagent", "usekeychain", "loglevel", "compression",
                                         "hostkeyalias"})
-CONNECTIONS_ENV = "CMUX_CONNECTIONS_FILE"
-DEFAULT_CONNECTIONS = "~/.config/cmux/connections.json"
+VM_LIST_ENV = "REMOTE_HOSTS_FILE"
+VM_LIST = "/Library/Application Support/ClaudeCode/remote-hosts.json"
+MISSING_VM_LIST = "VM 清單未部署（install-guards hosts）"
 SYSTEM_SSH_CONFIG = "/etc/ssh/ssh_config"
 MAX_DEPTH = 3
 SSH_TIMEOUT = 2.0
@@ -96,9 +101,7 @@ SSH_BUDGET = 3.0  # 秒，所有 ssh -G 共用；managed drop-in（bin/install-g
 MIN_SLICE = 0.2
 STDIN_VALUE = "$STDIN"
 APPEND_INPUT = ""
-CMUX_QUERY = 'CMUX_TAG=conn bash ~/Documents/self/cmux-fork/scripts/cmux-debug-cli.sh db query <連線名> "<SQL>"'
-CMUX_HINT = ("唯讀查詢請改用 cmux db query（伺服器端唯讀交易、不暴露密碼）。注意：這個指令只有 cmux fork 的 DEV build 才有，"
-             "正式版 cmux.app 沒有，可直接執行：\n" + CMUX_QUERY)
+PRODDATA_HINT = "查 prod 資料先用 /lottery-proddata 的地端副本；必須是此刻最新值時，請 Mike 以 `! <原指令>` 自行執行"
 
 
 class DbClient(NamedTuple):
@@ -228,7 +231,7 @@ ENV_BUILTINS = {"export", "declare", "typeset", "readonly", "local"}
 
 TOOL_WORD = re.compile(r"(?<![\w.-])(?:%s)(?![\w-])" % "|".join(
     re.escape(name) for name in sorted(set(DB_CLIENTS) | SSH_TOOLS, key=len, reverse=True)), re.IGNORECASE)
-ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+ASSIGNMENT = re.compile(r"(?P<name>[A-Za-z_][A-Za-z0-9_]*)(?P<append>\+)?=")
 PLACEHOLDER = re.compile(r"[$`]|\{\}")
 REMOTE_OPERAND = re.compile(r"(?P<dest>(?:[^@/:]+@)?(?P<host>\[[^\]/]+\]|[^@/:\[\]]+)):")
 CONNINFO_PAIR = re.compile(r"(\w+)\s*=\s*('(?:[^'\\]|\\.)*'|\S*)")
@@ -621,9 +624,9 @@ def find_command(words, env):
     while index < len(words):
         word = words[index]
         name = command_name(word)
-        if ASSIGNMENT.match(word):
-            key, _, value = word.partition("=")
-            env[key] = value
+        assignment = ASSIGNMENT.match(word)
+        if assignment:
+            env[assignment["name"]] = word[assignment.end():]
             index += 1
         elif name in TARGETS:
             return Launch(name, fill_stdin(words[index + 1:], replace), env)
@@ -638,9 +641,9 @@ def find_command(words, env):
         elif name in SCAN_WRAPPERS:
             index += 1
             while index < len(words) and command_name(words[index]) not in TARGETS:
-                if ASSIGNMENT.match(words[index]):
-                    key, _, value = words[index].partition("=")
-                    env[key] = value
+                assignment = ASSIGNMENT.match(words[index])
+                if assignment:
+                    env[assignment["name"]] = words[index][assignment.end():]
                 index += 1
         else:
             return None
@@ -687,13 +690,16 @@ def watch_command(args):
 
 def record_exports(words, env):
     for word in words:
-        name, eq, value = word.partition("=")
+        assignment = ASSIGNMENT.match(word)
+        name = assignment["name"] if assignment else word
         if name not in HOST_ENV:
             continue
-        if eq:
-            env[name] = value
-        else:
+        if assignment is None:
             env.setdefault(name, "$" + name)
+        elif assignment["append"]:
+            env[name] = "$" + name + word[assignment.end():]
+        else:
+            env[name] = word[assignment.end():]
 
 
 def strip_port(host):
@@ -952,23 +958,44 @@ def scan_ssh_config(path, required, user_config, depth):
                     scan_ssh_config(included, True, user_config, depth + 1)
 
 
-def connections_path():
-    return os.environ.get(CONNECTIONS_ENV) or os.path.expanduser(DEFAULT_CONNECTIONS)
+def vm_list_path():
+    return os.environ.get(VM_LIST_ENV) or VM_LIST
 
 
-def load_vms(path):
+def read_vm_list(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
-        with open(path, encoding="utf-8") as handle:
-            data = json.load(handle)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise Undecidable(f"{path} 不是一般檔")
+        with os.fdopen(fd, encoding="utf-8", closefd=False) as handle:
+            return json.load(handle)
+    finally:
+        os.close(fd)
+
+
+class VmList(NamedTuple):
+    deployed: bool
+    names: Dict[str, str]
+
+
+UNDEPLOYED_VMS = VmList(False, {})
+
+
+def load_vms(path) -> VmList:
+    try:
+        data = read_vm_list(path)
     except FileNotFoundError:
-        return {}
-    except (OSError, ValueError) as exc:
+        return UNDEPLOYED_VMS
+    except OSError as exc:
+        raise Undecidable(f"{path} 是 symlink" if exc.errno == errno.ELOOP else f"{path} 無法讀取（{type(exc).__name__}）")
+    except ValueError as exc:
         raise Undecidable(f"{path} 無法讀取（{type(exc).__name__}）")
     try:
-        entries = [(c["host"], c.get("name", "")) for c in data["connections"] if c.get("kind") == "vm"]
+        entries = [(c["host"], c.get("name", "")) for c in data["vms"]]
     except (KeyError, TypeError, AttributeError) as exc:
         raise Undecidable(f"{path} 格式不符（{type(exc).__name__}）")
-    return {normalize_host(host): name for host, name in entries if isinstance(host, str) and not is_local(host)}
+    names = {normalize_host(host): name for host, name in entries if isinstance(host, str) and not is_local(host)}
+    return VmList(True, names)
 
 
 def initial_env():
@@ -982,13 +1009,10 @@ class Guard:
         self.deadline = time.monotonic() + SSH_BUDGET
         self.safe_configs = set()
         self._settings = {}
-        self._vms = None
 
-    @property
+    @functools.cached_property
     def vms(self):
-        if self._vms is None:
-            self._vms = load_vms(connections_path())
-        return self._vms
+        return load_vms(vm_list_path())
 
     def inspect(self):
         yield from self.inspect_text(self.command, MAX_DEPTH + 1, initial_env())
@@ -1056,7 +1080,7 @@ class Guard:
 
     def ssh_findings(self, launch, depth):
         targets = ssh_targets(launch.name, launch.args)
-        if not targets or not self.vms:
+        if not targets or (self.vms.deployed and not self.vms.names):
             return
         for target in targets:
             yield from self.check_target(launch.name, target, depth, launch.env)
@@ -1072,13 +1096,19 @@ class Guard:
         if target.via_ssh:
             hosts += self.resolve(target.dest, target.ssh_args, MAX_DEPTH, proxies)
             config_safe = self.adds_only_allowed_settings(target.ssh_args, target.dest)
-        for host in hosts:
-            name = self.vms.get(normalize_host(host))
-            if name is not None:
-                yield Finding(tool, host, f"已登記 VM「{name}」", True, config_safe)
+        yield from self.vm_findings(tool, target.host, hosts, config_safe)
         for command in proxies:
             for finding in self.inspect_text(command, depth - 1, env):
                 yield finding._replace(config_safe=False)
+
+    def vm_findings(self, tool, dest, hosts, config_safe):
+        if not self.vms.deployed:
+            yield Finding(tool, dest, MISSING_VM_LIST, True, config_safe)
+            return
+        for host in hosts:
+            name = self.vms.names.get(normalize_host(host))
+            if name is not None:
+                yield Finding(tool, host, f"已登記 VM「{name}」", True, config_safe)
 
     def resolve(self, dest, ssh_args, hops, proxies):
         config = self.ssh_config(ssh_args, dest)
@@ -1159,8 +1189,8 @@ def mentioned_tools(command):
     return {match.group(0).lower() for match in TOOL_WORD.finditer(re.sub(r"[\"'\\]", "", command))}
 
 
-def deny_reason(headline, show_cmux, command):
-    lines = [headline] + ([CMUX_HINT] if show_cmux else [])
+def deny_reason(headline, db_hint, command):
+    lines = [headline] + ([PRODDATA_HINT] if db_hint else [])
     if "\n" in command or "\r" in command:
         lines.append(MULTILINE_NEXT_STEP)
     else:

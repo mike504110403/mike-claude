@@ -14,25 +14,13 @@ key_for() {
   fi
 }
 
-# cmux 內同步 workspace 狀態徽章（sidebar 可見）；非 cmux 環境靜默跳過
-cmux_sync() {
-  [ -n "$CMUX_BUNDLED_CLI_PATH" ] && [ -x "$CMUX_BUNDLED_CLI_PATH" ] || return 0
-  if [ "$1" = set ]; then
-    "$CMUX_BUNDLED_CLI_PATH" set-status phase "$2" --color '#ffc777' >/dev/null 2>&1
-  else
-    "$CMUX_BUNDLED_CLI_PATH" clear-status phase >/dev/null 2>&1
-  fi
-}
-
 case "$1" in
   set)
     mkdir -p "$dir"
     printf '%s\n' "$2" > "$dir/$(key_for)"
-    cmux_sync set "$2"
     ;;
   clear)
     rm -f "$dir/$(key_for)"
-    cmux_sync clear
     ;;
   show)
     f="$dir/$(key_for "$2")"

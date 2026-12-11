@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""remote_access_guard 探針：餵已知 payload 驗證判定。connections.json 用暫存檔；HOME 指到暫存目錄，hook 依 HOME 掃
+"""remote_access_guard 探針：餵已知 payload 驗證判定。VM 清單（remote-hosts.json）用暫存檔、以 REMOTE_HOSTS_FILE 指過去；HOME 指到暫存目錄，hook 依 HOME 掃
 ~/.ssh/config，PATH 上的假 ssh 只接受 -G 並強制加 -F $HOME/.ssh/config（ssh 本身看 passwd 家目錄、不看 HOME）。"""
 import contextlib
 import importlib.util
@@ -19,20 +19,20 @@ from approval_fixture import (CLT_PYTHON, append_approval, approve_captured, app
 GUARD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "remote_access_guard.py")
 BASH_GUARD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bash_guard.py")
 HOST_ENV = ("PGHOST", "PGHOSTADDR", "PGSERVICE", "MYSQL_HOST")
-CMUX_HINT = "cmux-debug-cli.sh db query"
+PRODDATA_HINT = "/lottery-proddata"
+RETIRED_TOOL = "cm" + "ux"
+MISSING_VM_LIST = "VM 清單未部署（install-guards hosts）"
 UNKNOWN = "無法確認目標主機"
 UNDECIDED = "無法判定"
 
-CONNECTIONS = {
-    "connections": [
-        {"kind": "vm", "name": "vm-a", "host": "203.0.113.10", "port": 22},
-        {"kind": "vm", "name": "vm-b", "host": "198.51.100.7", "port": 9716},
-        {"kind": "vm", "name": "vm-jump", "host": "198.51.100.20", "port": 22},
-        {"kind": "vm", "name": "vm-case", "host": "VM.Example.COM", "port": 22},
-        {"kind": "vm", "name": "local-vm", "host": "127.0.0.1", "port": 2222},
-        {"kind": "db", "name": "prod-db", "host": "192.0.2.200", "port": 3306},
+VM_LIST = {
+    "vms": [
+        {"name": "vm-a", "host": "203.0.113.10"},
+        {"name": "vm-b", "host": "198.51.100.7"},
+        {"name": "vm-jump", "host": "198.51.100.20"},
+        {"name": "vm-case", "host": "VM.Example.COM"},
+        {"name": "local-vm", "host": "127.0.0.1"},
     ],
-    "credentials": [],
 }
 SSH_CONFIG = """Host myalias
   HostName 203.0.113.10
@@ -303,7 +303,7 @@ PLAIN_CASES = [
     ("GIT_SSH_COMMAND='ssh -i k' git fetch", "allow"),
     ("git status", "allow"),
     ("ls -la", "allow"),
-    ('cmux db query dev-gold "select 1"', "allow"),
+    ('echo "select 1"', "allow"),
     ("cat ~/.ssh/config", "allow"),
     ("man ssh", "allow"),
     ("which psql", "allow"),
@@ -361,9 +361,10 @@ class Harness:
         self.write(os.path.join("exec_home", ".ssh", "config"),
                    f'Match exec "touch {self.home_marker}"\n  User x\n' + SSH_CONFIG)
         self.other = self.write("other.cfg", OTHER_CONFIG)
-        self.connections = self.write("connections.json", json.dumps(CONNECTIONS))
-        self.broken = self.write("broken.json", '{"connections": [')
-        self.wrong_shape = self.write("wrong.json", '{"connections": 5}')
+        self.vm_list = self.write("remote-hosts.json", json.dumps(VM_LIST))
+        self.empty_list = self.write("empty.json", '{"vms": []}')
+        self.broken = self.write("broken.json", '{"vms": [')
+        self.wrong_shape = self.write("wrong.json", '{"vms": 5}')
         fake = os.path.join(root, "fakebin")
         slow = os.path.join(root, "slowbin")
         basefail = os.path.join(root, "basefailbin")
@@ -376,12 +377,17 @@ class Harness:
         base = {k: v for k, v in os.environ.items() if k not in HOST_ENV}
         base["HOME"] = self.home
         self.real_ssh = real_ssh
-        self.env = dict(base, CMUX_CONNECTIONS_FILE=self.connections, PATH=fake + os.pathsep + base["PATH"])
+        self.env = dict(base, REMOTE_HOSTS_FILE=self.vm_list, PATH=fake + os.pathsep + base["PATH"])
         self.slow_env = dict(self.env, PATH=slow + os.pathsep + base["PATH"])
         self.basefail_env = dict(self.env, PATH=basefail + os.pathsep + base["PATH"])
-        self.missing_env = dict(self.env, CMUX_CONNECTIONS_FILE=os.path.join(root, "absent.json"))
-        self.broken_env = dict(self.env, CMUX_CONNECTIONS_FILE=self.broken)
-        self.wrong_env = dict(self.env, CMUX_CONNECTIONS_FILE=self.wrong_shape)
+        self.missing_env = dict(self.env, REMOTE_HOSTS_FILE=os.path.join(root, "absent.json"))
+        self.empty_env = dict(self.env, REMOTE_HOSTS_FILE=self.empty_list)
+        self.broken_env = dict(self.env, REMOTE_HOSTS_FILE=self.broken)
+        self.wrong_env = dict(self.env, REMOTE_HOSTS_FILE=self.wrong_shape)
+        self.linked_list = os.path.join(root, "linked.json")
+        os.symlink(self.vm_list, self.linked_list)
+        self.symlink_env = dict(self.env, REMOTE_HOSTS_FILE=self.linked_list)
+        self.directory_env = dict(self.env, REMOTE_HOSTS_FILE=os.path.join(root, "fakebin"))
         self.exec_env = dict(self.env, HOME=self.exec_home)
 
     def write(self, name, text):
@@ -701,6 +707,15 @@ def approval_cases(h):
     for cmd in (f"ssh {vm} uptime", f"cd /tmp && ssh {vm} uptime", "ssh myalias uptime", "ssh plainvm uptime"):
         decision, reason = approve_offered(GUARD, approval_payload(h, cmd, f"plain-{cmd}"), h.env)
         h.check(decision == "allow", f"單純 ssh 已登記 VM 可核准，核准後 allow：{cmd!r}（got {decision} {reason!r}）")
+    for cmd in ("ssh 192.0.2.99 uptime", "ssh safe uptime"):
+        decision, reason = approve_offered(GUARD, approval_payload(h, cmd, f"missing-{cmd}"), h.missing_env)
+        h.check(decision == "allow", f"VM 清單未部署時單純 ssh 與已登記 VM 同樣可核准：{cmd!r}（got {decision} {reason!r}）")
+    for cmd in ("scp a 192.0.2.99:/tmp", "ssh -p 22 192.0.2.99 uptime"):
+        payload = approval_payload(h, cmd, f"missing-not-approvable-{cmd}")
+        approve_captured(GUARD, payload, h.missing_env)
+        decision, reason = hook_decision(GUARD, payload, h.missing_env)
+        h.check(decision == "deny" and MISSING_VM_LIST in reason and offered_question(reason) is None,
+                f"VM 清單未部署時非單純 ssh 不可核准：{cmd!r}（got {reason!r}）")
 
     flags = ("-I", "-S", "-B")
     h.check(hook_decision(GUARD, approval_payload(h, "ls -la", "smoke"), h.env, CLT_PYTHON, flags) == ("allow", ""),
@@ -728,11 +743,12 @@ def main():
         h.group("一般指令", PLAIN_CASES)
 
         print("-- reason 內容")
-        reason = h.expect("psql -h db.example.com", "deny", CMUX_HINT)
-        h.check("正式版 cmux.app 沒有" in reason and "CMUX_TAG=conn bash" in reason, "DB reason 註明 DEV build 與可執行形式")
+        reason = h.expect("psql -h db.example.com", "deny", PRODDATA_HINT)
+        h.check("地端副本" in reason and "此刻最新值" in reason and RETIRED_TOOL not in reason.lower(),
+                f"DB reason 指向 /lottery-proddata 地端副本、不提已退役的連線工具（got {reason!r}）")
         h.check("! psql -h db.example.com" in reason, "DB reason 附 ! <原指令>")
         reason = h.expect("ssh myalias", "deny", "vm-a")
-        h.check(CMUX_HINT not in reason and "! ssh myalias" in reason, "ssh reason 不帶 cmux 提示、附 ! <原指令>")
+        h.check(PRODDATA_HINT not in reason and "! ssh myalias" in reason, "ssh reason 不帶 DB 提示、附 ! <原指令>")
         h.expect("psql -h $H", "deny", "主機是變數")
         h.expect("ssh $HOST", "deny", UNKNOWN)
 
@@ -751,11 +767,28 @@ def main():
         h.check(actual == "deny" and "ssh -G 逾時" in reason and elapsed < 4,
                 f"ssh -G 逾時 => {actual} {elapsed:.2f}s (expected deny 無法判定 < 4s)")
         h.expect("psql -h localhost", "allow", env=h.slow_env)
-        h.expect("ssh 203.0.113.10", "allow", env=h.missing_env)
-        h.expect("ssh myalias", "allow", env=h.missing_env)
+        print("-- VM 清單：缺檔即擋、清單未命中放行")
+        for cmd in ("ssh 203.0.113.10", "ssh myalias", "ssh 192.0.2.99", "ssh safe uptime", "scp a 192.0.2.99:/tmp",
+                    "rsync -av a/ 192.0.2.99:/x", "rsync a 192.0.2.99::mod"):
+            h.expect(cmd, "deny", MISSING_VM_LIST, env=h.missing_env)
         h.expect("psql -h db.example.com", "deny", "非本機主機", env=h.missing_env)
+        h.expect("psql -h localhost", "allow", env=h.missing_env)
+        for cmd in ("ssh 192.0.2.99", "ssh safe uptime", "scp a 192.0.2.99:/tmp"):
+            h.expect(cmd, "allow")
+            h.expect(cmd, "allow", env=h.empty_env)
+        h.expect("ssh 203.0.113.10", "deny", "vm-a")
+        h.expect("ssh 203.0.113.10", "allow", env=h.empty_env)
         h.expect("ssh 203.0.113.10", "deny", UNDECIDED, env=h.broken_env)
         h.expect("ssh 203.0.113.10", "deny", "格式不符", env=h.wrong_env)
+        for cmd in ("ssh 192.0.2.99", "scp a 192.0.2.99:/tmp"):
+            h.expect(cmd, "deny", "symlink", env=h.symlink_env)
+            h.expect(cmd, "deny", "不是一般檔", env=h.directory_env)
+        h.expect("psql -h localhost", "allow", env=h.symlink_env)
+        print("-- += 賦值前綴")
+        h.expect("X+=1 psql -h prod.example", "deny", "非本機主機")
+        h.expect("X+=1 ssh 203.0.113.10", "deny", "vm-a")
+        h.expect("export PGHOST+=prod.example.com && psql -c 'select 1'", "deny", UNKNOWN)
+        h.expect("export PGHOST=localhost && psql -c 'select 1'", "allow")
         h.expect("psql -h localhost", "allow", env=h.broken_env)
         h.expect("ls -la", "allow", env=h.broken_env)
         rel_dir = os.path.join(root, "cwd")

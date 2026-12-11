@@ -16,6 +16,8 @@ import time
 import unittest
 from unittest import mock
 
+from approval_fixture import approve_offered
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GUARD = os.path.join(ROOT, "hooks", "bash_guard.py")
 FILE_GUARD = os.path.join(ROOT, "hooks", "file_guard.py")
@@ -28,6 +30,8 @@ EVIDENCE_FIRST = ("請大腦先補證據（依下列閘門說明跑 gate-evidenc
                   "後再判定；Mike 不必執行")
 PUSH_HEADLINE = "Push 閘門：正式分支或判不出目的端的 push 由 Mike 執行或問卷核准（{}）"
 OWNER_RELEASES = "12-10 起發版由負責人統一做，tag／刪遠端分支不由大腦執行"
+OWNER_RELEASE_HEADLINE = "上線 tag／刪遠端分支：12-10 起發版由負責人統一做，問卷核准或 Mike `!`"
+PROD_DELETE_HEADLINE = "刪遠端正式分支（或判不出是不是正式分支）：一律由 Mike 執行"
 MIKE_RUNS = "請 Mike 在輸入框執行：! "
 LINE_BREAKS = re.compile(r"\r\n|[\r\n\x0b\x0c\x1c-\x1e\x85\u2028\u2029]")
 
@@ -184,6 +188,14 @@ class MainCheckoutGate(FeatureBranchCase):
             self.assertIn(word, reason, cmd)
         return reason
 
+    def assertDeniedWithQuestion(self, cmd, *words, cwd=None):
+        decision, reason = self.bash_hook(cmd, cwd)
+        self.assertEqual(decision, "deny", (cmd, reason))
+        self.assertIn("核准碼", reason, cmd)
+        for word in words:
+            self.assertIn(word, reason, cmd)
+        return reason
+
     def ff_merge(self, ref):
         return f"git -C {self.repo} merge --ff-only {ref}"
 
@@ -317,24 +329,190 @@ class MainCheckoutGate(FeatureBranchCase):
         git(self.repo, "tag", "feature/x", "main~1")
         self.assertDeniedWithoutQuestion(self.ff_merge("feature/x"), "合併閘門無法判定", cwd=self.tmp)
 
-    def test_other_merge_shapes_are_denied_without_question(self):
+    def test_recorded_no_ff_merges_offer_a_question(self):
         self.record(self.wt)
         r = self.repo
-        for cmd in (f"git -C {r} merge feature/x", f"git -C {r} merge --squash feature/x",
-                    f"git -C {r} merge --no-ff feature/x", f"git -C {r} merge --ff-only feature/x other",
-                    f"git -C {r} merge -m msg --ff-only feature/x", "git merge --ff-only feature/x",
-                    f"cd {r} && git merge --ff-only feature/x", f"cd {r} && {self.ff_merge('feature/x')}",
-                    f"git -C {r} fetch && {self.ff_merge('feature/x')}",
+        for cmd in (f"git -C {r} merge --no-ff feature/x", f"git -C {r} merge --no-ff --no-edit feature/x",
+                    f"git -C {r} merge -m msg --no-ff feature/x", f"git -C {r} merge --no-edit -m msg --no-ff feature/x",
+                    "git -C ~/.claude merge --no-ff feature/x", f"git -C {r} merge --no-ff refs/heads/feature/x"):
+            reason = self.assertDeniedWithQuestion(cmd, "主 checkout", "merge --no-ff", cwd=self.tmp)
+            self.assertTrue(reason.split("\n")[0].endswith("問卷核准或 Mike `!`"), reason)
+            self.assertEqual(reason.split("\n")[1], f"請 Mike 在輸入框執行：! cd {self.tmp} && {cmd}", cmd)
+
+    def test_recorded_no_ff_merges_touching_guard_files_offer_a_question_naming_them(self):
+        for branch, path in (("feature/s", "settings.json"), ("feature/i", "bin/install-guards")):
+            self.touching_branch(branch, path)
+            reason = self.assertDeniedWithQuestion(f"git -C {self.repo} merge --no-ff {branch}", cwd=self.tmp)
+            self.assertIn(path, reason.split("\n")[0], branch)
+            self.assertIn("merge --no-ff", reason.split("\n")[0], branch)
+
+    def test_no_ff_merges_the_gate_does_not_pass_are_denied_without_question(self):
+        cmd = f"git -C {self.repo} merge --no-ff feature/x"
+        self.assertDeniedWithoutQuestion(cmd, "verify-run --repo <wt> --record", cwd=self.tmp)
+        self.record(self.wt)
+        os.remove(self.config_path())
+        self.assertDeniedWithoutQuestion(cmd, "合併閘門沒過（閘門不檢查）", "沒有 verify-run 設定", cwd=self.tmp)
+
+    def test_other_merge_shapes_are_denied_without_question(self):
+        self.record(self.wt)
+        self.touching_branch("feature/s", "settings.json")
+        git(self.wt, PUSH.split()[1], "-q", "origin", "feature/x")
+        git(self.repo, "fetch", "-q", "origin")
+        git(self.repo, "fetch", "-q", ".", "feature/x")
+        git(self.repo, "tag", "v1", "feature/x")
+        r, head = self.repo, git(self.repo, "rev-parse", "feature/x")
+        for args in ("feature/x", "--squash feature/x", "--no-ff --squash feature/x", "--no-ff -X theirs feature/x",
+                     "--no-ff -s ours feature/x", "--no-ff --no-verify feature/x", "--no-ff --no-ff feature/x",
+                     "--no-ff feature/x feature/s", "--no-ff -m --squash feature/x", "--no-ff origin/feature/x",
+                     "--no-ff FETCH_HEAD", "--no-ff v1", f"--no-ff {head}", f"--no-ff {head[:7]}", "--no-ff main..feature/x"):
+            reason = self.assertDeniedWithoutQuestion(f"git -C {r} merge {args}", "主 checkout", cwd=self.tmp)
+            self.assertNotIn("問卷核准", reason.split("\n")[0], args)
+        for cmd, cwd in (("git merge --no-ff feature/x", self.repo), (f"cd {r} && git merge --no-ff feature/x", self.tmp),
+                         (f"git -C {r}/bin merge --no-ff feature/x", self.tmp),
+                         (f"git -C {r} fetch && git -C {r} merge --no-ff feature/x", self.tmp),
+                         (f"nohup git -C {r} merge --no-ff feature/x", self.tmp),
+                         (f"X=1 git -C {r} merge --no-ff feature/x", self.tmp)):
+            self.assertDeniedWithoutQuestion(cmd, "主 checkout", cwd=cwd)
+
+    def test_other_ff_only_merge_shapes_are_denied_without_question(self):
+        self.record(self.wt)
+        r = self.repo
+        merge_shape = "merge 只放行單段 `git -C <主checkout> merge --ff-only <分支>`"
+        for cmd in (f"git -C {r} merge --ff-only feature/x other", f"git -C {r} merge -m msg --ff-only feature/x",
+                    "git merge --ff-only feature/x", f"cd {r} && git merge --ff-only feature/x",
+                    f"cd {r} && {self.ff_merge('feature/x')}", f"git -C {r} fetch && {self.ff_merge('feature/x')}",
                     f"git --no-pager -C {r} merge --ff-only feature/x", f"nohup {self.ff_merge('feature/x')}"):
-            self.assertDeniedWithoutQuestion(cmd, "主 checkout", "merge 只放行單段 `git -C <主checkout> merge --ff-only <分支>`",
-                                             cwd=self.repo if cmd.startswith("git merge") else self.tmp)
+            reason = self.assertDeniedWithoutQuestion(cmd, "主 checkout", merge_shape,
+                                                      cwd=self.repo if cmd.startswith("git merge") else self.tmp)
+            self.assertTrue(reason.split("\n")[0].endswith("一律由 Mike 執行"), reason)
+
+    def test_no_ff_merge_without_record_is_denied_without_question(self):
+        self.assertDeniedWithoutQuestion(f"git -C {self.repo} merge --no-ff feature/x", "主 checkout", cwd=self.tmp)
+        self.record(self.wt)
+        self.assertDeniedWithQuestion(f"git -C {self.repo} merge --no-ff feature/x", "主 checkout", cwd=self.tmp)
+
+    def test_shapes_mike_may_approve_offer_a_question(self):
+        self.record(self.wt)
+        self.commit(self.repo, "README.md", "more")
+        for args in ("reset --hard", "reset --hard HEAD~1", "reset --hard feature/x", "revert HEAD", "revert --no-edit HEAD",
+                     "merge --no-ff feature/x", "checkout -- README.md", "checkout main -- README.md",
+                     "checkout feature/x -- a.txt", "restore README.md", "restore --staged --worktree README.md",
+                     "restore --source=HEAD~1 -- README.md", "restore ."):
+            cmd = f"git -C {self.repo} {args}"
+            reason = self.assertDeniedWithQuestion(cmd, "主 checkout", cwd=self.tmp)
+            self.assertTrue(reason.split("\n")[0].endswith("問卷核准或 Mike `!`"), reason)
+            self.assertEqual(reason.split("\n")[1], f"請 Mike 在輸入框執行：! cd {self.tmp} && {cmd}", cmd)
+
+    def test_other_shapes_stay_mike_only(self):
+        for args in ("reset --soft HEAD~1", "reset --mixed HEAD~1", "reset README.md", "reset --hard --quiet",
+                     "reset --hard HEAD~1 README.md", "rebase main", "switch x", "cherry-pick x", "checkout x",
+                     "checkout --", "checkout main --", "checkout -b x --", "checkout -f main -- README.md",
+                     "checkout a b -- README.md", "checkout main -- READ*", "checkout main -- :/README.md",
+                     "restore", "restore -s main README.md", "restore --source= README.md", "restore -p README.md",
+                     "restore --source=main --source=HEAD README.md", "restore --source=HEAD~1..HEAD README.md",
+                     "revert --no-commit HEAD", "revert HEAD HEAD~1", "revert HEAD~1..HEAD", "revert ^HEAD",
+                     "revert HEAD^!", "reset --hard HEAD~1..HEAD",
+                     "update-ref refs/heads/x main", "branch -f main HEAD~1"):
+            cmd = f"git -C {self.repo} {args}"
+            reason = self.assertDeniedWithoutQuestion(cmd, "主 checkout", cwd=self.tmp)
+            self.assertTrue(reason.split("\n")[0].endswith("一律由 Mike 執行"), reason)
+        for cmd in (f"X=1 git -C {self.repo} reset --hard", f"nohup git -C {self.repo} revert HEAD",
+                    f"nohup git -C {self.repo} reset --hard main"):
+            self.assertDeniedWithoutQuestion(cmd, "主 checkout", cwd=self.tmp)
+        self.assertDeniedWithoutQuestion(f"git -C {self.repo} {'sta' + 'sh'}", "硬擋", cwd=self.tmp)
+
+    def test_overwriting_uncommitted_guard_files_is_denied_without_question(self):
+        self.commit(self.repo, "README.md", "more")
+        with open(os.path.join(self.repo, "settings.json"), "a", encoding="utf-8") as f:
+            f.write("dirty\n")
+        for args in ("reset --hard", "reset --hard main", "restore .", "restore settings.json", "checkout -- settings.json",
+                     "checkout main -- .", f"restore --source=main {os.path.join(self.repo, 'settings.json')}"):
+            reason = self.assertDeniedWithoutQuestion(f"git -C {self.repo} {args}", "主 checkout", cwd=self.tmp)
+            self.assertIn("會覆蓋 settings.json", reason.split("\n")[0], args)
+        reason = self.assertDeniedWithoutQuestion(f"git -C {self.repo}/bin restore ../settings.json", cwd=self.tmp)
+        self.assertIn("會覆蓋 settings.json", reason.split("\n")[0])
+        for args in ("checkout -- README.md", "restore README.md", "checkout main -- README.md", "revert HEAD"):
+            self.assertDeniedWithQuestion(f"git -C {self.repo} {args}", "主 checkout", cwd=self.tmp)
+        git(self.repo, "checkout", "--", "settings.json")
+        guards = os.path.join(self.repo, "bin", "install-guards")
+        with open(guards, encoding="utf-8") as f:
+            committed = f.read()
+        with open(guards, "a", encoding="utf-8") as f:
+            f.write("staged\n")
+        git(self.repo, "add", "bin/install-guards")
+        with open(guards, "w", encoding="utf-8") as f:
+            f.write(committed)
+        self.assertEqual(git(self.repo, "diff", "--name-only"), "bin/install-guards")
+        self.assertEqual(git(self.repo, "diff", "--cached", "--name-only"), "bin/install-guards")
+        reason = self.assertDeniedWithoutQuestion(f"git -C {self.repo} reset --hard", cwd=self.tmp)
+        self.assertIn("會覆蓋 bin/install-guards", reason.split("\n")[0])
+
+    def test_revisions_touching_guard_files_are_denied_without_question(self):
+        self.touching_branch("feature/s", "settings.json")
+        self.branch_adding("feature/st", "state/x")
+        for args, hit in (("reset --hard feature/s", "settings.json"), ("checkout feature/s -- settings.json", "settings.json"),
+                          ("checkout feature/s -- .", "settings.json"),
+                          ("restore --source=feature/s settings.json", "settings.json"),
+                          ("revert feature/st", "state"), ("reset --hard feature/st", "state")):
+            reason = self.assertDeniedWithoutQuestion(f"git -C {self.repo} {args}", "主 checkout", cwd=self.tmp)
+            self.assertIn(f"會覆蓋 {hit}", reason.split("\n")[0], args)
+        for args in ("checkout feature/s -- README.md", "restore --source=feature/s README.md"):
+            self.assertDeniedWithQuestion(f"git -C {self.repo} {args}", "主 checkout", cwd=self.tmp)
+
+    def test_overwrites_that_cannot_be_diffed_are_denied_without_question(self):
+        for args in ("reset --hard nosuch", "revert nosuch", "checkout nosuch -- README.md", "restore --source=nosuch x"):
+            reason = self.assertDeniedWithoutQuestion(f"git -C {self.repo} {args}", "主 checkout", cwd=self.tmp)
+            self.assertIn("判不出是否覆蓋受保護檔", reason.split("\n")[0], args)
+
+    def test_overwrites_behind_global_options_other_than_c_are_denied_without_question(self):
+        self.commit(self.repo, "bin/install-guards", "newer")
+        self.commit(self.repo, "README.md", "more")
+        r = self.repo
+        for cmd in (f"git -C {r} --icase-pathspecs checkout HEAD~2 -- BIN/INSTALL-GUARDS",
+                    f"git -C {r} --icase-pathspecs restore --source=HEAD~2 BIN/INSTALL-GUARDS",
+                    f"git -C {r} --no-replace-objects reset --hard"):
+            with self.subTest(cmd):
+                self.assertDeniedWithoutQuestion(cmd, "主 checkout", cwd=self.tmp)
+        self.assertDeniedWithQuestion(f"git -C {r} reset --hard", "主 checkout", cwd=self.tmp)
+
+    def test_assume_unchanged_guard_files_are_denied_without_question(self):
+        with open(os.path.join(self.repo, "settings.json"), "a", encoding="utf-8") as f:
+            f.write("dirty\n")
+        git(self.repo, "update-index", "--assume-unchanged", "settings.json")
+        self.assertEqual(git(self.repo, "diff-index", "--name-only", "HEAD"), "")
+        for args in ("reset --hard", "checkout -- settings.json", "restore settings.json", "-C bin reset --hard",
+                     "-C bin restore ../settings.json"):
+            with self.subTest(args):
+                reason = self.assertDeniedWithoutQuestion(f"git -C {self.repo} {args}", "主 checkout", cwd=self.tmp)
+                self.assertIn("判不出是否覆蓋受保護檔（Undetermined: settings.json 設了 assume-unchanged",
+                              reason.split("\n")[0], args)
+
+    def test_assume_unchanged_files_outside_the_guard_list_still_offer_a_question(self):
+        with open(os.path.join(self.repo, "README.md"), "a", encoding="utf-8") as f:
+            f.write("dirty\n")
+        git(self.repo, "update-index", "--assume-unchanged", "README.md")
+        for args in ("reset --hard", "checkout -- README.md", "restore README.md"):
+            with self.subTest(args):
+                self.assertDeniedWithQuestion(f"git -C {self.repo} {args}", "主 checkout", cwd=self.tmp)
+
+    def test_a_recorded_no_ff_merge_checks_the_record_once(self):
+        self.record(self.wt)
+        guard = guard_tree(self.tmp, None)
+        calls = os.path.join(self.tmp, "check-record-calls")
+        with open(os.path.join(os.path.dirname(os.path.dirname(guard)), "bin", "verify-run"), "w", encoding="utf-8") as f:
+            f.write(f"import os, sys\nwith open({calls!r}, 'a') as log:\n    log.write(' '.join(sys.argv[1:]) + '\\n')\n"
+                    f"os.execv(sys.executable, [sys.executable, '-I', {VERIFY_RUN!r}, *sys.argv[1:]])\n")
+        decision, reason = self.bash_hook(f"git -C {self.repo} merge --no-ff feature/x", self.tmp, guard)
+        self.assertEqual(decision, "deny", reason)
+        self.assertIn("核准碼", reason)
+        with open(calls, encoding="utf-8") as f:
+            self.assertEqual(sum("--check-record" in line.split() for line in f), 1)
 
     def test_commands_outside_the_whitelist_are_denied_without_question(self):
         self.record(self.wt)
-        for args in ("checkout feature/x -- settings.json", "checkout feature/x", "restore --source=feature/x settings.json",
-                     "reset --hard feature/x", "reset --soft HEAD~1", "cherry-pick feature/x", "rebase feature/x", "pull",
+        for args in ("checkout feature/x", "reset --soft HEAD~1", "cherry-pick feature/x", "rebase feature/x", "pull",
                      "read-tree -u feature/x", "checkout-index -f -a", "sparse-checkout set hooks", "bisect start",
-                     "switch feature/x", "revert HEAD", "am /tmp/x.patch", "apply /tmp/x.diff", "rm README.md",
+                     "switch feature/x", "am /tmp/x.patch", "apply /tmp/x.diff", "rm README.md",
                      "mv README.md x", "tag v1", "update-ref refs/heads/main feature/x", "symbolic-ref HEAD refs/heads/x",
                      "stash list", "submodule update", "gc", "lg"):
             cmd = f"git -C {self.repo} {args}"
@@ -441,6 +619,15 @@ class MainCheckoutGate(FeatureBranchCase):
         decision, reason = self.hook("git merge --ff-only feature/x", cwd=self.wt)
         self.assertEqual(decision, "deny", reason)
         self.assertIn("verify-run --repo <wt> --record", reason)
+
+
+class PushClearedCase(unittest.TestCase):
+    def test_only_an_approvable_skipped_verdict_clears_the_push(self):
+        guard = load_guard(GUARD)
+        self.assertTrue(guard.push_cleared(None))
+        self.assertTrue(guard.push_cleared(guard.refused_push("h", "n", approvable=True)))
+        self.assertFalse(guard.push_cleared(guard.refused_push("h", "n")))
+        self.assertFalse(guard.push_cleared(guard.PushVerdict(guard.Evidence.UNDECIDED, "n", [], True)))
 
 
 class MergeGate(FeatureBranchCase):
@@ -1267,13 +1454,21 @@ class OwnerReleaseGate(GateCase):
     def deletion(self, name="feature/a"):
         return f"git -C {self.repo} {PUSH.split()[1]} origin --delete {name}"
 
-    def assertMikeRuns(self, cmd, cwd=None):
-        decision, reason = self.bash_hook(cmd, cwd, self.guard)
+    def payload(self, cmd):
+        return {"tool_name": "Bash", "tool_input": {"command": cmd, "description": "release"}, "cwd": self.repo,
+                "transcript_path": os.path.join(self.tmp, "t.jsonl")}
+
+    def prod_main_guard(self):
+        targets = {"branch_patterns": ["prod"], "remotes": {local_remote_key(self.bare): ["main"]}}
+        return guard_tree(os.path.join(self.tmp, "prod-main"), json.dumps(targets))
+
+    def assertApprovalOffered(self, cmd, cwd=None, guard=None):
+        decision, reason = self.bash_hook(cmd, cwd, guard or self.guard)
         self.assertEqual(decision, "deny", (cmd, reason))
-        self.assertEqual(reason.split("\n")[0], OWNER_RELEASES, (cmd, reason))
+        self.assertEqual(reason.split("\n")[0], OWNER_RELEASE_HEADLINE, (cmd, reason))
         runs = cmd if cmd.startswith("cd /") else f"cd {shlex.quote(cwd or self.repo)} && {cmd}"
         self.assertEqual(reason.split("\n")[1], MIKE_RUNS + runs, (cmd, reason))
-        self.assertNotIn("核准碼", reason, cmd)
+        self.assertIn("核准碼", reason, cmd)
         self.assertNotIn("push-plan snapshot", reason, cmd)
 
     def assertCurrentVerdict(self, cmd, cwd=None):
@@ -1282,19 +1477,45 @@ class OwnerReleaseGate(GateCase):
         self.assertTrue(reason.startswith(PUSH_HEADLINE.split("（")[0] + "（"), (cmd, reason))
         self.assertNotIn(OWNER_RELEASES, reason, cmd)
 
-    def test_release_tag_pushes_are_left_to_mike(self):
+    def test_release_tag_pushes_offer_a_question(self):
         for name in (self.TAG, "light", "v1", "prod-2026-12-09.7"):
-            self.assertMikeRuns(self.tag_push(name))
-        self.assertMikeRuns(f"cd {self.tmp} && {self.tag_push()}", cwd=self.tmp)
+            self.assertApprovalOffered(self.tag_push(name))
+        self.assertApprovalOffered(f"cd {self.tmp} && {self.tag_push()}", cwd=self.tmp)
         self.assertEqual(git(self.bare, "tag", "--list"), "")
 
-    def test_remote_branch_deletions_are_left_to_mike(self):
+    def test_remote_branch_deletions_offer_a_question(self):
         for name in ("feature/a", "main", "nosuch"):
-            self.assertMikeRuns(self.deletion(name))
-        self.assertMikeRuns(f"cd {self.tmp} && {self.deletion()}", cwd=self.tmp)
+            self.assertApprovalOffered(self.deletion(name))
+        self.assertApprovalOffered(f"cd {self.tmp} && {self.deletion()}", cwd=self.tmp)
         self.assertEqual(git(self.bare, "branch", "--list", "feature/a"), "feature/a")
 
-    def test_the_refusal_needs_no_policy_and_no_git_call(self):
+    def test_deleting_a_production_branch_is_denied_without_question(self):
+        guard = self.prod_main_guard()
+        for name in ("main", "prod", "refs/heads/feature/a", "HEAD"):
+            decision, reason = self.bash_hook(self.deletion(name), guard=guard)
+            self.assertEqual(decision, "deny", (name, reason))
+            self.assertEqual(reason.split("\n")[0], PROD_DELETE_HEADLINE, (name, reason))
+            self.assertEqual(reason.split("\n")[1], MIKE_RUNS + f"cd {self.repo} && {self.deletion(name)}", name)
+            self.assertNotIn(OWNER_RELEASES, reason, name)
+            self.assertNotIn("核准碼", reason, name)
+        self.assertApprovalOffered(self.deletion("feature/a"), guard=guard)
+        self.assertApprovalOffered(self.tag_push(), guard=guard)
+
+    def test_approved_release_pushes_are_allowed(self):
+        for cmd in (self.tag_push(), self.deletion()):
+            self.assertEqual(approve_offered(self.guard, self.payload(cmd), self.env()), ("allow", ""), cmd)
+        decision, reason = approve_offered(self.prod_main_guard(), self.payload(self.deletion("main")), self.env())
+        self.assertEqual(decision, "deny", reason)
+        self.assertNotIn("核准碼", reason)
+
+    def test_prefixed_or_wrapped_release_pushes_offer_no_question(self):
+        for cmd in (self.tag_push(), self.deletion()):
+            for prefixed in (f"X=1 {cmd}", f"nohup {cmd}"):
+                decision, reason = self.bash_hook(prefixed, guard=self.guard)
+                self.assertEqual(decision, "deny", (prefixed, reason))
+                self.assertNotIn("核准碼", reason, prefixed)
+
+    def test_tag_refusal_needs_no_policy_and_no_git_call_while_deletion_fails_closed(self):
         fake_bin = os.path.join(self.tmp, "fake-bin")
         os.makedirs(fake_bin)
         fake = os.path.join(fake_bin, "git")
@@ -1303,8 +1524,11 @@ class OwnerReleaseGate(GateCase):
         os.chmod(fake, 0o755)
         self.extra_env = {"PATH": fake_bin + os.pathsep + os.environ["PATH"]}
         self.assertFalse(os.path.exists(os.path.join(os.path.dirname(self.guard), "branch_policy.json")))
-        self.assertMikeRuns(self.tag_push())
-        self.assertMikeRuns(self.deletion())
+        self.assertApprovalOffered(self.tag_push())
+        decision, reason = self.bash_hook(self.deletion(), guard=self.guard)
+        self.assertEqual(decision, "deny", reason)
+        self.assertEqual(reason.split("\n")[0], PROD_DELETE_HEADLINE, reason)
+        self.assertNotIn("核准碼", reason)
 
     def test_other_tag_and_deletion_shapes_keep_their_verdict(self):
         verb, tag, r = PUSH.split()[1], self.TAG, self.repo

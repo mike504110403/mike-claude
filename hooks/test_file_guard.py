@@ -19,7 +19,7 @@ TRANSCRIPT_REASON = "寫入對話紀錄"
 TRANSCRIPT_NEXT_STEP = "對話紀錄不應被寫入；請大腦改寫其他路徑"
 MASTER_SWITCH = ('/usr/bin/sudo /bin/rm "/Library/Application Support/ClaudeCode/managed-settings.d/50-mike-guards.json"; '
                  '/usr/bin/sudo -k')
-ROOT_RESCUE_MARKERS = (MASTER_SWITCH, "請 Mike 在終端機（cmux 另開 terminal pane 或 Terminal.app）", "重開 session",
+ROOT_RESCUE_MARKERS = (MASTER_SWITCH, "請 Mike 在終端機（Terminal.app）", "重開 session",
                        "/Library/Developer/CommandLineTools/usr/bin/python3 -I -S -B ~/.claude/bin/install-guards rollback")
 
 

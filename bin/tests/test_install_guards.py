@@ -29,7 +29,9 @@ GUARD_FILES = ("hooks/bash_guard.py", "hooks/file_guard.py", "hooks/remote_acces
                "bin/verify-run")
 HOOK_PYTHON = "/Library/Developer/CommandLineTools/usr/bin/python3"
 SUDO = "/usr/bin/sudo"
-TERMINAL_PROMPT = "請 Mike 在終端機（cmux 另開 terminal pane 或 Terminal.app）執行："
+TERMINAL_PROMPT = "請 Mike 在終端機（Terminal.app）執行："
+REMOTE_GUARD = os.path.join(WORKTREE, "hooks", "remote_access_guard.py")
+REMOTE_HOSTS = "remote-hosts.json"
 SELF_COMMAND = f"{HOOK_PYTHON} -I -S -B ~/.claude/bin/install-guards"
 DROP_IN_NAME = "50-mike-guards.json"
 DROP_IN = f"managed-settings.d/{DROP_IN_NAME}"
@@ -37,6 +39,9 @@ EXPECTED_HOOKS = [("Bash|Monitor", "bash_guard.py", 10), ("Bash|Monitor", "remot
                   ("Edit|Write|MultiEdit|NotebookEdit", "file_guard.py", 10), ("Agent|Task", "reviewer_gate.py", 10)]
 INSTALL_BINARIES = {"/bin/mkdir", "/bin/rm", "/bin/cp", "/bin/ln"}
 ROLLBACK_BINARIES = {"/bin/rm", "/bin/cp", "/bin/ln"}
+HOSTS_BINARIES = {"/bin/mkdir", "/bin/rm", "/bin/cp", "/usr/sbin/chown", "/bin/chmod"}
+CHOWN_STEP = f"{SUDO} /usr/sbin/chown "
+VALID_HOSTS = {"vms": [{"name": "vm-a", "host": "203.0.113.10"}, {"name": "跳板 b", "host": "vm.example.com"}]}
 BARE_SUDO_RE = re.compile(r"(?<![/\w])sudo\b")
 DENY_COMMAND = "git push --force /nonexistent/x HEAD:probe"
 DENY_REASON = "硬擋：force push"
@@ -108,9 +113,10 @@ class Sandbox:
         self.prefix = os.path.join(root, "Application Support", "ClaudeCode")
         self.staging = os.path.join(root, "staging")
         self.repo, self.first = make_source_repo(root)
+        self.hosts_source = os.path.join(root, "mike-guards", REMOTE_HOSTS)
 
     def run(self, *args, prefix=None, env=None, owner_uid=os.getuid()):
-        argv = ["--prefix", prefix or self.prefix, "--source-repo", self.repo, *args]
+        argv = ["--prefix", prefix or self.prefix, "--source-repo", self.repo, "--hosts-source", self.hosts_source, *args]
         out, err = io.StringIO(), io.StringIO()
         with patched_environ(env), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = INSTALL_GUARDS.main(argv, owner_uid=owner_uid)
@@ -262,7 +268,8 @@ def check_drop_in(box):
               for e in entries for h in e["hooks"]]
     check(sorted(data) == ["env", "hooks"] and list(data["hooks"]) == ["PreToolUse"],
           f"drop-in 只有 env 與 hooks.PreToolUse（got {sorted(data)}）")
-    check(data["env"] == {"CLAUDE_CODE_SHELL_PREFIX": ""}, f"drop-in env 清空 CLAUDE_CODE_SHELL_PREFIX（got {data['env']}）")
+    check(data["env"] == {"CLAUDE_CODE_SHELL_PREFIX": "", "REMOTE_HOSTS_FILE": ""},
+          f"drop-in env 清空 CLAUDE_CODE_SHELL_PREFIX 與 REMOTE_HOSTS_FILE（got {data['env']}）")
     check(actual == EXPECTED_HOOKS, f"drop-in 四項 matcher／守衛／timeout（got {actual}）")
     check(all(h["type"] == "command" and h["onFailure"] == "block" for e in entries for h in e["hooks"]),
           "drop-in 每項 type command、onFailure block")
@@ -767,8 +774,9 @@ def refuse_root(box):
     argv = ["--prefix", box.prefix, "--source-repo", box.repo]
     with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
         codes = [INSTALL_GUARDS.main(argv + sub, geteuid=lambda: 0) for sub in
-                 (["stage", "--commit", box.first, "--staging", staging], ["status", "--commit", box.first], ["rollback"])]
-    check(codes == [2, 2, 2] and out.getvalue() == "" and not os.path.exists(staging),
+                 (["stage", "--commit", box.first, "--staging", staging], ["status", "--commit", box.first], ["rollback"],
+                  ["hosts", "--staging", staging])]
+    check(codes == [2, 2, 2, 2] and out.getvalue() == "" and not os.path.exists(staging),
           f"euid 0 一律 exit 2、不印指令、不寫 staging（got {codes}）")
 
 
@@ -783,8 +791,126 @@ def refuse_unquotable(box):
     check(p.returncode == 3 and SUDO not in p.stdout, f"不存在的 commit → exit 3（got {p.returncode}）")
 
 
+def hosts_status_line(box):
+    p = box.status_output(box.first)
+    return p.stdout.rstrip("\n").split("\n")[-1], p.returncode
+
+
+def write_hosts_source(box, data):
+    os.makedirs(os.path.dirname(box.hosts_source), exist_ok=True)
+    remove_quietly(box.hosts_source)
+    write(box.hosts_source, data if isinstance(data, str) else json.dumps(data))
+
+
+def without_chown(command):
+    return " && ".join(step for step in command.split(" && ") if not step.startswith(CHOWN_STEP))
+
+
+def refused_hosts_sources(box):
+    staging = os.path.join(box.root, "refused-staging")
+    target = os.path.join(box.root, "real-hosts.json")
+    write(target, json.dumps(VALID_HOSTS))
+    cases = [
+        ("symlink", lambda: os.symlink(target, box.hosts_source)),
+        ("超過大小上限", lambda: write_hosts_source(box, {"vms": [{"name": "x" * 70000, "host": "h"}]})),
+        ("不是 JSON", lambda: write_hosts_source(box, "{vms")),
+        ("頂層多出欄位", lambda: write_hosts_source(box, {"vms": [], "connections": []})),
+        ("vms 不是陣列", lambda: write_hosts_source(box, {"vms": {"name": "a", "host": "h"}})),
+        ("項目缺 name", lambda: write_hosts_source(box, {"vms": [{"host": "h"}]})),
+        ("項目多出 kind", lambda: write_hosts_source(box, {"vms": [{"name": "a", "host": "h", "kind": "vm"}]})),
+        ("host 含空白", lambda: write_hosts_source(box, {"vms": [{"name": "a", "host": "vm .example.com"}]})),
+        ("host 含 tab", lambda: write_hosts_source(box, {"vms": [{"name": "a", "host": "vm\t1"}]})),
+        ("host 含控制字元", lambda: write_hosts_source(box, {"vms": [{"name": "a", "host": "vm\u202e1"}]})),
+        ("host 空字串", lambda: write_hosts_source(box, {"vms": [{"name": "a", "host": ""}]})),
+        ("host 不是字串", lambda: write_hosts_source(box, {"vms": [{"name": "a", "host": 5}]})),
+        ("name 含控制字元", lambda: write_hosts_source(box, {"vms": [{"name": "a\x1b[2K", "host": "h"}]})),
+        ("巢狀過深", lambda: write_hosts_source(box, "[" * 60000)),
+        ("目錄", lambda: os.makedirs(box.hosts_source)),
+        ("不存在", lambda: None),
+    ]
+    for label, arrange in cases:
+        if os.path.isdir(box.hosts_source) and not os.path.islink(box.hosts_source):
+            os.rmdir(box.hosts_source)
+        remove_quietly(box.hosts_source)
+        os.makedirs(os.path.dirname(box.hosts_source), exist_ok=True)
+        arrange()
+        p = box.run("hosts", "--staging", staging)
+        check(p.returncode == 3 and SUDO not in p.stdout and p.stderr.startswith("install-guards："),
+              f"hosts 來源{label} → exit 3、不印 root 指令（got {p.returncode} {p.stderr.strip()!r}）")
+        check(not os.path.exists(os.path.join(staging, REMOTE_HOSTS)), f"hosts 來源{label} → 不寫 staging")
+    if os.path.isdir(box.hosts_source) and not os.path.islink(box.hosts_source):
+        os.rmdir(box.hosts_source)
+    remove_quietly(box.hosts_source)
+
+
+def hosts_cases(root):
+    box = Sandbox(root)
+    line, code = hosts_status_line(box)
+    check(line == "hosts: MISSING" and code == 2, f"未部署 VM 清單 → hosts: MISSING，status exit 照 guards 判定（got {line!r} {code}）")
+    refused_hosts_sources(box)
+
+    write_hosts_source(box, VALID_HOSTS)
+    p = box.run("hosts", "--staging", box.staging)
+    check(p.returncode == 0, f"合格來源 hosts exit 0（got {p.returncode} {p.stderr!r}）")
+    command = check_root_command(p.stdout, "hosts", HOSTS_BINARIES)
+    installed = os.path.join(box.prefix, REMOTE_HOSTS)
+    staged = os.path.join(box.staging, REMOTE_HOSTS)
+    check(f'/bin/rm -f "{installed}" && {SUDO} /bin/cp -P "{staged}" "{installed}" && '
+          f'{SUDO} /usr/sbin/chown -h root:wheel "{installed}" && {SUDO} /bin/chmod -h 644 "{installed}"' in command,
+          f"hosts root 指令：先 rm -f、cp -P staging、chown -h root:wheel、chmod -h 644（got {command!r}）")
+    check("--- /dev/null" in p.stdout and '+      "host": "203.0.113.10"' in p.stdout and '"name": "跳板 b"' in p.stdout,
+          "未部署時印 VM 清單全文 diff")
+    check(mode(staged) == 0o644 and json.loads(read(staged)) == VALID_HOSTS, "staging 的 VM 清單 0644、內容等於驗過的來源")
+    check(not os.path.exists(box.prefix), "hosts 本身不寫 prefix")
+
+    proc = run_as_user(without_chown(command))
+    check(proc.returncode == 0, f"hosts root 指令（去 sudo、去 chown）在暫存 prefix 執行成功（got {proc.stderr!r}）")
+    check(mode(installed) == 0o644 and read(installed) == read(staged), "安裝的 remote-hosts.json 0644、內容等於 staging")
+    line, code = hosts_status_line(box)
+    check(line == "hosts: UP-TO-DATE" and code == 2, f"已部署且與來源相同 → hosts: UP-TO-DATE、exit 不受影響（got {line!r} {code}）")
+
+    write_hosts_source(box, {"vms": [{"name": "vm-a", "host": "203.0.113.11"}]})
+    line, code = hosts_status_line(box)
+    check(line.startswith("hosts: STALE") and "內容不符" in line and code == 2,
+          f"來源改了 → hosts: STALE、exit 不受影響（got {line!r} {code}）")
+    p = box.run("hosts", "--staging", box.staging)
+    check(f"--- {installed}" in p.stdout and '-      "host": "203.0.113.10"' in p.stdout and
+          '+      "host": "203.0.113.11"' in p.stdout, "已部署時印已部署版與來源的 diff")
+    write_hosts_source(box, "{vms")
+    line, code = hosts_status_line(box)
+    check(line.startswith("hosts: SOURCE-INVALID ") and "JSON" in line and code == 2,
+          f"已部署、來源壞檔 → hosts: SOURCE-INVALID <原因>（got {line!r} {code}）")
+    remove_quietly(box.hosts_source)
+    line, code = hosts_status_line(box)
+    check(line.startswith("hosts: SOURCE-INVALID ") and "不存在" in line and code == 2,
+          f"已部署、來源缺檔 → hosts: SOURCE-INVALID <原因>（got {line!r} {code}）")
+    write_hosts_source(box, VALID_HOSTS)
+    os.chmod(installed, 0o666)
+    line, _ = hosts_status_line(box)
+    check(line.startswith("hosts: STALE") and "group/other可寫" in line, f"已部署檔 group/other 可寫 → STALE（got {line!r}）")
+    remove_quietly(box.hosts_source)
+    line, _ = hosts_status_line(box)
+    check(line.startswith("hosts: STALE") and "group/other可寫" in line,
+          f"已部署檔本身有問題時先報 STALE，不被來源缺檔蓋過（got {line!r}）")
+    write_hosts_source(box, VALID_HOSTS)
+    os.remove(installed)
+    os.symlink(staged, installed)
+    line, _ = hosts_status_line(box)
+    check(line == f"hosts: STALE {REMOTE_HOSTS}:symlink", f"已部署檔是 symlink → STALE（got {line!r}）")
+
+
+def vm_list_path_shared_with_remote_guard():
+    spec = importlib.util.spec_from_file_location("remote_access_guard_probe", REMOTE_GUARD)
+    guard = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(guard)
+    expected = os.path.join(INSTALL_GUARDS.DEFAULT_PREFIX, INSTALL_GUARDS.REMOTE_HOSTS_NAME)
+    check(guard.VM_LIST == expected, f"remote_access_guard 讀的 VM 清單就是 install-guards hosts 安裝的位置（{guard.VM_LIST!r} vs {expected!r}）")
+
+
 def main():
     with tempfile.TemporaryDirectory() as root:
+        vm_list_path_shared_with_remote_guard()
+        hosts_cases(os.path.join(root, "hosts"))
         box = Sandbox(os.path.join(root, "main"))
         first_install(box)
         restage_upgrade_rollback(box)

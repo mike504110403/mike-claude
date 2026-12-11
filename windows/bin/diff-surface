@@ -1,0 +1,733 @@
+#!/usr/bin/env python
+"""diff-surface — 從實際 diff 推出改動面、該派的 reviewer、硬排除命中、bruno-sync 需求與新增註解行。
+
+用法：diff-surface --repo <路徑> --base <ref> [--head <ref>] [--include-worktree] [--json] [--record] [--scope-from <brief.md>]
+
+  --base              必填，比對基準 ref
+  --head              預設 HEAD；範圍是 git diff <base>...<head>；不能與 --include-worktree 併用
+  --include-worktree  改成比對 merge-base(<base>, HEAD) 與工作目錄（含未 commit 與 untracked 的改動；
+                      不動真正的 index；與預設的三點語意一致，base 分支上 fork 之後的提交不計入）
+  --json              輸出單一 JSON 物件，欄位 surface／categories／reviewers／lane_floor／
+                      reviewer_floor_note／bruno_sync／stat／new_comments／test_weakening／scope_check
+                  （未給 --scope-from 時 scope_check 為 null）
+  --scope-from        brief 路徑。取「## 範圍」節（到下一個 "## " 為止）內 inline code 中像路徑的項（含 glob），
+                      對 diff 檔名比對，輸出「範圍對照」段：越界檔、未動的範圍項；越界的測試檔只當提示。
+                      結尾 "/" 的項比對目錄前綴；不含 "/" 的項也比對檔名；找不到範圍節或節內無路徑項時印明確訊息、不做對照。
+                      範圍節標題是 "## 範圍" 後接空白、全形或半形括號、或行尾；code fence 內的行不看。
+                      同一行含「只讀」「唯讀」「不改」「不碰」的 inline code 不收；repo 根下的絕對路徑剝前綴後收；
+                      不含 "/" 的 glob（如 *_test.go）只用於比對越界，不列入未動的範圍項。
+  --record            正常輸出後，把 repo（toplevel realpath）／base／head（被審的 hash）／checkout_head（記錄當下 HEAD 的 hash）／worktree／reviewers／
+                      lane_floor／categories（類別名）／test_weakening／scope_check／time（UTC，+00:00 形）寫到
+                      ${DIFF_SURFACE_STATE:-~/.claude/state/diff-surface}/<repo 的 sha1 前 12 碼>.json
+                      （同 worktree 覆寫、不同 worktree 並存）；--include-worktree 時 head 記 HEAD 的 hash、
+                      worktree 為 true；unborn HEAD（空樹 base＋--include-worktree 才走得到）head 與 checkout_head 記 null。
+                      寫入是同目錄暫存檔＋os.replace，state 目錄新建時為 0700。最後印 RECORDED <路徑>
+                      （搭配 --json 時印到 stderr，stdout 維持單一 JSON）。
+                      紀錄的讀取與放行契約（有效期、路徑比對）見 hooks/reviewer_gate.py 檔頭。
+
+全 repo 總審（沒有可比對的 base）：--base 給空樹 `git hash-object -t tree /dev/null`，
+  比對對象就是整個 HEAD（或加 --include-worktree 含工作目錄）。
+
+人讀版每段一個 "## 標題"：改動面、命中類別、reviewer、lane 下限、bruno-sync、stat、新增註解行、測試弱化訊號、範圍對照（僅 --scope-from）。
+測試弱化訊號只列不改 exit code：測試檔（*_test.go、*.spec.ts、*.test.ts、*.spec.js、*.test.js、*_test.dart、test_*.py、*_test.py）
+  每檔斷言數淨減者（-刪除/+新增）、刪除且新增行（所有測試檔合計）未重現的測試名（行號為舊檔）、新增的 skip；
+  有訊號時另列「所有測試檔合計 -N/+M」，單純改名／搬移（逐檔淨減、合計不變）一眼可辨。註解行不計。
+  每類最多列 20 筆、每個字串欄位截到 120 字（紀錄檔有 64KB 上限）；序列化後仍超過 60000 字則紀錄只留各類 count。
+migration、nginx 的判定：PC 版沒有 gate-evidence，sensitive_classes 內嵌在本檔，與 Mac 版 bin/gate-evidence 同步維護。
+reviewer 段是下限，不是完整清單；JSON 的 reviewer_floor_note 欄位帶同一句提醒。
+
+已知限制：
+  - 路徑關鍵字是子字串比對（payload 會中 pay、author 會中 auth），偏保守。
+  - 內容關鍵字（password 等）只掃非測試檔；.md、.rst、.adoc 只報高訊號形狀（api_key／secret／password／private_key／token
+    類鍵名接 `:`、`=`、全形 `：`／`＝` 或表格 `|` 再接 6 字以上的值、`-----BEGIN`、`AKIA…`、左側不接英數的 `sk-…`／`sk_…`
+    （含 `sk-proj-…`）），裸字不報；測試檔仍照路徑關鍵字判定。
+  - 對本 repo 跑必報認證：原始碼含關鍵字清單，屬預期。
+  - 不偵測不可逆操作與 /mvp 專案。
+  - 路徑含 " 或控制字元時，該檔的新增行不掃描（內容關鍵字與註解都不報）；路徑本身仍判定。
+  - 未 commit 的巢狀 git 目錄會讓 --include-worktree exit 2。
+  - 只掃新增行：刪除授權檢查（檔名不含關鍵字時）偵測不到。
+  - 測試弱化訊號：名稱與 `it(`／`test(` 必須在同一行，多行寫法的測試名抓不到；斷言數逐檔統計，
+    測試搬到別的檔會讓來源檔報淨減（看合計行判斷）。
+Exit：0 正常產出；2 git 失敗、ref 不存在、未預期例外。
+"""
+import argparse
+import contextlib
+import datetime
+import fnmatch
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from typing import NamedTuple
+
+FRONTEND_EXT = {".vue", ".ts", ".tsx", ".js", ".jsx", ".css", ".scss", ".less", ".html", ".dart", ".swift"}
+BACKEND_EXT = {".go", ".py", ".java", ".kt", ".rs", ".sql", ".rb", ".php", ".sh"}
+COMMENT_SCAN_EXT = FRONTEND_EXT | BACKEND_EXT | {".yml", ".yaml", ".toml"}
+HASH_COMMENT_EXT = {".py", ".sh", ".rb", ".yml", ".yaml", ".toml"}
+HTML_COMMENT_EXT = {".vue", ".html"}
+MAX_COMMENTS_SHOWN = 50
+MAX_SIGNALS_SHOWN = 20
+MAX_SIGNAL_TEXT = 120
+RECORD_MAX_CHARS = 60000
+
+PAYMENT_PATH_KEYWORDS = ("pay", "payee", "withdraw", "deposit", "wallet", "recharge", "settle",
+                         "rebate", "bonus", "cash", "finance")
+AUTH_PATH_KEYWORDS = ("auth", "login", "logout", "session", "token", "jwt", "oauth", "password",
+                      "totp", "permission", "rbac", "credential", "guard", "acl")
+AUTH_KEY_EXT = {".pem", ".key"}
+AUTH_CONTENT_KEYWORDS = ("password", "secret", "private_key", "api_key")
+TEST_DIR_MARKERS = ("/tests/", "/test/")
+TEST_NAME_PATTERNS = ("*_test.*", "test_*", "*.test.*", "*.spec.*")
+DB_PATH_KEYWORD = "schema"
+MARKUP_EXT = {".md", ".rst", ".adoc"}
+DOC_EXT = MARKUP_EXT | {".txt"}
+CREDENTIAL_SHAPE = re.compile(r"(?i:(?:api_?key|secret|passw(?:or)?d|private_?key|token)\w*[\"']?\s*[:=|：＝]\s*[\"']?\S{6,})"
+                              r"|-----BEGIN|AKIA[0-9A-Z]{8,}|(?<![A-Za-z0-9])sk[-_][A-Za-z0-9_-]{8,}")
+DEFAULT_STATE_DIR = os.path.join("~", ".claude", "state", "diff-surface")
+REVIEWER_FLOOR_NOTE = "下限：大腦可依觸發表加派；不偵測：不可逆操作、/mvp 專案"
+GLOBAL_CONFIG_NAMES = ("settings.json", "claude.md", "agents.md", "dockerfile*", "*.dockerfile",
+                       ".gitlab-ci.yml", "docker-compose*.yml", "docker-compose*.yaml",
+                       "compose*.yml", "compose*.yaml")
+PROD_CONFIG_DIR = "config"
+PROD_CONFIG_EXT = {".yml", ".yaml", ".toml", ".json"}
+GLOBAL_CONFIG_DIR_PREFIX = ".github/workflows/"
+BRUNO_PATH_KEYWORDS = ("router", "route", "handler", "controller", "api/", "dto", "endpoint")
+
+CATEGORY_ORDER = ("migration", "nginx", "DB schema", "金流", "認證", "全域配置")
+LANE_FLOOR_CATEGORIES = ("金流", "認證", "migration", "全域配置")
+
+
+class TestRules(NamedTuple):
+    assertion: re.Pattern
+    test_name: re.Pattern
+    skip: re.Pattern
+
+
+TEST_FILE_LANGUAGES = (("*_test.go", "go"), ("*.spec.ts", "js"), ("*.test.ts", "js"), ("*.spec.js", "js"),
+                       ("*.test.js", "js"), ("*_test.dart", "dart"), ("test_*.py", "py"), ("*_test.py", "py"))
+TEST_RULES = {
+    "go": TestRules(re.compile(r"\b(?:assert|require)\.\w+\(|\bt\.(?:Fatal|Error)f?\("),
+                    re.compile(r"\bfunc\s+(?:\([^)]*\)\s*)?(?P<name>Test\w+)"),
+                    re.compile(r"\bt\.Skip\w*\(")),
+    "js": TestRules(re.compile(r"\bexpect\("),
+                    re.compile(r"(?<![.\w$])(?:it|test)\(\s*(?P<q>['\"`])(?P<name>.*?)(?P=q)"),
+                    re.compile(r"\.skip\(|\bxit\(")),
+    "dart": TestRules(re.compile(r"\bexpect\("),
+                      re.compile(r"(?<![.\w$])(?:it|test|testWidgets)\(\s*(?P<q>['\"])(?P<name>.*?)(?P=q)"),
+                      re.compile(r"@Skip\b")),
+    "py": TestRules(re.compile(r"\bself\.assert\w+\(|^\s*assert\b"),
+                    re.compile(r"^\s*(?:async\s+)?def\s+(?P<name>test_\w+)"),
+                    re.compile(r"@unittest\.skip|pytest\.mark\.skip")),
+}
+
+SCOPE_HEADING = re.compile(r"^##\s*範圍(?:\s|（|\(|$)")
+NEXT_HEADING = re.compile(r"^## ")
+CODE_FENCE = re.compile(r"^\s*(?:```|~~~)")
+READ_ONLY_MARKERS = ("只讀", "唯讀", "不改", "不碰")
+INLINE_CODE = re.compile(r"`([^`\n]+)`")
+PATH_TOKEN = re.compile(r"^[A-Za-z0-9_.*?\[\]@+~-]+(?:/[A-Za-z0-9_.*?\[\]@+~-]+)*/?$")
+GLOB_CHARS = "*?["
+SCOPE_FILE_EXT = COMMENT_SCAN_EXT | DOC_EXT | {".json", ".sql", ".lock", ".cfg", ".ini", ".conf", ".env", ".mod", ".sum"}
+
+HUNK_HEADER = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+DIFF_PREFIXES = ("--src-prefix=a/", "--dst-prefix=b/")
+PATCH_OPTIONS = ("--no-textconv", "--text", "--inter-hunk-context=0", "-U0")
+
+
+class GitError(Exception):
+    pass
+
+
+class RefMissing(GitError):
+    pass
+
+
+class ChangedLine(NamedTuple):
+    path: str
+    added: bool
+    lineno: int
+    text: str
+
+
+def run_git(repo, *args, env=None):
+    return subprocess.run(["git", "-C", repo, "-c", "core.quotePath=false", *args],
+                          capture_output=True, env=env)
+
+
+def fail_if_nonzero(args, proc):
+    if proc.returncode != 0:
+        raise GitError(f"git {' '.join(args)} 失敗：{proc.stderr.decode('utf-8', 'replace').strip()}")
+
+
+def git(repo, *args, env=None):
+    proc = run_git(repo, *args, env=env)
+    fail_if_nonzero(args, proc)
+    return proc.stdout.decode("utf-8", "replace")
+
+
+def load_module_without_bytecode_cache(name, path):
+    sys.dont_write_bytecode = True
+    loader = importlib.machinery.SourceFileLoader(name, path)
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
+    loader.exec_module(module)
+    return module
+
+
+MIGRATION_DIRS = {"migrations", "migration", "migrate"}
+
+
+def sensitive_classes(path):
+    low = path.lower()
+    if low.endswith((".md", ".txt")):
+        return set()
+    *dirs, name = low.split("/")
+    classes = set()
+    if MIGRATION_DIRS & set(dirs) or re.search(r"[._-]migration", name) or "/alembic/versions/" in "/" + low:
+        classes.add("migration")
+    if any(k in low for k in ("nginx", "sites-available", "sites-enabled")):
+        classes.add("nginx")
+    return classes
+
+
+def load_sensitive_classes():
+    return sensitive_classes
+
+
+def resolve(repo, ref, kind):
+    args = ("rev-parse", "--verify", "--quiet", f"{ref}^{{{kind}}}")
+    proc = run_git(repo, *args)
+    if proc.returncode == 1 and not proc.stderr:
+        raise RefMissing(f"ref 不存在：{ref}")
+    fail_if_nonzero(args, proc)
+    return proc.stdout.decode().strip()
+
+
+def is_tree(repo, ref):
+    proc = run_git(repo, "cat-file", "-t", ref)
+    return proc.returncode == 0 and proc.stdout.decode().strip() == "tree"
+
+
+@contextlib.contextmanager
+def diff_scope(repo, base, head, include_worktree):
+    base_is_tree = is_tree(repo, base)
+    if not include_worktree:
+        yield ([base, head] if base_is_tree else [f"{base}...{head}"]), None
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        env = {**os.environ, "GIT_INDEX_FILE": os.path.join(tmp, "index")}
+        fork_point = base if base_is_tree else git(repo, "merge-base", base, "HEAD").strip()
+        git(repo, "read-tree", fork_point, env=env)
+        git(repo, "add", "-A", env=env)
+        yield ["--cached", fork_point], env
+
+
+def read_diff(repo, scope_args, env):
+    base_cmd = ("diff", "--no-color", "--no-ext-diff", "--no-relative", *DIFF_PREFIXES)
+    names = git(repo, *base_cmd, "--no-renames", "--name-only", "-z", *scope_args, env=env)
+    return {
+        "paths": [p for p in names.split("\0") if p],
+        "stat": git(repo, *base_cmd, "--no-renames", "--stat", *scope_args, env=env).rstrip("\n"),
+        "content_patch": git(repo, *base_cmd, "--no-renames", *PATCH_OPTIONS, *scope_args, env=env),
+        "comment_patch": git(repo, *base_cmd, "-M", *PATCH_OPTIONS, *scope_args, env=env),
+    }
+
+
+def parse_added_lines(patch):
+    return [line for line in parse_changed_lines(patch) if line.added]
+
+
+def strip_diff_prefix(target, prefix):
+    target = target.rstrip("\t")
+    return target[len(prefix):] if target.startswith(prefix) else None
+
+
+def parse_changed_lines(patch):
+    changed = []
+    old_path = new_path = None
+    old_lineno = new_lineno = 0
+    in_hunk = False
+    for line in patch.split("\n"):
+        if line.startswith("diff --git "):
+            old_path = new_path = None
+            in_hunk = False
+        elif not in_hunk and line.startswith("--- "):
+            old_path = strip_diff_prefix(line[4:], "a/")
+        elif not in_hunk and line.startswith("+++ "):
+            new_path = strip_diff_prefix(line[4:], "b/")
+        elif hunk := HUNK_HEADER.match(line):
+            old_lineno, new_lineno = int(hunk.group(1)), int(hunk.group(2))
+            in_hunk = True
+        elif in_hunk and line[:1] in ("+", "-"):
+            added = line[0] == "+"
+            path = new_path if added else (new_path or old_path)
+            if path:
+                changed.append(ChangedLine(path, added, new_lineno if added else old_lineno,
+                                           line[1:].rstrip("\r")))
+            if added:
+                new_lineno += 1
+            else:
+                old_lineno += 1
+    return changed
+
+
+def capped(items, limit=MAX_SIGNALS_SHOWN):
+    return {"count": len(items), "items": items[:limit], "more": max(0, len(items) - limit)}
+
+
+def clip(text):
+    return text if len(text) <= MAX_SIGNAL_TEXT else text[:MAX_SIGNAL_TEXT - 1] + "…"
+
+
+def rules_for_test_file(path):
+    name = os.path.basename(path).lower()
+    return next((TEST_RULES[lang] for pattern, lang in TEST_FILE_LANGUAGES if fnmatch.fnmatchcase(name, pattern)),
+                None)
+
+
+def names_of_tests(rules, text):
+    return [m.group("name") for m in rules.test_name.finditer(text)]
+
+
+def find_test_weakening(changed):
+    tally = {}
+    removed_names = {}
+    added_names = set()
+    skips = []
+    for line in changed:
+        rules = rules_for_test_file(line.path)
+        if rules is None or is_comment(line.path, line.text):
+            continue
+        counts = tally.setdefault(line.path, [0, 0])
+        counts[1 if line.added else 0] += len(rules.assertion.findall(line.text))
+        if line.added:
+            added_names.update(names_of_tests(rules, line.text))
+            if rules.skip.search(line.text):
+                skips.append({"file": clip(line.path), "line": line.lineno, "text": clip(line.text.strip())})
+        else:
+            for name in names_of_tests(rules, line.text):
+                removed_names.setdefault((line.path, name), line.lineno)
+    dropped = [{"file": clip(path), "removed": removed, "added": added}
+               for path, (removed, added) in tally.items() if removed > added]
+    deleted_tests = [{"file": clip(path), "line": lineno, "name": clip(name)}
+                     for (path, name), lineno in removed_names.items() if name not in added_names]
+    return {"assertion_drops": capped(dropped), "deleted_tests": capped(deleted_tests),
+            "added_skips": capped(skips),
+            "assertion_total": {"removed": sum(c[0] for c in tally.values()),
+                                "added": sum(c[1] for c in tally.values())}}
+
+
+def outside_code_fences(lines):
+    in_fence = False
+    for line in lines:
+        if CODE_FENCE.match(line):
+            in_fence = not in_fence
+        elif not in_fence:
+            yield line
+
+
+def read_scope_lines(brief_path):
+    with open(brief_path, encoding="utf-8") as f:
+        lines = list(outside_code_fences(f.read().split("\n")))
+    start = next((i for i, line in enumerate(lines) if SCOPE_HEADING.match(line)), None)
+    if start is None:
+        return None
+    end = next((i for i in range(start + 1, len(lines)) if NEXT_HEADING.match(lines[i])), len(lines))
+    return lines[start + 1:end]
+
+
+def normalize_scope_token(token, repo):
+    token = token.strip()
+    if token.startswith("./"):
+        return token[2:]
+    if not os.path.isabs(token):
+        return token
+    resolved = posix_realpath(token)
+    prefix = repo + "/"
+    if not resolved.startswith(prefix):
+        return None
+    return resolved[len(prefix):] + ("/" if token.endswith("/") else "")
+
+
+def is_scope_path(token):
+    if token.startswith("-") or not PATH_TOKEN.match(token):
+        return False
+    return "/" in token or any(c in token for c in GLOB_CHARS) or extension(token) in SCOPE_FILE_EXT
+
+
+def scope_patterns(lines, repo):
+    found = []
+    for line in lines:
+        if any(marker in line for marker in READ_ONLY_MARKERS):
+            continue
+        for code in INLINE_CODE.findall(line):
+            token = normalize_scope_token(code, repo)
+            if token and is_scope_path(token) and token not in found:
+                found.append(token)
+    return found
+
+
+def is_basename_glob(pattern):
+    return "/" not in pattern and any(c in pattern for c in GLOB_CHARS)
+
+
+def scope_matches(pattern, path):
+    if pattern.endswith("/"):
+        return path.startswith(pattern)
+    if any(c in pattern for c in GLOB_CHARS):
+        return fnmatch.fnmatchcase(path, pattern) or \
+            ("/" not in pattern and fnmatch.fnmatchcase(os.path.basename(path), pattern))
+    return path == pattern or path.startswith(pattern + "/") or \
+        ("/" not in pattern and os.path.basename(path) == pattern)
+
+
+def check_scope(brief_path, paths, repo):
+    lines = read_scope_lines(brief_path)
+    patterns = scope_patterns(lines, repo) if lines is not None else []
+    message = None
+    if lines is None:
+        message = "找不到範圍節（沒有以 `## 範圍` 開頭的標題），未做對照"
+    elif not patterns:
+        message = "範圍節沒有路徑形式的 inline code 項，未做對照"
+    outside = [p for p in paths if patterns and not any(scope_matches(pat, p) for pat in patterns)]
+    unused = [pat for pat in patterns
+              if not is_basename_glob(pat) and not any(scope_matches(pat, p) for p in paths)]
+    return {"source": clip(brief_path), "message": message,
+            "patterns": capped([clip(p) for p in patterns]),
+            "out_of_scope": capped([clip(p) for p in outside if not is_test_path(p)]),
+            "out_of_scope_tests": capped([clip(p) for p in outside if is_test_path(p)]),
+            "unused_items": capped([clip(p) for p in unused])}
+
+
+def extension(path):
+    return os.path.splitext(path)[1].lower()
+
+
+def classify_surface(paths):
+    exts = {extension(p) for p in paths}
+    frontend = bool(exts & FRONTEND_EXT)
+    backend = bool(exts & BACKEND_EXT)
+    if frontend and backend:
+        return "前後端"
+    if frontend:
+        return "前端"
+    if backend:
+        return "後端"
+    return "無程式碼"
+
+
+def path_has_keyword(path, keywords):
+    low = path.lower()
+    return any(k in low for k in keywords)
+
+
+def is_env_file(path):
+    name = os.path.basename(path)
+    return name == ".env" or name.startswith(".env.")
+
+
+def is_prod_config(path):
+    *dirs, name = path.lower().split("/")
+    return PROD_CONFIG_DIR in dirs and "prod" in name and extension(path) in PROD_CONFIG_EXT
+
+
+def is_global_config(path):
+    name = os.path.basename(path).lower()
+    return path.startswith(GLOBAL_CONFIG_DIR_PREFIX) or is_env_file(path) or is_prod_config(path) or \
+        any(fnmatch.fnmatchcase(name, pattern) for pattern in GLOBAL_CONFIG_NAMES)
+
+
+def is_auth_path(path):
+    return path_has_keyword(path, AUTH_PATH_KEYWORDS) or is_env_file(path) or extension(path) in AUTH_KEY_EXT
+
+
+def is_db_path(path):
+    return extension(path) == ".sql" or (DB_PATH_KEYWORD in path.lower() and extension(path) not in DOC_EXT)
+
+
+def is_test_path(path):
+    low = "/" + path.lower()
+    name = os.path.basename(low)
+    return any(m in low for m in TEST_DIR_MARKERS) or \
+        any(fnmatch.fnmatchcase(name, pattern) for pattern in TEST_NAME_PATTERNS)
+
+
+def has_credential_content(path, text):
+    if is_test_path(path):
+        return False
+    if extension(path) in MARKUP_EXT:
+        return bool(CREDENTIAL_SHAPE.search(text))
+    return any(k in text.lower() for k in AUTH_CONTENT_KEYWORDS)
+
+
+def add_hit(hits, category, path, lineno=None):
+    lines = hits.setdefault(category, {}).setdefault(path, [])
+    if lineno is not None and lineno not in lines:
+        lines.append(lineno)
+
+
+def find_categories(paths, content_added, sensitive_classes):
+    hits = {}
+    for path in paths:
+        for category in sorted(sensitive_classes(path)):
+            add_hit(hits, category, path)
+        if is_db_path(path):
+            add_hit(hits, "DB schema", path)
+        if path_has_keyword(path, PAYMENT_PATH_KEYWORDS):
+            add_hit(hits, "金流", path)
+        if is_auth_path(path):
+            add_hit(hits, "認證", path)
+        if is_global_config(path):
+            add_hit(hits, "全域配置", path)
+    for line in content_added:
+        if has_credential_content(line.path, line.text):
+            add_hit(hits, "認證", line.path, line.lineno)
+    return {
+        category: [{"file": path, "lines": sorted(lines)} for path, lines in hits[category].items()]
+        for category in CATEGORY_ORDER if category in hits
+    }
+
+
+def pick_reviewers(categories):
+    reviewers = ["code-reviewer"]
+    if "金流" in categories or "認證" in categories:
+        reviewers.append("security-reviewer")
+    if "migration" in categories or "DB schema" in categories:
+        reviewers.append("db-reviewer")
+    if "nginx" in categories:
+        reviewers.append("code-reviewer 加 nginx 檢查項")
+    return reviewers
+
+
+def lane_floor(categories):
+    hit = [c for c in LANE_FLOOR_CATEGORIES if c in categories]
+    return f"/dispatch（硬排除：{'、'.join(hit)}）" if hit else "無"
+
+
+def bruno_sync(repo, paths):
+    if not os.path.isdir(os.path.join(repo, "bruno")):
+        return "無 bruno/"
+    return "需要" if any(path_has_keyword(p, BRUNO_PATH_KEYWORDS) for p in paths) else "不需要"
+
+
+def is_comment(path, text):
+    stripped = text.lstrip()
+    ext = extension(path)
+    if stripped.startswith(("//", "/*")):
+        return True
+    if ext in HASH_COMMENT_EXT:
+        return stripped.startswith("#") and not stripped.startswith("#!")
+    if ext in HTML_COMMENT_EXT:
+        return stripped.startswith("<!--")
+    return ext == ".sql" and stripped.startswith("--")
+
+
+def find_new_comments(added):
+    found = [{"file": line.path, "line": line.lineno, "text": line.text.lstrip()}
+             for line in added
+             if extension(line.path) in COMMENT_SCAN_EXT and is_comment(line.path, line.text)]
+    return capped(found, MAX_COMMENTS_SHOWN)
+
+
+def posix_realpath(path):
+    return os.path.realpath(path).replace(os.sep, "/")
+
+
+def toplevel(repo_arg):
+    return posix_realpath(git(repo_arg, "rev-parse", "--show-toplevel").strip())
+
+
+def analyze(repo, base, head, include_worktree, scope_from=None):
+    if not is_tree(repo, base):
+        resolve(repo, base, "commit")
+    if not include_worktree:
+        resolve(repo, head, "commit")
+    sensitive_classes = load_sensitive_classes()
+    with diff_scope(repo, base, head, include_worktree) as (scope_args, env):
+        diff = read_diff(repo, scope_args, env)
+    paths = diff["paths"]
+    categories = find_categories(paths, parse_added_lines(diff["content_patch"]), sensitive_classes)
+    return {
+        "surface": classify_surface(paths),
+        "categories": categories,
+        "reviewers": pick_reviewers(categories),
+        "reviewer_floor_note": REVIEWER_FLOOR_NOTE,
+        "lane_floor": lane_floor(categories),
+        "bruno_sync": bruno_sync(repo, paths),
+        "stat": diff["stat"],
+        "new_comments": find_new_comments(parse_added_lines(diff["comment_patch"])),
+        "test_weakening": find_test_weakening(parse_changed_lines(diff["content_patch"])),
+        "scope_check": check_scope(scope_from, paths, repo) if scope_from else None,
+    }
+
+
+def render_categories(categories):
+    if not categories:
+        return ["無"]
+    rows = []
+    for category, entries in categories.items():
+        rows.append(f"{category}：")
+        for entry in entries:
+            suffix = ":" + ",".join(str(n) for n in entry["lines"]) if entry["lines"] else ""
+            rows.append(f"  - {entry['file']}{suffix}")
+    return rows
+
+
+def render_comments(comments):
+    rows = [f"共 {comments['count']} 行"]
+    rows += [f"{c['file']}:{c['line']} {c['text']}" for c in comments["items"]]
+    if comments["more"]:
+        rows.append(f"另有 {comments['more']} 筆")
+    return rows
+
+
+def render_capped(title, block, fmt):
+    if not block["count"]:
+        return []
+    rows = [title] + [f"  - {fmt(item)}" for item in block["items"]]
+    if block["more"]:
+        rows.append(f"  另有 {block['more']} 筆")
+    return rows
+
+
+def render_test_weakening(weakening):
+    rows = render_capped("斷言減少（-刪除/+新增）：", weakening["assertion_drops"],
+                         lambda i: f"{i['file']} -{i['removed']}/+{i['added']}")
+    rows += render_capped("刪除且未重現的測試（行號為舊檔）：", weakening["deleted_tests"],
+                          lambda i: f"{i['file']}:{i['line']} {i['name']}")
+    rows += render_capped("新增 skip：", weakening["added_skips"],
+                          lambda i: f"{i['file']}:{i['line']} {i['text']}")
+    if not rows:
+        return ["無"]
+    total = weakening["assertion_total"]
+    return rows + [f"所有測試檔合計 -{total['removed']}/+{total['added']}"]
+
+
+def render_scope_check(scope):
+    rows = [f"來源：{scope['source']}（範圍項 {scope['patterns']['count']} 個）"]
+    if scope["message"]:
+        return rows + [scope["message"]]
+    rows += render_capped("越界檔（diff 有、範圍沒列）：", scope["out_of_scope"], str) or ["越界檔：無"]
+    rows += render_capped("未動的範圍項（範圍列了、diff 沒有）：", scope["unused_items"], str) \
+        or ["未動的範圍項：無"]
+    rows += render_capped("越界測試檔（提示，不計越界）：", scope["out_of_scope_tests"], str)
+    return rows
+
+
+def render_text(result):
+    sections = [
+        ("改動面", [result["surface"]]),
+        ("命中類別", render_categories(result["categories"])),
+        ("reviewer", result["reviewers"] + [result["reviewer_floor_note"]]),
+        ("lane 下限", [result["lane_floor"]]),
+        ("bruno-sync", [result["bruno_sync"]]),
+        ("stat", [result["stat"] or "（無改動）"]),
+        ("新增註解行", render_comments(result["new_comments"])),
+        ("測試弱化訊號", render_test_weakening(result["test_weakening"])),
+    ]
+    if result["scope_check"]:
+        sections.append(("範圍對照", render_scope_check(result["scope_check"])))
+    return "\n".join(f"## {title}\n" + "\n".join(rows) + "\n" for title, rows in sections)
+
+
+def record_path(repo):
+    state_dir = os.path.expanduser(os.environ.get("DIFF_SURFACE_STATE") or DEFAULT_STATE_DIR)
+    return os.path.join(state_dir, hashlib.sha1(repo.encode("utf-8")).hexdigest()[:12] + ".json").replace(os.sep, "/")
+
+
+def head_hash_or_none(repo, ref):
+    try:
+        return resolve(repo, ref, "commit")
+    except RefMissing:
+        return None
+
+
+def count_only(node):
+    if isinstance(node, dict):
+        if "items" in node:
+            return {**node, "items": [], "more": node["count"]}
+        return {key: count_only(value) for key, value in node.items()}
+    return node
+
+
+def serialize_record(record):
+    text = json.dumps(record, ensure_ascii=False, indent=2)
+    if len(text) > RECORD_MAX_CHARS:
+        slim = {**record, "test_weakening": count_only(record["test_weakening"]),
+                "scope_check": count_only(record["scope_check"])}
+        text = json.dumps(slim, ensure_ascii=False, indent=2)
+    if len(text) > RECORD_MAX_CHARS:
+        raise ValueError(f"紀錄超過 {RECORD_MAX_CHARS} 字，reviewer_gate 會拒收")
+    return text
+
+
+def write_record(repo, base, head, include_worktree, result):
+    path = record_path(repo)
+    state_dir = os.path.dirname(path)
+    record = {
+        "repo": repo,
+        "base": base,
+        "head": head_hash_or_none(repo, "HEAD" if include_worktree else head),
+        "checkout_head": head_hash_or_none(repo, "HEAD"),
+        "worktree": include_worktree,
+        "reviewers": result["reviewers"],
+        "lane_floor": result["lane_floor"],
+        "categories": list(result["categories"].keys()),
+        "test_weakening": result["test_weakening"],
+        "scope_check": result["scope_check"],
+        "time": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+    }
+    text = serialize_record(record)
+    os.makedirs(state_dir, mode=0o700, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=state_dir, prefix=".record-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp_path, path)
+    except Exception:
+        os.unlink(tmp_path)
+        raise
+    return path
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(prog="diff-surface", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--repo", required=True)
+    parser.add_argument("--base", required=True)
+    parser.add_argument("--head")
+    parser.add_argument("--include-worktree", action="store_true")
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--record", action="store_true")
+    parser.add_argument("--scope-from", metavar="BRIEF")
+    return parser
+
+
+def main():
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8")
+    parser = build_parser()
+    args = parser.parse_args()
+    if args.include_worktree and args.head is not None:
+        parser.error("--include-worktree 與 --head 不能併用")
+    head = args.head or "HEAD"
+    try:
+        repo = toplevel(args.repo)
+        result = analyze(repo, args.base, head, args.include_worktree, args.scope_from)
+        recorded = write_record(repo, args.base, head, args.include_worktree, result) \
+            if args.record else None
+    except Exception as e:
+        print(f"diff-surface 失敗：{type(e).__name__}: {e}", file=sys.stderr)
+        return 2
+    print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else render_text(result))
+    if recorded:
+        print(f"RECORDED {recorded}", file=sys.stderr if args.json else sys.stdout)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -11,8 +11,8 @@
 > - **Push**：PC 的 `bash_guard` 對所有 `git push` 都回 ask，Mike 沒有明確說「推」就不跑。/push 的 `push-plan`、`gate-evidence` 在 PC 沒移植，改成：
 >   - 盤點：`git log --oneline <remote>/<分支>..<分支>`
 >   - push 後：`git ls-remote` 比對 hash
-> - **未移植的 bin**：`diff-surface`、`verify-run`、`push-plan`、`gate-evidence`、`trust-dir`、`worker-env`、`delegate-log`、`rules-ttl`、`harness-eval`、`install-guards`、`usage-diag`。共用 skill 叫到它們的步驟在 PC 跳過，並在 wip.md 記一行：
->   - /review-chain：reviewer 觸發改由大腦看 `git diff --stat` 依觸發表手判，回報寫明。
+> - **diff-surface 已移植**：`~/.claude/bin/diff-surface`（PC 版，用法同 /review-chain；在 Git Bash 執行）。PC 沒有 reviewer_gate，`--record` 寫出的紀錄沒有守衛會讀，照跑即可。
+> - **未移植的 bin**：`verify-run`、`push-plan`、`gate-evidence`、`trust-dir`、`worker-env`、`delegate-log`、`rules-ttl`、`harness-eval`、`install-guards`、`usage-diag`。共用 skill 叫到它們的步驟在 PC 跳過，並在 wip.md 記一行：
 >   - verify-run：改照改動面矩陣親跑。
 >   - worker-env：brief 的 PATH 句改手寫。
 >   - trust-dir：T3 啟動的 session 不需要。

@@ -46,6 +46,7 @@ python -m venv $C/pdf-env && $C/pdf-env/Scripts/python -m pip install pymupdf4ll
 python ~/.claude/hooks/test_bash_guard.py      # ALL PASS
 bash ~/.claude/bin/lint-rules                  # PASS
 bash ~/.claude/bin/tests/test_mutate_batch.sh  # 0 FAIL（i2 一項 SKIP）
+bash ~/.claude/bin/tests/test_diff_surface.sh  # FAIL: 0
 ```
 
 ### 選配：CC 以管理員執行（離座可操作，2026-10-12 Mike 裁示 UAC 方案 A）
@@ -84,11 +85,13 @@ schtasks /run /tn WezTerm-Admin   # 同一個管理員 PowerShell 裡跑，立�
 | `bin/lint-rules` | memory 索引掃描所有 `projects/*/memory`；`python`；跳過 `skills/synced` | T3 依專案目錄開 session，每個專案各有一份 memory；`skills/synced` 是內建 skills 同步快取，不是 skill |
 | `bin/mutate` | 偵測 GNU sed（`sed -i` 不帶 `''`）；`python` | Git Bash 是 GNU sed |
 | `bin/mutate-batch.py` | 找 Git Bash（排除 WSL stub，找不到明確報錯）；Windows 用 `taskkill /T /F` 收行程樹；GNU sed 偵測；清單檔內 `/c/...` 路徑經 `cygpath` 轉換；cygpath／sed 不在 PATH 時不崩 | WSL stub、無 `killpg`、MSYS 路徑、從 PowerShell 呼叫 |
+| `bin/diff-surface` | shebang 用 `python`；migration／nginx 判定（`sensitive_classes`）內嵌，不載入 gate-evidence；stdout／stderr 強制 UTF-8；toplevel 與紀錄路徑一律用 `/` | PC 沒移植 gate-evidence；cp950；Windows 的 realpath 與 os.path.join 會產生 `\`，跟 git 給的路徑對不上 |
+| `bin/tests/test_diff_surface.sh` | `python3` 改 `python -X utf8`；暫存路徑經 `cygpath -m`；替身 gate-evidence 案改成驗內嵌判定；權限位元兩案與最壞情況紀錄大小段 SKIP | Store stub 與 `-I` 忽略 PYTHONUTF8；NTFS 沒有 POSIX 權限；最壞情況 fixture 超過 MAX_PATH，PC 也沒有 reviewer_gate |
 | `bin/tests/` | i2 的 exit 斷言在 Windows SKIP；dogfood 清單移除 3 條 POSIX 訊號變異、M-shell-not-bash 改守 WSL stub | MSYS 送不了 SIGINT 給原生行程。已知缺口：`_kill_group` 的 taskkill 分支無測試守 |
 | `wezterm.lua` | 新增（選配） | 主環境改 T3 Code 後只給 claude CLI 用；配色與字型對齊 Mac 舊的 Ghostty 設定（Mac 已拿掉 cmux） |
 | `CLAUDE.pc-header.md` | 覆寫共用規則在 PC 不成立的部分：沒有 `!` 模式、守衛只有簡版（沒有問卷核准、install-guards）、未移植的 bin 怎麼替代、`~/.claude` 不是 git checkout | 共用檔不改，PC 差異集中在這一份 |
 
-沒帶的 Mac 工具：`phase`、`ccbar`、`trust-dir`、`usage-diag`、`diff-surface`、`verify-run`、`push-plan`、`gate-evidence`、`worker-env`、`delegate-log`、`rules-ttl`、`harness-eval`、`install-guards`、`bin/checks/`；hooks 部分是 remote_access_guard、reviewer_gate、write_checks、branch_policy 等 managed 守衛，以及 claude-pet、graft hooks、`tmux.conf`。共用 skill 叫到這些工具時，替代做法寫在 `CLAUDE.pc-header.md`。
+沒帶的 Mac 工具：`phase`、`ccbar`、`trust-dir`、`usage-diag`、`verify-run`、`push-plan`、`gate-evidence`、`worker-env`、`delegate-log`、`rules-ttl`、`harness-eval`、`install-guards`、`bin/checks/`；hooks 部分是 remote_access_guard、reviewer_gate、write_checks、branch_policy 等 managed 守衛，以及 claude-pet、graft hooks、`tmux.conf`。共用 skill 叫到這些工具時，替代做法寫在 `CLAUDE.pc-header.md`。
 
 PC 本機曾有一套沒進 repo 的 wmux 整合：`settings.json` 的 wmux-hook 與 `hooks/wmux_autoname.py`。改用 T3 後已經用不到，照安裝段重新部署時會被覆蓋掉，舊版可以從 `settings.json.bak-*` 找回。
 

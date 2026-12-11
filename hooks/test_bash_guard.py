@@ -26,7 +26,7 @@ LIMIT = 8192
 RESCUE = "! git -C ~/.claude revert <hash>"
 MASTER_SWITCH = ('/usr/bin/sudo /bin/rm "/Library/Application Support/ClaudeCode/managed-settings.d/50-mike-guards.json"; '
                  '/usr/bin/sudo -k')
-ROOT_RESCUE_MARKERS = (MASTER_SWITCH, "請 Mike 在終端機（Terminal.app）", "重開 session",
+ROOT_RESCUE_MARKERS = (MASTER_SWITCH, "請 Mike 在終端機（Terminal.app）", "重開 session", "修好後立刻重新部署",
                        "/Library/Developer/CommandLineTools/usr/bin/python3 -I -S -B ~/.claude/bin/install-guards rollback")
 CLAUDE_HOME = os.path.expanduser("~") + "/.claude"
 H = CLAUDE_HOME

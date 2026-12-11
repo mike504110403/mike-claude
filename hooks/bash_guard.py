@@ -228,7 +228,8 @@ except Exception as import_error:
                                     "~/.claude/bin/install-guards rollback`，請 Mike 在終端機（Terminal.app）"
                                     "貼上它印出的指令；hook 全擋時 Mike 在終端機貼總開關 `/usr/bin/sudo /bin/rm "
                                     "\"/Library/Application Support/ClaudeCode/managed-settings.d/50-mike-guards.json\"; "
-                                    "/usr/bin/sudo -k`，刪除後仍被擋就重開 session"}}))
+                                    "/usr/bin/sudo -k`，刪除後仍被擋就重開 session；總開關移除後完全沒有守衛，"
+                                    "修好後立刻重新部署"}}))
     sys.exit(0)
 
 SP = r"(?:\s|\\\n)+"

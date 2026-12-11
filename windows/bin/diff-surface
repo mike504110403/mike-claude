@@ -55,11 +55,10 @@ import contextlib
 import datetime
 import fnmatch
 import hashlib
-import importlib.machinery
-import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -170,14 +169,6 @@ def git(repo, *args, env=None):
     return proc.stdout.decode("utf-8", "replace")
 
 
-def load_module_without_bytecode_cache(name, path):
-    sys.dont_write_bytecode = True
-    loader = importlib.machinery.SourceFileLoader(name, path)
-    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
-    loader.exec_module(module)
-    return module
-
-
 MIGRATION_DIRS = {"migrations", "migration", "migrate"}
 
 
@@ -192,10 +183,6 @@ def sensitive_classes(path):
     if any(k in low for k in ("nginx", "sites-available", "sites-enabled")):
         classes.add("nginx")
     return classes
-
-
-def load_sensitive_classes():
-    return sensitive_classes
 
 
 def resolve(repo, ref, kind):
@@ -344,6 +331,10 @@ def normalize_scope_token(token, repo):
     token = token.strip()
     if token.startswith("./"):
         return token[2:]
+    if token.startswith("/") and shutil.which("cygpath"):
+        proc = subprocess.run(["cygpath", "-m", token], capture_output=True, text=True)
+        if proc.returncode == 0 and proc.stdout.strip():
+            token = proc.stdout.strip() + ("/" if token.endswith("/") and not proc.stdout.strip().endswith("/") else "")
     if not os.path.isabs(token):
         return token
     resolved = posix_realpath(token)
@@ -546,7 +537,6 @@ def analyze(repo, base, head, include_worktree, scope_from=None):
         resolve(repo, base, "commit")
     if not include_worktree:
         resolve(repo, head, "commit")
-    sensitive_classes = load_sensitive_classes()
     with diff_scope(repo, base, head, include_worktree) as (scope_args, env):
         diff = read_diff(repo, scope_args, env)
     paths = diff["paths"]

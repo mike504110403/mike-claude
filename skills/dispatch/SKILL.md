@@ -58,7 +58,7 @@ description: 派工 lane：超出 /direct（多線意圖、需派工、跨 repo�
 
 - 每個子任務用 /brief 八欄模板寫自足 brief；seam 沒議定不派工。
 - **拆分粒度**：盡可能拆細——一個工人一個單一意圖的小切片（一個 seam），壓低每個 agent 的 context、讓它只看得到自己的事。細拆的下限是**切工硬規則：共用元件／檔案與其全部消費者必須劃給同一個工人**（拆開會讓 reviewer 只見半成品、報幻影問題）；做不到同工人時，reviewer 的 prompt 必須明寫「另一半在別的 worktree，以下項目不要報」。
-- **brief 寫完直接派工**：前提是邊界卡已給 Mike 點頭；BRAIN-CHECKLIST 自檢照做、事實斷言照舊動筆前開檔驗。**只有 brief 涉及金流、認證授權、DB migration、守衛（`hooks/`／`bin/` 的 gate 類程式與其規則）時**，才在派 implementer 的**同一則訊息**並行派 brief-reviewer（影子，in-process subagent，報告＝最終回覆）審同一份 brief——影子報 **BLOCKER** → 立即 TaskStop 該工人、修 brief 重派；MAJOR/minor → 攢到該工人 /verify 驗收時一併處理，不中斷工人。其餘 brief 不派影子。**只在該 brief 第一次派工時並行派；修正輪（brief 依 review 打回補第 N 輪）不再派影子，靠 review chain 把關**。影子屬「不必逐個親驗」類（上限 8），不佔實作工人名額。
+- **brief 寫完直接派工**：前提是邊界卡已給 Mike 點頭；BRAIN-CHECKLIST 自檢照做、事實斷言照舊動筆前開檔驗。**只有 brief 涉及金流、認證授權、DB migration、守衛（`hooks/`／`bin/` 的 gate 類程式與其規則）時**，才在派 implementer 的**同一則訊息**並行派 brief-reviewer（影子，in-process subagent，報告＝最終回覆）審同一份 brief——影子報 **BLOCKER** → 立即 TaskStop 該工人、修 brief 重派；MAJOR/minor → 攢到該工人 /verify 驗收時一併處理，不中斷工人；必須在工人 commit 前落實的，追加到 brief 檔尾「## 補充」節（implementer 每次 commit 前會重讀）。其餘 brief 不派影子。**只在該 brief 第一次派工時並行派；修正輪（brief 依 review 打回補第 N 輪）不再派影子，靠 review chain 把關**。影子屬「不必逐個親驗」類（上限 8），不佔實作工人名額。
 - **派工前環境前提親驗**：brief 工作環境欄引用的環境事實（DB／容器／服務位址）派工當下驗一次——環境狀態要驗不要記；前提已失效就先修環境或改 brief，別讓工人自行起 infra。
 - 分支與 worktree 一律走 /feature-flow（先 /sync-dev）。
 - `run_in_background: true` 平行派工；**派工形式（預設 in-process subagent）**、命名、單波上限、模型選配依本 skill「派工紀律」節與全域「模型選配」。

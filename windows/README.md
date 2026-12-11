@@ -30,7 +30,7 @@ cp $R/windows/settings.json $R/windows/statusline.sh $R/windows/statusline-dispa
 cp -R $R/windows/hooks $R/windows/bin $R/windows/statuslines $C/
 # 共用 skill 改名或封存後，~/.claude/skills 會留下舊目錄；只搬已退役的那幾個到備份夾，不刪、也不碰其他 skill
 B=$C/skills-retired-$(date +%Y%m%d%H%M%S)
-for s in quick solo feature mega bug ship $(ls $R/skills-archive); do [ -d $C/skills/$s ] && mkdir -p $B && mv $C/skills/$s $B/; done
+for s in quick solo feature mega bug ship $(ls $R/skills-archive); do [ -d $R/skills/$s ] && continue; [ -d $C/skills/$s ] && mkdir -p $B && mv $C/skills/$s $B/; done
 # 選配：要用 claude CLI 時才放 WezTerm 設定
 # cp $R/windows/wezterm.lua ~/.wezterm.lua
 python -m venv $C/pdf-env && $C/pdf-env/Scripts/python -m pip install pymupdf4llm
@@ -46,7 +46,7 @@ python -m venv $C/pdf-env && $C/pdf-env/Scripts/python -m pip install pymupdf4ll
 python ~/.claude/hooks/test_bash_guard.py      # ALL PASS
 bash ~/.claude/bin/lint-rules                  # PASS
 bash ~/.claude/bin/tests/test_mutate_batch.sh  # 0 FAIL（i2 一項 SKIP）
-bash ~/.claude/bin/tests/test_diff_surface.sh  # FAIL: 0
+bash ~/.claude/bin/tests/test_diff_surface.sh  # FAIL: 0（在 repo 跑 SKIP 3；部署後 SKIP 4，多的是 gate-evidence 對拍）
 ```
 
 ### 選配：CC 以管理員執行（離座可操作，2026-10-12 Mike 裁示 UAC 方案 A）
@@ -74,7 +74,7 @@ schtasks /run /tn WezTerm-Admin   # 同一個管理員 PowerShell 裡跑，立�
 | `settings.json` | hook 指令用 `python` + 絕對路徑；bash_guard matcher 加 `PowerShell`；statusline 用 Git Bash 完整路徑；`env.PYTHONUTF8=1` | `python3` 在 Windows 是 Store stub；`bash` 會打到 `System32\bash.exe`（WSL stub）；Python 預設 cp950 |
 | `settings.json` | model `opus[1m]` | Mike 2026-10-11 裁示（見 `CLAUDE.pc-header.md`） |
 | `settings.json` | 拿掉 claude-pet、cmux、graft hook；拿掉 gitkraken／swift-lsp／gopls-lsp plugin 與 marketplace；allow 拿掉未移植工具（`phase`、`trust-dir`、graft 4 條）；`python3` allow 改 `python`；拿掉空的 `footerLinksRegexes` | 工具或路徑在 PC 不存在 |
-| `settings.json` | 保留 `autoUpdatesChannel: "latest"` | PC 原本 settings.json 就有，移植時沿用 |
+| `settings.json` | 保留 `autoUpdatesChannel: "latest"`、`enabledPlugins`（telegram 關閉）、`switchModelsOnFlag: false` | PC 本機原本就有，收進 repo 才不會在重新部署時被洗掉 |
 | `hooks/bash_guard.py` | 加 `Remove-Item -Recurse -Force`（含縮寫）、`rd/del /s /q`（含 `/s/q` 連寫、引號包住）硬擋；`-Recurse`、`gci -Recurse \| Remove-Item`／`ForEach-Object { Remove-Item }` 詢問；Windows 的詢問排在所有 deny 之後；rm 旗標不分大小寫、認長旗標與縮寫（`-fR`、`--recursive --force`）；`SYSTEM_ADMIN` 系統權限動作詢問（安裝軟體與安裝檔、HKLM／HKCR／HKU、系統 PATH、服務、帳號、防火牆、根憑證、系統目錄寫入、排程工作、防護與開機設定）；改 `~/.claude` settings.json／hooks 詢問 | PowerShell 工具也要守；詢問不能蓋掉 stash／clean／npx 的硬擋；CC 以管理員執行時 UAC 不把關（Mac 版 rm 漏擋未修，見 ledger） |
 | `hooks/file_guard.py` | migrations 路徑也認 `\`；系統目錄（`C:\Windows`、`Program Files`、`ProgramData`）與 `~/.claude` settings.json／hooks 詢問 | Windows 路徑；CC 以管理員執行時 hosts 等系統檔無 UAC 把關 |
 | `hooks/format_on_save.py` | 用 `shutil.which` 完整路徑叫 formatter | prettier／npx 是 `.cmd` shim，裸名稱叫不起來且錯誤被吞 |
@@ -93,6 +93,6 @@ schtasks /run /tn WezTerm-Admin   # 同一個管理員 PowerShell 裡跑，立�
 
 沒帶的 Mac 工具：`phase`、`ccbar`、`trust-dir`、`usage-diag`、`verify-run`、`push-plan`、`gate-evidence`、`worker-env`、`delegate-log`、`rules-ttl`、`harness-eval`、`install-guards`、`bin/checks/`；hooks 部分是 remote_access_guard、reviewer_gate、write_checks、branch_policy 等 managed 守衛，以及 claude-pet、graft hooks、`tmux.conf`。共用 skill 叫到這些工具時，替代做法寫在 `CLAUDE.pc-header.md`。
 
-PC 本機曾有一套沒進 repo 的 wmux 整合：`settings.json` 的 wmux-hook 與 `hooks/wmux_autoname.py`。改用 T3 後已經用不到，照安裝段重新部署時會被覆蓋掉，舊版可以從 `settings.json.bak-*` 找回。
+PC 本機曾有一套沒進 repo 的 wmux 整合：`settings.json` 的 wmux-hook 與 `hooks/wmux_autoname.py`。改用 T3 後已經用不到。照安裝段重新部署時，只有 settings.json 的 hook 接線會被覆蓋（舊版可以從 `settings.json.bak-*` 找回）；`cp -R` 不清舊檔，所以 `hooks/wmux_autoname.py`、`bin/apply-wmux-cmux-prefs.ps1`、舊部署的 `bin/phase` 會殘留但沒人呼叫，要清可以手動搬走。
 
 `.gitattributes` 讓本目錄一律 LF——Git for Windows 預設 `core.autocrlf=true`，CRLF 會讓 shebang 失效。

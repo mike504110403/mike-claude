@@ -13,6 +13,8 @@ trap 'rm -rf "$TMP"' EXIT
 TMP="$(cygpath -m "$TMP")"
 
 ok() { PASS_COUNT=$((PASS_COUNT + 1)); echo "[PASS] $1"; }
+SKIP_COUNT=0
+skip() { SKIP_COUNT=$((SKIP_COUNT + 1)); echo "[SKIP] $1（$2）"; }
 bad() { FAIL_COUNT=$((FAIL_COUNT + 1)); echo "[FAIL] $1"; }
 
 assert_eq() {
@@ -554,10 +556,8 @@ assert_eq "紀錄檔內容是合法紀錄" "base" "$(json_field "$(rec_file "$RE
 assert_eq "state 目錄只留紀錄檔（無殘留暫存檔）" 1 "$(ls -A "$STATE" | wc -l | tr -d ' ')"
 new_repo; fresh_state; put svc/a.go 'package a'; commit_all
 run --record
-# PC：NTFS 沒有 POSIX 權限位元，不驗「新建 state 目錄權限 700」
-# assert_eq "新建 state 目錄權限 700" "0o700" "$(python -X utf8 -I -c 'import os,sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "$STATE")"
-# PC：NTFS 沒有 POSIX 權限位元，不驗「紀錄檔權限 600」
-# assert_eq "紀錄檔權限 600" "0o600" "$(python -X utf8 -I -c 'import os,sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "$(rec_file "$REPO")")"
+skip "新建 state 目錄權限 700" "NTFS 沒有 POSIX 權限位元"
+skip "紀錄檔權限 600" "NTFS 沒有 POSIX 權限位元"
 fresh_state
 REPO="$TMP/unborn$CASE_N"; mkdir -p "$REPO"
 (cd "$REPO" && git init -q) >/dev/null 2>&1
@@ -827,7 +827,8 @@ put web/a.spec.ts "const x = 1"; commit_all; run
 assert_contains "JS：獨立的 test( 仍被抓到" "$(section 測試弱化訊號)" "web/a.spec.ts:2 real"
 assert_not_contains "JS：obj.it( 不當成測試名" "$(section 測試弱化訊號)" "hidden"
 
-echo "--- 紀錄大小最壞情況：PC SKIP（fixture 路徑超過 MAX_PATH，且 PC 沒有 reviewer_gate；上限邏輯由下方 DS_MODULE 案例守）---"
+echo "--- 紀錄大小 ---"
+skip "最壞情況紀錄大小與 reviewer_gate 收下（7 項）" "fixture 路徑超過 MAX_PATH，PC 也沒有 reviewer_gate；上限邏輯由下方 DS_MODULE 兩案守"
 if false; then
 echo "--- 紀錄大小：最壞情況仍被 reviewer_gate 收下 ---"
 HOOK_GATE="$(cd "$(dirname "$0")/../.." && pwd)/hooks/reviewer_gate.py"
@@ -873,6 +874,7 @@ assert_eq "最壞情況計數是全量（刪除的測試 90 個）" 90 "$(json_f
 assert_eq "最壞情況字串欄位被截斷（≤120 字）" 1 "$(json_field "$REC" 'int(all(len(i["name"]) <= 120 and len(i["file"]) <= 120 for i in d["test_weakening"]["deleted_tests"]["items"]))')"
 assert_eq "scope_check.patterns 也有上限" 20 "$(json_field "$REC" 'len(d["scope_check"]["patterns"]["items"])')"
 
+fi
 DS_MODULE='
 import importlib.machinery, importlib.util, sys
 sys.dont_write_bytecode = True
@@ -895,6 +897,22 @@ try:
 except ValueError:
     print("raised")' "$DIFF_SURFACE")"
 
+echo "--- PC 內嵌 sensitive_classes 與 bin/gate-evidence 對拍 ---"
+GE="$(git -C "$(dirname "$DIFF_SURFACE")" rev-parse --show-toplevel 2>/dev/null)/bin/gate-evidence"
+if [ -f "$GE" ]; then
+  assert_eq "內嵌 sensitive_classes 與 gate-evidence 同一判準" "same" "$(python -X utf8 -I -B -c "$DS_MODULE"'
+import importlib.machinery, importlib.util
+gl = importlib.machinery.SourceFileLoader("ge", sys.argv[2])
+ge = importlib.util.module_from_spec(importlib.util.spec_from_loader("ge", gl))
+gl.exec_module(ge)
+corpus = ["db/migrations/001.sql", "db/migrate/001_x.rb", "alembic/versions/x.py", "svc/x.migration.go",
+          "svc/add-migration.go", "svc/x_migration.go", "deploy/nginx/site.conf", "etc/sites-enabled/a",
+          "etc/sites-available/b", "docs/migrations.md", "notes/nginx.txt", "svc/plain.go", "Migrations/X.SQL",
+          "migration", "svc/migrationx.go"]
+diff = [p for p in corpus if ds.sensitive_classes(p) != ge.sensitive_classes(p)]
+print("same" if not diff else "diff: " + ",".join(diff))' "$DIFF_SURFACE" "$GE")"
+else
+  skip "內嵌 sensitive_classes 與 gate-evidence 對拍" "找不到 repo 的 bin/gate-evidence（部署後的 ~/.claude 不是 git checkout）"
 fi
 echo "--- --scope-from：範圍項過濾與標題 ---"
 new_repo; put svc/a.go 'package s'; put svc/b.go 'package s'; put docs/x.md 'x'; commit_all
@@ -913,6 +931,10 @@ run --scope-from "$BRIEF"
 assert_contains "repo 根下的絕對路徑剝前綴後收，其餘絕對路徑不收" "$(section 範圍對照)" "（範圍項 1 個）"
 assert_contains "絕對路徑項生效 → svc/b.go 越界" "$(section 範圍對照)" "svc/b.go"
 assert_not_contains "絕對路徑項生效 → svc/a.go 不越界" "$(printf '%s\n' "$(section 範圍對照)" | sed -n '/越界檔/,/未動/p')" "svc/a.go"
+printf '## 範圍\n\n動 `%s/svc/a.go`。\n' "$(cd "$REPO" && pwd -P)" > "$BRIEF"
+run --scope-from "$BRIEF"
+assert_contains "Git Bash 形式的絕對路徑（/c/...）也剝前綴後收" "$(section 範圍對照)" "（範圍項 1 個）"
+assert_not_contains "Git Bash 形式絕對路徑 → svc/a.go 不越界" "$(printf '%s\n' "$(section 範圍對照)" | sed -n '/越界檔/,/未動/p')" "svc/a.go"
 printf '## 範圍外\n\n`svc/a.go`\n' > "$BRIEF"
 run --scope-from "$BRIEF"
 assert_contains "## 範圍外 不是範圍節" "$(section 範圍對照)" "找不到範圍節"
@@ -950,5 +972,5 @@ assert_contains "fence 內的 ## 不結束範圍節、fence 內 code 不收" "$(
 assert_not_contains "fence 內的 ghost 不是範圍項" "$(section 範圍對照)" "ghost"
 unset DIFF_SURFACE_STATE
 
-echo "TOTAL: $((PASS_COUNT + FAIL_COUNT))  PASS: $PASS_COUNT  FAIL: $FAIL_COUNT"
+echo "TOTAL: $((PASS_COUNT + FAIL_COUNT))  PASS: $PASS_COUNT  FAIL: $FAIL_COUNT  SKIP: $SKIP_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]

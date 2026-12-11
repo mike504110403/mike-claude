@@ -5,10 +5,11 @@
 > - **PC 沒有的東西**：`~/.claude/PROJECTS.md`（專案路徑直接問 Mike，或用 T3 的 `t3_project_list` 查）、/local-stack 地端棧（前端驗證退到降級階梯）、`sips`（改交 subagent 判讀，或用 Python Pillow 縮圖）、graft hooks、`phase`、/lottery-proddata。
 > - **守衛**：PC 只有使用者層的簡版 `bash_guard`／`file_guard`／`send_guard`，掛在 `~/.claude/settings.json`。共用規則「Hooks 全程防護」與 /guards 裡的以下機制在 PC 都不存在：managed 守衛、問卷核准、`install-guards`、Terminal.app／root 指令、`~/.claude` 主 checkout 白名單、verify-run 合併閘門、remote_access_guard、`hooks/branch_policy.json`、`hooks/prod_targets.json`。PC 守衛只會回兩種結果：
 >   - 硬擋（deny）：不可核准，也不要繞過。
->   - ask：由 T3 跳核准，Mike 按允許才會執行。
+>   - ask：T3 thread 是 full-access（session 跑在 `bypassPermissions`，目前全部是）時**自動放行、只是提示**，不會跳核准框，跟共用 /guards「ask 在 bypass 下自動放行」相同。ask 類動作（push、`reset --hard`、遞迴刪除、改 `~/.claude` 的 settings.json／hooks、系統權限動作、migration、nginx）由大腦自己把關。T3 thread 切成 approval-required 時的行為未驗證。
 >
->   PC 版硬擋清單另外包含 PowerShell／cmd 的遞迴強制刪除；系統權限動作與改 `~/.claude` 的 settings.json／hooks 一律 ask。判斷「沒有守衛」的方式也不同：`~/.claude/settings.json` 的 PreToolUse 沒掛 `bash_guard`／`file_guard` 才算，此時照共用規則該段處理。
-> - **Push**：PC 的 `bash_guard` 對所有 `git push` 都回 ask，Mike 沒有明確說「推」就不跑。/push 的 `push-plan`、`gate-evidence` 在 PC 沒移植，改成：
+>   PC 版硬擋清單另外包含 PowerShell／cmd 的遞迴強制刪除。判斷「沒有守衛」的方式也不同：`~/.claude/settings.json` 的 PreToolUse 沒掛 `bash_guard`／`file_guard` 才算。此時不走 /guards 的修復（PC 沒有 install-guards），改照 `windows/README.md` 安裝段重新部署 hooks 與 settings.json；修好前，deny 與硬擋類動作附指令原文交 Mike 貼上執行，並記進 wip.md。
+>   分支政策：PC 的 `~/.claude/hooks/` 沒有 `branch_policy.json`、`prod_targets.json`，/feature-flow 分支政策與 /push 正式分支清單改讀 repo checkout 的 `D:\src\mike-claude\hooks\branch_policy.json`、`prod_targets.json`，只當資料讀。
+> - **Push**：PC 的 `bash_guard` 對 `git push` 回 ask，在 full-access 下等於放行，守衛擋不住；Mike 沒有明確說「推」就不跑，由大腦自律。/push 的 `push-plan`、`gate-evidence` 在 PC 沒移植，改成：
 >   - 盤點：`git log --oneline <remote>/<分支>..<分支>`
 >   - push 後：`git ls-remote` 比對 hash
 > - **diff-surface 已移植**：`~/.claude/bin/diff-surface`（PC 版，用法同 /review-chain；在 Git Bash 執行）。PC 沒有 reviewer_gate，`--record` 寫出的紀錄沒有守衛會讀，照跑即可。

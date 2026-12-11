@@ -27,11 +27,12 @@ REPORT_DIFF_FIRST = "請大腦先把差異回報 Mike，經同意後才重跑 pu
 EVIDENCE_FIRST = ("請大腦先補證據（依下列閘門說明跑 gate-evidence record，或親跑 ~/.claude/bin/gate-evidence check 確認）"
                   "後再判定；Mike 不必執行")
 PUSH_HEADLINE = "Push 閘門：正式分支或判不出目的端的 push 由 Mike 執行或問卷核准（{}）"
-REPORT_REFUSED_SHAPE = "請大腦先回報 Mike，由 Mike `!` 執行"
+OWNER_RELEASES = "12-10 起發版由負責人統一做，tag／刪遠端分支不由大腦執行"
+MIKE_RUNS = "請 Mike 在輸入框執行：! "
 LINE_BREAKS = re.compile(r"\r\n|[\r\n\x0b\x0c\x1c-\x1e\x85\u2028\u2029]")
 
 
-def guard_tree(root, targets, policy=None):
+def guard_tree(root, targets):
     tree = os.path.join(root, "guard-tree")
     os.makedirs(os.path.join(tree, "hooks"))
     os.makedirs(os.path.join(tree, "bin"))
@@ -42,9 +43,6 @@ def guard_tree(root, targets, policy=None):
     if targets is not None:
         with open(os.path.join(tree, "hooks", "prod_targets.json"), "w", encoding="utf-8") as f:
             f.write(targets)
-    if policy is not None:
-        with open(os.path.join(tree, "hooks", "branch_policy.json"), "w", encoding="utf-8") as f:
-            f.write(policy)
     return os.path.join(tree, "hooks", "bash_guard.py")
 
 
@@ -1173,14 +1171,15 @@ class ProductionPushGate(PushShapeCase):
 
 
 class PushOptionGate(PushShapeCase):
-    OPEN_MR = "-o merge_request.create -o merge_request.target=main -o merge_request.remove_source_branch"
+    OPEN_MR = "-o merge_request.create -o merge_request.target=main"
+    REMOVE_SOURCE_BRANCH = "merge_request.remove_source_branch"
 
     def with_options(self, options, dst, src=None):
         return f"git -C {self.repo} {PUSH.split()[1]} {options} origin {src or self.head}:{dst}"
 
     def test_whitelisted_merge_request_options_keep_the_nonprod_verdict(self):
         for options in (self.OPEN_MR, "-o merge_request.create", "--push-option=merge_request.create",
-                        "--push-option=merge_request.target=release/1.2 -o merge_request.remove_source_branch"):
+                        "--push-option=merge_request.target=release/1.2"):
             self.assertAllowed(self.with_options(options, "feature-x"))
         self.assertAllowed(f"git -C {self.repo} {PUSH.split()[1]} origin {self.head}:feature-x {self.OPEN_MR}")
         self.assertAllowed(f"cd {self.repo} && {self.with_options(self.OPEN_MR, 'feature-x', 'HEAD')}", cwd=self.tmp)
@@ -1222,6 +1221,25 @@ class PushOptionGate(PushShapeCase):
         self.assertEqual(reason.split("\n")[1], EVIDENCE_FIRST)
         self.assertNotIn("核准碼", reason)
 
+    def test_removing_the_source_branch_is_refused_without_a_question(self):
+        self.track("m5-prod")
+        self.snapshot("m5-prod")
+        verb = PUSH.split()[1]
+        for options, dst in ((f"-o {self.REMOVE_SOURCE_BRANCH}", "feature-x"),
+                             (f"--push-option={self.REMOVE_SOURCE_BRANCH}", "feature-x"),
+                             (f"{self.OPEN_MR} -o {self.REMOVE_SOURCE_BRANCH}", "feature-x"),
+                             (f"-o{self.REMOVE_SOURCE_BRANCH}", "feature-x"),
+                             (f"-o {self.REMOVE_SOURCE_BRANCH}=true", "feature-x"),
+                             (f"{self.OPEN_MR} -o {self.REMOVE_SOURCE_BRANCH}", "m5-prod")):
+            for cmd in (self.with_options(options, dst),
+                        f"cd {self.repo} && git {verb} {options} origin HEAD:{dst}"):
+                decision, reason = self.bash_hook(cmd, self.tmp)
+                self.assertEqual(decision, "deny", (cmd, reason))
+                self.assertIn(self.REMOVE_SOURCE_BRANCH, reason.split("\n")[0], cmd)
+                self.assertIn(f"不帶 {self.REMOVE_SOURCE_BRANCH}", reason.split("\n")[1], cmd)
+                self.assertNotIn("push-plan snapshot", reason, cmd)
+                self.assertNotIn("核准碼", reason, cmd)
+
     def test_configured_push_options_take_the_production_path(self):
         for value in ("merge_request.merge_when_pipeline_succeeds", "merge_request.create", ""):
             git(self.repo, "config", "push.pushOption", value)
@@ -1231,63 +1249,64 @@ class PushOptionGate(PushShapeCase):
         self.assertAllowed(self.shaped("dev"))
 
 
-class PolicyCase(GateCase):
-    REFUSED = None
+class OwnerReleaseGate(GateCase):
+    TAG = "prod-2026-12-09.1"
 
     def setUp(self):
         super().setUp()
         with open(os.path.join(ROOT, "hooks", "prod_targets.json"), encoding="utf-8") as f:
-            self.targets = f.read()
+            self.guard = guard_tree(self.tmp, f.read())
+        git(self.repo, "-c", "tag.gpgsign=false", "tag", "-a", self.TAG, "-m", self.TAG, "main")
+        git(self.repo, "tag", "light", "main")
+        git(self.repo, "branch", "feature/a", "main")
+        git(self.repo, PUSH.split()[1], "-q", "origin", "feature/a")
 
-    def use_policy(self, repos):
-        self.use_raw_policy(json.dumps({"repos": repos}))
+    def tag_push(self, name=TAG):
+        return f"git -C {self.repo} {PUSH.split()[1]} origin refs/tags/{name}:refs/tags/{name}"
 
-    def use_raw_policy(self, raw):
-        shutil.rmtree(os.path.join(self.tmp, "guard-tree"), ignore_errors=True)
-        self.guard = guard_tree(self.tmp, self.targets, raw)
+    def deletion(self, name="feature/a"):
+        return f"git -C {self.repo} {PUSH.split()[1]} origin --delete {name}"
 
-    def assertAllowed(self, cmd, cwd=None):
-        self.assertEqual(self.bash_hook(cmd, cwd, self.guard), ("allow", ""), cmd)
-
-    def assertRefused(self, cmd, because):
-        decision, reason = self.bash_hook(cmd, guard=self.guard)
+    def assertMikeRuns(self, cmd, cwd=None):
+        decision, reason = self.bash_hook(cmd, cwd, self.guard)
         self.assertEqual(decision, "deny", (cmd, reason))
-        self.assertTrue(reason.startswith(PUSH_HEADLINE.split("（")[0] + "（"), (cmd, reason))
-        self.assertIn(self.REFUSED, reason, cmd)
-        self.assertIn(because, reason.split(self.REFUSED, 1)[1].split("\n")[0], (cmd, reason))
-        self.assertEqual(reason.split("\n")[1], REPORT_REFUSED_SHAPE, (cmd, reason))
+        self.assertEqual(reason.split("\n")[0], OWNER_RELEASES, (cmd, reason))
+        runs = cmd if cmd.startswith("cd /") else f"cd {shlex.quote(cwd or self.repo)} && {cmd}"
+        self.assertEqual(reason.split("\n")[1], MIKE_RUNS + runs, (cmd, reason))
+        self.assertNotIn("核准碼", reason, cmd)
         self.assertNotIn("push-plan snapshot", reason, cmd)
-        return reason
 
     def assertCurrentVerdict(self, cmd, cwd=None):
         decision, reason = self.bash_hook(cmd, cwd, self.guard)
         self.assertEqual(decision, "deny", (cmd, reason))
         self.assertTrue(reason.startswith(PUSH_HEADLINE.split("（")[0] + "（"), (cmd, reason))
-        self.assertNotIn(self.REFUSED, reason, cmd)
+        self.assertNotIn(OWNER_RELEASES, reason, cmd)
 
+    def test_release_tag_pushes_are_left_to_mike(self):
+        for name in (self.TAG, "light", "v1", "prod-2026-12-09.7"):
+            self.assertMikeRuns(self.tag_push(name))
+        self.assertMikeRuns(f"cd {self.tmp} && {self.tag_push()}", cwd=self.tmp)
+        self.assertEqual(git(self.bare, "tag", "--list"), "")
 
-class ReleaseTagGate(PolicyCase):
-    TAG = "prod-2026-12-09.1"
-    REFUSED = "上線 tag 未放行："
+    def test_remote_branch_deletions_are_left_to_mike(self):
+        for name in ("feature/a", "main", "nosuch"):
+            self.assertMikeRuns(self.deletion(name))
+        self.assertMikeRuns(f"cd {self.tmp} && {self.deletion()}", cwd=self.tmp)
+        self.assertEqual(git(self.bare, "branch", "--list", "feature/a"), "feature/a")
 
-    def setUp(self):
-        super().setUp()
-        self.use_policy({local_remote_key(self.bare): {"test": "dev", "prod": "main", "forbidden_bases": ["dev"]}})
-        self.annotate(self.TAG, "main")
+    def test_the_refusal_needs_no_policy_and_no_git_call(self):
+        fake_bin = os.path.join(self.tmp, "fake-bin")
+        os.makedirs(fake_bin)
+        fake = os.path.join(fake_bin, "git")
+        with open(fake, "w") as f:
+            f.write("#!/bin/sh\nexit 128\n")
+        os.chmod(fake, 0o755)
+        self.extra_env = {"PATH": fake_bin + os.pathsep + os.environ["PATH"]}
+        self.assertFalse(os.path.exists(os.path.join(os.path.dirname(self.guard), "branch_policy.json")))
+        self.assertMikeRuns(self.tag_push())
+        self.assertMikeRuns(self.deletion())
 
-    def annotate(self, name, rev):
-        git(self.repo, "-c", "tag.gpgsign=false", "tag", "-a", name, "-m", name, rev)
-
-    def shaped(self, name=TAG, remote="origin"):
-        return f"git -C {self.repo} {PUSH.split()[1]} {remote} refs/tags/{name}:refs/tags/{name}"
-
-    def test_a_listed_annotated_tag_on_the_prod_branch_is_pushed_without_a_question(self):
-        self.assertAllowed(self.shaped())
-        self.assertAllowed(f"cd {self.tmp} && {self.shaped()}", cwd=self.tmp)
-        subprocess.run(shlex.split(self.shaped()), check=True, capture_output=True)
-        self.assertEqual(git(self.bare, "cat-file", "-t", f"refs/tags/{self.TAG}"), "tag")
-
-    def test_only_the_full_tag_refspec_shape_is_recognised(self):
+    def test_other_tag_and_deletion_shapes_keep_their_verdict(self):
         verb, tag, r = PUSH.split()[1], self.TAG, self.repo
         for cmd in (f"git -C {r} {verb} origin {tag}:{tag}", f"git -C {r} {verb} origin refs/tags/{tag}",
                     f"git -C {r} {verb} origin {tag}", f"git -C {r} {verb} origin refs/tags/{tag}:{tag}",
@@ -1296,233 +1315,71 @@ class ReleaseTagGate(PolicyCase):
                     f"git -C {r} {verb} origin refs/tags/{tag}:refs/tags/{tag} refs/tags/{tag}:refs/tags/{tag}",
                     f"git -C {r} {verb} {self.bare} refs/tags/{tag}:refs/tags/{tag}",
                     f"git -C {r} {verb} origin --tags", f"git -C {r} {verb} -o refs/tags/{tag}:refs/tags/{tag}",
-                    f"{self.shaped()} && echo ok"):
+                    f"{self.tag_push()} && echo ok",
+                    f"git -C {r} {verb} origin --delete feature/a main", f"git -C {r} {verb} origin :feature/a",
+                    f"git -C {r} {verb} origin -d feature/a", f"git -C {r} {verb} --delete origin feature/a",
+                    f"git -C {r} {verb} origin --del feature/a",
+                    f"git -C {r} {verb} origin --delete feature/a -o merge_request.create",
+                    f"git -C {r} {verb} -o --delete feature/a", f"git -C {r} {verb} {self.bare} --delete feature/a",
+                    f"{self.deletion()} && echo ok"):
             self.assertCurrentVerdict(cmd)
         self.assertCurrentVerdict(f"git -C app {verb} origin refs/tags/{tag}:refs/tags/{tag}", cwd=self.tmp)
+        self.assertCurrentVerdict(f"git -C app {verb} origin --delete feature/a", cwd=self.tmp)
 
     def test_a_forced_tag_push_is_hard_blocked(self):
         decision, reason = self.bash_hook(f"git -C {self.repo} {PUSH.split()[1]} origin "
                                           f"+refs/tags/{self.TAG}:refs/tags/{self.TAG}", guard=self.guard)
         self.assertEqual((decision, reason), ("deny", "硬擋：force push 被全域規則禁止。"))
 
-    def test_names_outside_the_release_format_are_refused(self):
-        for name in ("prod-2026-12-9.1", "prod-2026-12-09", "prod-2026-12-09.1a", "PROD-2026-12-10.1",
-                     "release-2026-12-09.1", "prod-20261-12-09.1", "x/prod-2026-12-09.1"):
-            self.annotate(name, "main")
-            self.assertRefused(self.shaped(name), "名稱不合")
-        pattern = load_guard(self.guard).RELEASE_TAG
-        self.assertIsNone(pattern.fullmatch("prod-２０２６-12-09.1"))
-        self.assertIsNone(pattern.fullmatch("prod-2026-12-09.١"))
-        self.assertIsNotNone(pattern.fullmatch(self.TAG))
 
-    def test_a_missing_or_lightweight_tag_is_refused(self):
-        self.assertRefused(self.shaped("prod-2026-12-09.7"), "本地沒有")
-        git(self.repo, "tag", "prod-2026-12-09.2", "main")
-        self.assertRefused(self.shaped("prod-2026-12-09.2"), "不是 annotated tag")
-
-    def test_a_tag_off_the_tracked_prod_branch_is_refused(self):
-        side = self.commit(self.repo, "side.txt", "unreleased")
-        self.annotate("prod-2026-12-09.3", side)
-        self.assertRefused(self.shaped("prod-2026-12-09.3"), "不在 refs/remotes/origin/main")
-        git(self.repo, PUSH.split()[1], "-q", "origin", "main")
-        self.assertAllowed(self.shaped("prod-2026-12-09.3"))
-
-    def test_a_missing_tracking_ref_for_the_prod_branch_is_refused(self):
-        self.use_policy({local_remote_key(self.bare): {"test": "online", "prod": "m5-prod"}})
-        self.assertRefused(self.shaped(), "沒有 refs/remotes/origin/m5-prod")
-
-    def test_push_urls_must_name_the_same_listed_repo_as_the_fetch_url(self):
-        other = os.path.join(self.tmp, "other.git")
-        subprocess.run(["git", "clone", "-q", "--bare", self.bare, other], check=True, capture_output=True)
-        git(self.repo, "config", "remote.origin.pushurl", other)
-        self.assertRefused(self.shaped(), "fetch 與 push URL")
-        self.use_policy({local_remote_key(self.bare): {"prod": "main"}, local_remote_key(other): {"prod": "main"}})
-        self.assertRefused(self.shaped(), "fetch 與 push URL")
-        git(self.repo, "config", "remote.origin.pushurl", self.bare + "/")
-        git(self.repo, "config", "--add", "remote.origin.pushurl", "file://" + self.bare)
-        self.assertAllowed(self.shaped())
-        git(self.repo, "config", "--add", "remote.origin.pushurl", other)
-        self.assertRefused(self.shaped(), "fetch 與 push URL")
-        git(self.repo, "config", "--unset-all", "remote.origin.pushurl")
-        git(self.repo, "config", f"url.{other}.pushInsteadOf", self.bare)
-        self.assertRefused(self.shaped(), "fetch 與 push URL")
-
-    def test_a_missing_broken_or_unlisted_policy_is_refused(self):
-        for raw in (None, "{not json", "[]", "{}", '{"repos": []}', '{"repos": {"k": "main"}}',
-                    json.dumps({"repos": {"nopath": {"prod": "main"}}})):
-            self.use_raw_policy(raw)
-            self.assertRefused(self.shaped(), "無法判定")
-        for repos in ({}, {"localhost/elsewhere/origin": {"prod": "main"}}):
-            self.use_policy(repos)
-            self.assertRefused(self.shaped(), "fetch 與 push URL")
-
-    def test_the_prod_branch_comes_only_from_a_plain_prod_entry(self):
-        key = local_remote_key(self.bare)
-        for entry in ({"test": "dev"}, {"prod": None}, {"prod": ["main"]}, {"prod": ""}, {"prod": "HEAD"},
-                      {"prod": "refs/heads/main"}, {"prod": "-main"}, {"prod": "ma..in"}):
-            self.use_policy({key: entry})
-            self.assertRefused(self.shaped(), "沒有單純分支名的 prod")
-
-    def test_the_policy_is_read_only_from_the_guard_directory(self):
-        self.use_policy({})
-        claude_hooks = os.path.join(self.tmp, ".claude", "hooks")
-        os.makedirs(claude_hooks)
-        for where in (claude_hooks, self.repo):
-            with open(os.path.join(where, "branch_policy.json"), "w", encoding="utf-8") as f:
-                f.write(json.dumps({"repos": {local_remote_key(self.bare): {"prod": "main"}}}))
-        self.extra_env = {"CLAUDE_CONFIG_DIR": os.path.join(self.tmp, ".claude")}
-        self.assertRefused(self.shaped(), "fetch 與 push URL")
-
-    def test_remote_settings_that_change_what_is_pushed_are_refused(self):
-        for key, value in (("remote.origin.mirror", "true"), ("push.pushOption", "ci.skip"),
-                           ("submodule.recurse", "true"), ("push.recurseSubmodules", "on-demand")):
-            git(self.repo, "config", key, value)
-            self.assertRefused(self.shaped(), "未設 url")
-            git(self.repo, "config", "--unset-all", key)
-        git(self.repo, "config", "remote.bareonly.pushurl", self.bare)
-        self.assertRefused(self.shaped(remote="bareonly"), "未設 url")
-        self.assertAllowed(self.shaped())
-
-    def test_remote_urls_outside_the_grammar_or_pointing_at_a_gitfile_are_refused(self):
-        gitfile_dir = os.path.join(self.tmp, "pointer")
-        os.makedirs(gitfile_dir)
-        with open(os.path.join(gitfile_dir, ".git"), "w", encoding="utf-8") as f:
-            f.write(f"gitdir: {self.bare}\n")
-        for url in (gitfile_dir, f"{self.bare}?x", "relative/origin.git"):
-            git(self.repo, "config", "remote.origin.pushurl", url)
-            self.assertRefused(self.shaped(), "無法判定")
-
-    def test_the_remote_is_never_queried(self):
-        fake_bin = os.path.join(self.tmp, "fake-bin")
-        os.makedirs(fake_bin)
-        fake = os.path.join(fake_bin, "git")
-        with open(fake, "w") as f:
-            f.write(f'#!/bin/sh\ncase " $* " in *" ls-remote "*|*" fetch "*) exit 128;; esac\nexec {REAL_GIT} "$@"\n')
-        os.chmod(fake, 0o755)
-        self.extra_env = {"PATH": fake_bin + os.pathsep + os.environ["PATH"]}
-        self.assertAllowed(self.shaped())
-
-
-class BranchDeletionGate(PolicyCase):
-    REFUSED = "刪除已上線的遠端分支未放行："
+class TagSourceGate(PushShapeCase):
+    HEADLINE = "非正式分支 push 的來源是 tag 或判不出是不是 tag："
 
     def setUp(self):
         super().setUp()
-        self.use_policy({local_remote_key(self.bare): {"test": "online", "prod": "main",
-                                                        "forbidden_bases": ["online", "dev"]}})
-        for name in ("feature/a", "release/prod-2026-12-09", "hotfix/h"):
-            self.released(name)
+        git(self.repo, "-c", "tag.gpgsign=false", "tag", "-a", "prod-x", "-m", "prod-x", "main")
+        git(self.repo, "tag", "light", "main")
+        self.tag_object = git(self.repo, "rev-parse", "refs/tags/prod-x")
 
-    def published(self, name):
-        git(self.repo, "branch", name, "main")
-        git(self.repo, "checkout", "-q", name)
-        self.commit(self.repo, f"{name.replace('/', '-')}.txt", name)
-        git(self.repo, "checkout", "-q", "main")
-        git(self.repo, PUSH.split()[1], "-q", "origin", f"{name}:{name}")
+    def assertMikeRuns(self, cmd, cause=""):
+        decision, reason = self.bash_hook(cmd)
+        lines = reason.split("\n")
+        self.assertEqual(decision, "deny", (cmd, reason))
+        self.assertEqual(lines[0], self.HEADLINE + OWNER_RELEASES, (cmd, reason))
+        self.assertEqual(lines[1], f"{MIKE_RUNS}cd {self.repo} && {cmd}", (cmd, reason))
+        self.assertGreater(len(lines), 2, (cmd, reason))
+        self.assertIn(cause, "\n".join(lines[2:]), (cmd, reason))
+        self.assertNotIn("核准碼", reason, cmd)
 
-    def released(self, name):
-        self.published(name)
-        git(self.repo, "merge", "-q", "--no-ff", "-m", f"merge {name}", name)
-        git(self.repo, PUSH.split()[1], "-q", "origin", "main")
+    def test_tag_sources_never_take_the_nonprod_path(self):
+        for src in ("refs/tags/prod-x", "prod-x", "light", "refs/tags/light", self.tag_object, "nosuch"):
+            for dst in ("rel-x", "feature-x"):
+                self.assertMikeRuns(self.shaped(dst, src))
+        self.assertEqual(git(self.bare, "for-each-ref", "refs/tags"), "")
 
-    def shaped(self, name="feature/a", remote="origin"):
-        return f"git -C {self.repo} {PUSH.split()[1]} {remote} --delete {name}"
+    def test_denial_names_the_cause(self):
+        self.assertMikeRuns(self.shaped("feature-x", "prod-x"), "prod-x 是 tag")
+        self.assertMikeRuns(self.shaped("feature-x", "nosuch"), "失敗（exit 128）")
 
-    def test_a_branch_merged_into_prod_is_deleted_without_a_question(self):
-        for name in ("feature/a", "release/prod-2026-12-09", "hotfix/h"):
-            self.assertAllowed(self.shaped(name))
-        self.assertAllowed(f"cd {self.tmp} && {self.shaped()}", cwd=self.tmp)
-        subprocess.run(shlex.split(self.shaped()), check=True, capture_output=True)
-        self.assertEqual(git(self.bare, "branch", "--list", "feature/a"), "")
+    def test_sources_that_do_not_resolve_to_one_branch_or_commit_hash_never_take_the_nonprod_path(self):
+        git(self.repo, "remote", "set-head", "origin", "main")
+        git(self.repo, "tag", "origin", "main")
+        git(self.repo, "tag", "abcd", "main")
+        git(self.repo, "branch", "abcd", "main")
+        self.assertMikeRuns(self.shaped("feature/z", "abcd"), "abcd 是 tag")
+        self.assertMikeRuns(self.shaped("feature/z", "origin"), "origin 是 tag")
+        self.assertMikeRuns(self.shaped("feature/x", "HEAD~1"), "歧義")
+        self.assertAllowed(self.shaped("feature-x", self.head))
+        self.assertAllowed(self.shaped("feature-x", self.head[:12]))
+        self.assertEqual(git(self.bare, "for-each-ref", "refs/tags"), "")
 
-    def test_a_branch_not_yet_merged_into_prod_is_refused(self):
-        self.published("feature/b")
-        self.assertRefused(self.shaped("feature/b"), "還沒合進 refs/remotes/origin/main")
+    def test_commit_sources_keep_the_nonprod_verdict(self):
+        for src in (self.head, "HEAD", "main"):
+            self.assertAllowed(self.shaped("feature-x", src))
 
-    def test_names_outside_feature_and_release_are_refused(self):
-        for name in ("bugfix/x", "online", "main", "feature", "feature/", "feature/a.lock", "feature/a/../b",
-                     "feature//a", "Feature/a", "release/a/", "x/feature/a"):
-            self.assertRefused(self.shaped(name), "分支名不合")
-
-    def test_test_prod_and_forbidden_bases_are_never_deleted(self):
-        key = local_remote_key(self.bare)
-        for entry in ({"test": "feature/a", "prod": "main"}, {"test": "online", "prod": "main",
-                                                               "forbidden_bases": ["Feature/A"]}):
-            self.use_policy({key: entry})
-            self.assertRefused(self.shaped(), "test、prod 或 forbidden_bases")
-        for entry in ({"test": 1, "prod": "main"}, {"test": "online", "prod": "main", "forbidden_bases": "dev"}):
-            self.use_policy({key: entry})
-            self.assertRefused(self.shaped(), "格式錯")
-
-    def test_a_remote_branch_ahead_of_its_tracking_ref_is_refused(self):
-        other = os.path.join(self.tmp, "other")
-        subprocess.run(["git", "clone", "-q", "-b", "feature/a", self.bare, other], check=True, capture_output=True)
-        ahead = self.commit(other, "late.txt", "pushed after the last fetch")
-        git(other, PUSH.split()[1], "-q", "origin", "feature/a")
-        self.assertRefused(self.shaped(), f"遠端 origin 的 refs/heads/feature/a 是 {ahead}")
-        git(self.repo, "fetch", "-q", "origin")
-        self.assertRefused(self.shaped(), "還沒合進 refs/remotes/origin/main")
-
-    def test_a_branch_already_gone_from_the_remote_is_refused(self):
-        git(self.bare, "update-ref", "refs/x/refs/heads/feature/a", "refs/heads/feature/a")
-        git(self.bare, "update-ref", "-d", "refs/heads/feature/a")
-        self.assertRefused(self.shaped(), "遠端 origin 已沒有 refs/heads/feature/a")
-
-    def test_a_failed_or_slow_remote_query_is_refused(self):
-        fake_bin = os.path.join(self.tmp, "fake-bin")
-        os.makedirs(fake_bin)
-        fake = os.path.join(fake_bin, "git")
-        self.extra_env = {"PATH": fake_bin + os.pathsep + os.environ["PATH"]}
-        for action, because in (("echo unreachable >&2; exit 128", "exit 128"), ("exec sleep 30", "子行程逾時")):
-            with open(fake, "w") as f:
-                f.write(f'#!/bin/sh\ncase " $* " in *" ls-remote "*) {action};; esac\nexec {REAL_GIT} "$@"\n')
-            os.chmod(fake, 0o755)
-            reason = self.assertRefused(self.shaped(), "ls-remote origin refs/heads/feature/a 失敗")
-            self.assertIn(because, reason)
-
-    def test_the_remote_query_cannot_prompt_on_a_terminal(self):
-        fake_bin = os.path.join(self.tmp, "fake-bin")
-        os.makedirs(fake_bin)
-        fake, seen = os.path.join(fake_bin, "git"), os.path.join(self.tmp, "seen")
-        self.extra_env = {"PATH": fake_bin + os.pathsep + os.environ["PATH"]}
-        with open(fake, "w") as f:
-            f.write(f'#!/bin/sh\ncase " $* " in *" ls-remote "*) '
-                    f'echo "$GIT_TERMINAL_PROMPT $$ $(ps -o pgid= -p $$)" > {seen}; exit 128;; esac\n'
-                    f'exec {REAL_GIT} "$@"\n')
-        os.chmod(fake, 0o755)
-        self.assertRefused(self.shaped(), "ls-remote origin refs/heads/feature/a 失敗")
-        prompt, pid, pgid = open(seen).read().split()
-        self.assertEqual((prompt, pgid), ("0", pid))
-
-    def test_a_branch_without_a_tracking_ref_is_refused(self):
-        self.assertRefused(self.shaped("feature/never-pushed"), "沒有 refs/remotes/origin/feature/never-pushed")
-        self.use_policy({local_remote_key(self.bare): {"test": "online", "prod": "m5-prod"}})
-        self.assertRefused(self.shaped(), "沒有 refs/remotes/origin/m5-prod")
-
-    def test_only_the_single_delete_shape_is_recognised(self):
-        verb, r = PUSH.split()[1], self.repo
-        for cmd in (f"git -C {r} {verb} origin --delete feature/a release/prod-2026-12-09",
-                    f"git -C {r} {verb} origin :feature/a", f"git -C {r} {verb} origin -d feature/a",
-                    f"git -C {r} {verb} --delete origin feature/a", f"git -C {r} {verb} origin --del feature/a",
-                    f"git -C {r} {verb} origin --delete feature/a -o merge_request.create",
-                    f"git -C {r} {verb} -o --delete feature/a", f"git -C {r} {verb} {self.bare} --delete feature/a",
-                    f"{self.shaped()} && echo ok"):
-            self.assertCurrentVerdict(cmd)
-
-    def test_the_listed_repo_and_remote_settings_are_checked_as_for_tags(self):
-        other = os.path.join(self.tmp, "other.git")
-        subprocess.run(["git", "clone", "-q", "--bare", self.bare, other], check=True, capture_output=True)
-        git(self.repo, "config", "remote.origin.pushurl", other)
-        self.assertRefused(self.shaped(), "fetch 與 push URL")
-        git(self.repo, "config", "--unset-all", "remote.origin.pushurl")
-        git(self.repo, "config", "push.pushOption", "ci.skip")
-        self.assertRefused(self.shaped(), "未設 url")
-        git(self.repo, "config", "--unset-all", "push.pushOption")
-        for raw in (None, "{not json"):
-            self.use_raw_policy(raw)
-            self.assertRefused(self.shaped(), "無法判定")
-        self.use_policy({"localhost/elsewhere/origin": {"prod": "main"}})
-        self.assertRefused(self.shaped(), "fetch 與 push URL")
+    def test_tag_sources_on_the_production_path_keep_the_production_verdict(self):
+        reason = self.assertProductionHeadline(self.shaped("m5-prod", "refs/tags/prod-x"))
+        self.assertNotIn(OWNER_RELEASES, reason)
 
 
 class IndirectPushGate(GateCase):

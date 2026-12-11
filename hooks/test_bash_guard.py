@@ -63,6 +63,114 @@ TEST_EXEMPTION = [
     *[(cmd, "allow") for cmd in ("make test", "make -C db test", "just test-unit", "vitest --globalSetup ./setup.ts")],
 ]
 
+GLAB_MR_UPDATE = [
+    *[(f"glab mr update {args}", "allow") for args in (
+        "12 --ready", "12 --draft", "feature/x --ready", "release/1.2_a-b --draft", "12 --reviewer=Ray",
+        "12 --reviewer Ray", "12 --ready --reviewer Ray", "feature/x --reviewer=Ray --draft")],
+    *[(f"glab mr update {args}", "deny") for args in (
+        "12 -R x --ready", "12 --ready -R x", "12 --title t", "12 --label l", "12 --assignee a",
+        "12 --remove-source-branch", "12 --target-branch main", "12 --description d", "12 --reviewer=+Ray",
+        "12 --reviewer Bob", "12 --reviewer=Bob", "12 -r Ray", "12 --draft=true", "12 13 --ready", "-12 --ready",
+        "--ready 12", "--ready", "12", "", "12 --draft --ready", "12 --ready --ready", "12 --reviewer Ray --reviewer=Ray",
+        "12 --reviewer", "12 --reviewer --ready", "'a b' --ready", "a:b --ready", "12 --ready extra")],
+    ("env GITLAB_HOST=x glab mr update 12 --ready", "allow"),
+    ("env GITLAB_HOST=x glab mr update 12 --title x", "deny"),
+    ("env GITLAB_HOST=x glab mr update 12 --draft --ready", "deny"),
+    ("GITLAB_REPO=other/repo glab mr update 12 --ready", "deny"),
+    ("env GITLAB_REPO=other/repo glab mr update 12 --ready", "deny"),
+    ("GITLAB_HOST=x GITLAB_REPO=other/repo glab mr update 12 --ready", "deny"),
+    ("export GITLAB_REPO=other/repo && glab mr update 12 --ready", "deny"),
+    ("GITLAB_HOST=x glab mr update 12 --ready", "allow"),
+    ("glab -R x mr update 12 --ready", "deny"),
+]
+
+GATE_EVIDENCE_NOTES = [
+    *[(cmd, "allow") for cmd in (
+        "~/.claude/bin/gate-evidence record --repo /tmp/x --kind db-review --note 'migration 檔已審 #3'",
+        "~/.claude/bin/gate-evidence record --repo /tmp/x --kind db-review --note 'run migrations?'",
+        "~/.claude/bin/gate-evidence record --repo /tmp/x --kind db-review --note 'migration ok' && "
+        "~/.claude/bin/gate-evidence check --repo /tmp/x --ref HEAD")],
+    *[(cmd, "deny") for cmd in (
+        "~/.claude/bin/gate-evidence record --note x && ./bin/migrate up",
+        "~/.claude/bin/gate-evidence record --note x; mysql db < migrations/1.sql",
+        "./bin/gate-evidence record --note 'run migrate'",
+        "~/.claude/bin/gate-evidence record --note \"$(./bin/migrate up)\"",
+        "~/.claude/bin/gate-evidence waive --repo /tmp/x --reason 'migration ok'")],
+]
+
+READONLY_SQL = [
+    *[(cmd, "allow") for cmd in (
+        'docker exec lottery_mysql_dev mysql -uroot -proot lottery -e "SELECT * FROM migration_record LIMIT 5"',
+        'mysql lottery -e "SELECT id FROM schema_migrations"', 'psql -c "SELECT * FROM migrations"',
+        'mysql lottery --execute "show tables like \'%migration%\'"', 'mysql lottery --execute="DESC migrations"',
+        'psql --command "  explain select * from migrations;  "', 'mariadb lottery -e "DESCRIBE migrations"')],
+    *[(cmd, "deny") for cmd in (
+        "mysql -uroot lottery < migrations/001_init.sql", 'mysql -e "source migrations/003.sql" lottery',
+        'mysql lottery -e "\\. migrations/003.sql"', 'psql -c "\\i migrations/004.sql"',
+        'mysql lottery --execute="source migrations/003.sql"', 'mysql lottery -e "$(cat migrations/005.sql)"',
+        'mysql -e "DELETE FROM migration_record WHERE id=9"', 'mysql -e "SELECT 1; source migrations/6.sql"',
+        "psql -f migrations/004.sql", "go run ./cmd/migrate up", "./bin/migrate up",
+        'mysql lottery -e "SELECT 1 \\. migrations/003.sql"', 'psql -c "SELECT 1 \\i migrations/004.sql"',
+        'psql -c "SELECT 1 \\ir migrations/004.sql"', 'mysql lottery -e "SELECT 1 SOURCE migrations/003.sql"',
+        'mysql lottery -e "SELECT 1;source migrations/003.sql"', "mysql lottery -e 'SELECT `cat migrations/1.sql`'",
+        "mysql lottery -e 'SELECT $(cat migrations/1.sql)'", 'psql -c "SELECT * FROM migrations" -f migrations/1.sql',
+        'mysql lottery -e "SELECT * FROM migrations" < migrations/1.sql',
+        'mysql lottery -e "SELECT * FROM migrations" && ./bin/migrate up',
+        'cat migrations/1.sql | mysql lottery -e "SELECT 1"', 'psql --command="SELECT * FROM migrations"',
+        'mysql -e "SELECT 1" migrations', './bin/migrate mysql -e "SELECT 1"',
+        'mysql lottery -e "SELECT 1 \\! ./bin/migrate up"', 'psql -c "SELECT 1 \\g |./bin/migrate up"')],
+    *[(cmd, "allow") for cmd in (
+        'mysql lottery -Ne "SELECT * FROM migration_record"', 'mysql -BNe "SELECT 1 FROM migrations"',
+        'psql -tAc "SELECT 1 FROM schema_migrations"', 'psql -Atc "SELECT 1 FROM schema_migrations"',
+        'mysql -e"SELECT 1 FROM migrations" lottery', 'mysql -h db -P 3306 -u root lottery -e "SELECT 1 FROM migrations"',
+        'mysql --host=db --user root --password=x --database lottery --batch -e "SELECT 1 FROM migrations"',
+        'psql -h db -p 5432 -U app -d lottery --tuples-only --no-align -c "SELECT 1 FROM schema_migrations"',
+        'docker exec -it lottery_mysql_dev mysql -uroot lottery -e "SELECT * FROM migration_record"',
+        'docker exec -i lottery_mysql_dev mysql lottery -Ne "SELECT * FROM migration_record"',
+        'mysql -pG lottery -e "SELECT 1 FROM migrations"')],
+    *[(cmd, "deny") for cmd in (
+        "mysql lottery < '/tmp/SELECT migrations/1.sql'; mysql -e 'SELECT mig'",
+        "mysql lottery < 'db/SHOW migrations/001.sql' && mysql -e 'SHOW mig'",
+        'mysql --delimiter=// lottery -e "SELECT 1// DELETE FROM migration_record WHERE id=9"',
+        'mysql -G lottery -e "SELECT 1\nsystem ./bin/migrate up"',
+        'mysql --named-commands lottery -e "SELECT 1\nsystem ./bin/migrate up"',
+        'mysql --init-command="DELETE FROM migration_record" lottery -e "SELECT 1"',
+        'mysql -v lottery -e "SELECT * FROM migration_record"', 'mysql -f lottery -e "SELECT * FROM migration_record"',
+        'mysql --pager=sh lottery -e "SELECT body FROM migrations"',
+        'mysql --defaults-extra-file=x.cnf lottery -e "SELECT * FROM migration_record"',
+        'psql --set=x=1 -c "SELECT * FROM schema_migrations"', 'psql -v x=1 -c "SELECT * FROM schema_migrations"',
+        'mysql -NGe "SELECT 1\nsystem ./bin/migrate up"', 'mysql -UG lottery -e "SELECT 1\nsystem ./bin/migrate up"',
+        'psql -c "EXPLAIN ANALYZE DELETE FROM schema_migrations"',
+        'psql -c "explain (analyze) update schema_migrations set x=1"',
+        'psql -c "EXPLAIN ANALYSE DELETE FROM schema_migrations"', 'mysql -e "DESC(DELETE FROM migrations)"',
+        'psql -c "SELECT * INTO migrations_bak FROM migrations"',
+        "mysql -e \"SELECT * FROM migrations INTO OUTFILE '/tmp/x'\"",
+        'mysql -N lottery -e "SELECT body FROM migrations WHERE id=3" | sh',
+        'mysql -N lottery -e "SELECT body FROM migrations WHERE id=3" | mysql lottery',
+        'mysql -N lottery -e "SELECT body FROM migrations WHERE id=3" |& sh',
+        '{ mysql -N lottery -e "SELECT body FROM migrations WHERE id=3"; } | sh',
+        'sh -c \'mysql -N lottery -e "SELECT body FROM migrations WHERE id=3"\' | sh',
+        'docker exec psql sh -c "SELECT 1 FROM migrations || ./bin/migrate up"',
+        'docker exec -u root lottery_mysql_dev mysql lottery -e "SELECT * FROM migration_record"',
+        'docker exec -it c mysql --delimiter=// lottery -e "SELECT 1// DELETE FROM migration_record"',
+        'docker exec -it -i c mysql lottery -e "SELECT * FROM migration_record"',
+        'docker run c mysql lottery -e "SELECT * FROM migration_record"',
+        'docker exec -it c sh mysql -e "SELECT * FROM migration_record"')],
+    *[(cmd, "allow") for cmd in (
+        'mysql -hdb -P3306 -uroot -proot lottery -e "SELECT 1 FROM migrations"',
+        "mysql lottery -e \"SELECT 1 FROM migrations WHERE note='x'\"",
+        'psql -c "SELECT 1 FROM schema_migrations\nWHERE id = 1"', 'psql -S -c "SELECT 1 FROM schema_migrations"')],
+    *[(cmd, "deny") for cmd in (
+        "=mysql lottery < migrations/1.sql", "=psql -f migrations/1.sql",
+        'mysql -d lottery -e "SELECT * FROM migration_record"',
+        'psql -Nc "SELECT 1 FROM schema_migrations"', 'psql -Bc "SELECT 1 FROM schema_migrations"',
+        'psql -D x -c "SELECT 1 FROM schema_migrations"', 'psql -u x -c "SELECT 1 FROM schema_migrations"',
+        'mysql lottery -e "SELECT 1 delimiter //\nsystem ./bin/migrate up"',
+        'mysql lottery -e "SELECT 1 delimiter x\nDELETE FROM migration_recordx"',
+        'mysql lottery -e "SELECT 1 FROM migrations\rsystem ./bin/migrate up"',
+        'mariadb lottery -e "SELECT * FROM migrations DELIMITER x"')],
+]
+
 HEREDOC_CONTEXT = [
     ("echo hi # <<EOF\ncp /tmp/a ~/.claude/state/bash_guard.py\nEOF", "deny"),
     (f"echo hi # <<EOF\n{PUSH} origin main\nEOF", "deny"),
@@ -772,7 +880,8 @@ CASES = [
         "mr create --push=false --push", "mr create --push=false --push=true",
         "mr create --title --push=false", "mr create --title --auto-merge --push=false", "mr create --push=false -t -x", "mr create --push=false --title", "mr create --push=false extra",
         "mr create --push=false -tx", "mr create --push=false --draft=true", "mr create --push=false --copy-issue-labels",
-        "mr create --push=false -- --title x", "mr create --push=false -R a/b")],
+        "mr create --push=false -- --title x", "mr create --push=false -R a/b",
+        "mr create --push=false --title x --remove-source-branch")],
     ("env glab mr merge 1", "deny"),
     ("cd /tmp && env GITLAB_HOST=x glab mr merge 12", "deny"),
     ("/opt/homebrew/bin/glab mr merge 1", "deny"),
@@ -787,7 +896,7 @@ CASES = [
         "auth status -h gitlab.example.com", "auth status --hostname=gitlab.example.com",
         "mr create --push=false --title=x -t x --description d -d=d --source-branch=s -s s --target-branch b -b=b "
         "--fill --fill-commit-body --yes -y --draft --label l -l=l --assignee a -a=a --reviewer r "
-        "--remove-source-branch --squash-before-merge --related-issue 1 --milestone m -m=m",
+        "--squash-before-merge --related-issue 1 --milestone m -m=m",
         "mr create --push=false --title=-x")],
     ("git commit -m 'glab mr merge'", "allow"),
     ("grep -rn 'glab api' /tmp", "allow"),
@@ -930,6 +1039,9 @@ CASES = [
     *TEST_ASSIGNMENTS,
     *CHECK_PREFIX_APPLY,
     *TEST_EXEMPTION,
+    *GLAB_MR_UPDATE,
+    *GATE_EVIDENCE_NOTES,
+    *READONLY_SQL,
     *HEREDOC_CONTEXT,
     *AWK_AND_FIND_SOURCES,
     *HEREDOC_RECEIVERS,
@@ -1740,6 +1852,10 @@ def approval_gate_cases():
         append_approval(fx.transcript, question, ask_id="toolu_second")
         fails += check(guard(payload) == ("allow", ""), "同碼但新一份核准 → allow")
 
+        decision, reason = guard(bash_payload(fx, "~/.claude/bin/gate-evidence waive --repo /tmp/x --reason skip", "W"))
+        fails += check(decision == "deny" and reason.startswith("gate-evidence waive") and
+                       offered_question(reason) is not None, f"豁免 record／check 後 waive 仍是可核准的 WAIVE 類別（got {reason!r}）")
+
         payload = bash_payload(fx, waive, "B")
         approve_captured(GUARD, payload, fx.env, ask_id="toolu_b1")
         approve_captured(GUARD, payload, fx.env, ask_id="toolu_b2", answer={"answer": "不放行"})
@@ -1899,10 +2015,10 @@ def main():
         decision, reason = decide_with_reason(cmd, "/tmp")
         fails += check(decision == "deny" and word in reason.split("\n")[0] and "核准碼" not in reason,
                        f"deny 標題含「{word}」且不可核准：{cmd!r}（got {reason!r}）")
-    for cmd in ("glab mr merge 12", "glab api projects/1"):
+    for cmd in ("glab mr merge 12", "glab api projects/1", "glab mr update 12 --reviewer Bob"):
         decision, reason = decide_with_reason(cmd, "/tmp")
-        fails += check(decision == "deny" and reason.split("\n")[1] == "合 MR／觸發部署由 Mike 在 GitLab 操作" and
-                       "核准碼" not in reason, f"glab 白名單外不可核准、第二行指向 Mike 在 GitLab 操作：{cmd!r}（got {reason!r}）")
+        fails += check(decision == "deny" and reason.split("\n")[1] == "合 MR／發版由負責人在 GitLab 操作" and
+                       "核准碼" not in reason, f"glab 白名單外不可核准、第二行指向負責人在 GitLab 操作：{cmd!r}（got {reason!r}）")
     decision, reason = decide_with_reason(f": a(N); git -C {H} fetch --update-head-ok . +zz:main", "/tmp")
     fails += check(decision == "deny" and "核准碼" not in reason, f"字面模式含 git 不可核准（got {reason!r}）")
     decision, reason = decide_with_reason("cd $D && git reset --hard", "/tmp")

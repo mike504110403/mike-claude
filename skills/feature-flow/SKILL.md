@@ -114,7 +114,7 @@ git worktree add ../<repo名>-wt-<task-slug> -b wt/<需求slug>/<task-slug> feat
 
 ### 上正式站（負責人統一發版）
 
-- MR 開著就好；**未完成維持 Draft**，Mike 說可以發版才取消 Draft（Mike 在 GitLab 按，或 `! cd <主checkout> && glab mr update <n> --ready`；守衛擋大腦跑 `glab mr update`）。
+- MR 開著就好；**未完成維持 Draft**，Mike 說可以發版才取消 Draft，由大腦跑 `cd <主checkout> && glab mr update <功能分支> --ready`（或 Mike 在 GitLab 按）。
 - 上線後要再改：從最新 `origin/<P>` 開一條新的功能分支，不沿用已上線的分支。
 - Mike 通知已上線：`git -C <主checkout> fetch origin` → `git -C <主checkout> merge-base --is-ancestor <功能分支> origin/<P>` exit 0 才算落地 → 三清照階段四第 8 步（本地分支留著，負責人處理遠端）；不是 exit 0（例：負責人用 squash 合）→ 回報 Mike 確認，不卡流程。
 

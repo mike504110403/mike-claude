@@ -828,7 +828,7 @@ assert_contains "JS：獨立的 test( 仍被抓到" "$(section 測試弱化訊�
 assert_not_contains "JS：obj.it( 不當成測試名" "$(section 測試弱化訊號)" "hidden"
 
 echo "--- 紀錄大小 ---"
-skip "最壞情況紀錄大小與 reviewer_gate 收下（7 項）" "fixture 路徑超過 MAX_PATH，PC 也沒有 reviewer_gate；上限邏輯由下方 DS_MODULE 兩案守"
+skip "最壞情況紀錄大小與 reviewer_gate 收下（6 個斷言）" "fixture 路徑超過 MAX_PATH，PC 也沒有 reviewer_gate；上限邏輯由下方 DS_MODULE 兩案守"
 if false; then
 echo "--- 紀錄大小：最壞情況仍被 reviewer_gate 收下 ---"
 HOOK_GATE="$(cd "$(dirname "$0")/../.." && pwd)/hooks/reviewer_gate.py"

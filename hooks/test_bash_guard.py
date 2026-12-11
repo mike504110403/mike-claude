@@ -1717,6 +1717,11 @@ def approval_record_cases():
              with_ask(lambda i: i["questions"][0]["options"][0].update(preview="實際執行 git status"))),
             ("isSidechain true → 不放行", False, lines(answer={"sidechain": True})),
             ("entrypoint 不是 cli（sdk-cli 代答）→ 不放行", False, lines(answer={"entrypoint": "sdk-cli"})),
+            ("entrypoint t3-code（T3 介面作答）→ 放行", True, lines(answer={"entrypoint": "t3-code"})),
+            ("entrypoint sdk-ts → 不放行", False, lines(answer={"entrypoint": "sdk-ts"})),
+            ("entrypoint 是陣列 → 不放行", False, lines(answer={"entrypoint": ["t3-code"]})),
+            ("isSidechain true 且 entrypoint t3-code → 不放行", False,
+             lines(answer={"sidechain": True, "entrypoint": "t3-code"})),
             ("permissionDecision.source 是 hook（hook 代答）→ 不放行", False, lines(answer={"source": "hook"})),
             ("含 afkTimeoutMs → 不放行", False, lines(answer={"extra_result": {"afkTimeoutMs": 60000}})),
             ("含 response → 不放行", False, lines(answer={"extra_result": {"response": "放行"}})),
@@ -1736,6 +1741,14 @@ def approval_record_cases():
     for key in ("entrypoint", "permissionDecision"):
         answer = {k: v for k, v in json.loads(lines()[1]).items() if k != key}
         fails += check(not granted_with([lines()[0], json.dumps(answer, ensure_ascii=False)]), f"作答缺 {key} → 不放行")
+    trailing_request = request_for({"tool_name": "Write", "cwd": "/Users/x/repo", "transcript_path": "/nonexistent/t.jsonl",
+                                    "tool_input": {"file_path": "/Users/x/repo/a.txt", "content": "x\n"}})
+    trailing = approval.approval_question(trailing_request)
+    fails += check(trailing.endswith("  "), "內容以換行結尾 → 題目尾端是空白")
+    for entrypoint, expected in (("t3-code", True), ("cli", False)):
+        stripped_key = {"entrypoint": entrypoint, "extra_result": {"answers": {trailing.strip(): "放行"}}}
+        fails += check(granted_with(lines(asked=trailing, answer=stripped_key), request=trailing_request) is expected,
+                       f"{entrypoint} 作答 key 是 strip 後題目 → {'放行' if expected else '不放行'}")
     mismatched = [json.dumps(ask_record("toolu_q", question + "？")),
                   json.dumps(answer_record("toolu_q", question, answered))]
     fails += check(not granted_with(mismatched), "tool_use 問的題目與作答的題目不同 → 不放行")

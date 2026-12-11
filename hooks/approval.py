@@ -20,7 +20,8 @@ ASK_INPUT_KEYS = {"questions"}
 ASK_QUESTION_KEYS = {"question", "header", "options", "multiSelect"}
 ASK_OPTION_KEYS = {"label", "description"}
 ANSWER_RESULT_KEYS = {"questions", "answers", "annotations"}
-HUMAN_ENTRYPOINT = "cli"
+T3_ENTRYPOINT = "t3-code"
+HUMAN_ENTRYPOINTS = ("cli", T3_ENTRYPOINT)
 HUMAN_DECISION_SOURCE = "user_temporary"
 TOOL_USE_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 SIMPLE_WORD = r"[A-Za-z0-9_./:@=+,~-]+"
@@ -124,9 +125,15 @@ def use_result(record):
     return result if record.get("type") == "user" and isinstance(result, dict) else None
 
 
+def answer_key(record, question):
+    # T3 Code 以 question.trim() 當題目 id 與作答 key（app.asar 的 claudeUserInputQuestions）
+    return question.strip() if record.get("entrypoint") == T3_ENTRYPOINT else question
+
+
 def answers_to(record, question):
     result = use_result(record)
-    return result is not None and isinstance(result.get("answers"), dict) and question in result["answers"]
+    return result is not None and isinstance(result.get("answers"), dict) and \
+        answer_key(record, question) in result["answers"]
 
 
 def only_keys(value, allowed):
@@ -152,7 +159,7 @@ def is_approval_ask(item, question):
 
 def answered_by_human(record):
     decision = record.get("permissionDecision")
-    return record.get("isSidechain") is not True and record.get("entrypoint") == HUMAN_ENTRYPOINT and \
+    return record.get("isSidechain") is not True and record.get("entrypoint") in HUMAN_ENTRYPOINTS and \
         isinstance(decision, dict) and decision.get("source") == HUMAN_DECISION_SOURCE
 
 
@@ -161,9 +168,10 @@ def answer_approves(record, question):
     if result is None or not answered_by_human(record) or not only_keys(result, ANSWER_RESULT_KEYS) or \
             not isinstance(result.get("questions"), list) or not isinstance(result.get("answers"), dict):
         return False
+    key = answer_key(record, question)
     annotations = result.get("annotations", {})
-    note = annotations.get(question, {}) if isinstance(annotations, dict) else None
-    return isinstance(note, dict) and "unanswered" not in note and result["answers"].get(question) == APPROVE
+    note = annotations.get(key, {}) if isinstance(annotations, dict) else None
+    return isinstance(note, dict) and "unanswered" not in note and result["answers"].get(key) == APPROVE
 
 
 def answered_at(record):

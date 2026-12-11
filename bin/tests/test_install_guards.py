@@ -25,7 +25,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 WORKTREE = os.path.dirname(os.path.dirname(HERE))
 INSTALLER = os.path.join(WORKTREE, "bin", "install-guards")
 GUARD_FILES = ("hooks/bash_guard.py", "hooks/file_guard.py", "hooks/remote_access_guard.py", "hooks/reviewer_gate.py",
-               "hooks/approval.py", "hooks/push_command.py", "hooks/prod_targets.json", "hooks/branch_policy.json", "bin/gate-evidence", "bin/push-plan",
+               "hooks/answer_guard.py", "hooks/approval.py", "hooks/push_command.py", "hooks/prod_targets.json", "hooks/branch_policy.json", "bin/gate-evidence", "bin/push-plan",
                "bin/verify-run")
 HOOK_PYTHON = "/Library/Developer/CommandLineTools/usr/bin/python3"
 SUDO = "/usr/bin/sudo"
@@ -36,7 +36,8 @@ SELF_COMMAND = f"{HOOK_PYTHON} -I -S -B ~/.claude/bin/install-guards"
 DROP_IN_NAME = "50-mike-guards.json"
 DROP_IN = f"managed-settings.d/{DROP_IN_NAME}"
 EXPECTED_HOOKS = [("Bash|Monitor", "bash_guard.py", 10), ("Bash|Monitor", "remote_access_guard.py", 5),
-                  ("Edit|Write|MultiEdit|NotebookEdit", "file_guard.py", 10), ("Agent|Task", "reviewer_gate.py", 10)]
+                  ("Edit|Write|MultiEdit|NotebookEdit", "file_guard.py", 10), ("Agent|Task", "reviewer_gate.py", 10),
+                  ("mcp__.*__(t3_pending_request(_respond)?|tool_call)", "answer_guard.py", 5)]
 INSTALL_BINARIES = {"/bin/mkdir", "/bin/rm", "/bin/cp", "/bin/ln"}
 ROLLBACK_BINARIES = {"/bin/rm", "/bin/cp", "/bin/ln"}
 HOSTS_BINARIES = {"/bin/mkdir", "/bin/rm", "/bin/cp", "/usr/sbin/chown", "/bin/chmod"}
@@ -270,7 +271,12 @@ def check_drop_in(box):
           f"drop-in 只有 env 與 hooks.PreToolUse（got {sorted(data)}）")
     check(data["env"] == {"CLAUDE_CODE_SHELL_PREFIX": "", "REMOTE_HOSTS_FILE": ""},
           f"drop-in env 清空 CLAUDE_CODE_SHELL_PREFIX 與 REMOTE_HOSTS_FILE（got {data['env']}）")
-    check(actual == EXPECTED_HOOKS, f"drop-in 四項 matcher／守衛／timeout（got {actual}）")
+    check(actual == EXPECTED_HOOKS, f"drop-in 五項 matcher／守衛／timeout（got {actual}）")
+    answer_matchers = [matcher for matcher, script, _ in actual if script == "answer_guard.py"]
+    for tool, expected in (("mcp__t3-code__t3_pending_request", True), ("mcp__t3-code__t3_pending_request_respond", True),
+                           ("mcp__t3-code__tool_call", True), ("mcp__t3-code__t3_queue", False)):
+        check([bool(re.fullmatch(m, tool)) for m in answer_matchers] == [expected],
+              f"answer_guard matcher fullmatch {tool} → {expected}（got {answer_matchers}）")
     check(all(h["type"] == "command" and h["onFailure"] == "block" for e in entries for h in e["hooks"]),
           "drop-in 每項 type command、onFailure block")
     expected = [f'{HOOK_PYTHON} -I -S -B "{box.prefix}/guards/hooks/{script}"' for _, script, _ in EXPECTED_HOOKS]

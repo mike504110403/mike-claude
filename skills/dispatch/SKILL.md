@@ -61,7 +61,7 @@ description: 派工 lane：超出 /direct（多線意圖、需派工、跨 repo�
 - **brief 寫完直接派工**：前提是邊界卡已給 Mike 點頭；BRAIN-CHECKLIST 自檢照做、事實斷言照舊動筆前開檔驗。**只有 brief 涉及金流、認證授權、DB migration、守衛（`hooks/`／`bin/` 的 gate 類程式與其規則）時**，才在派 implementer 的**同一則訊息**並行派 brief-reviewer（影子，in-process subagent，報告＝最終回覆）審同一份 brief——影子報 **BLOCKER** → 立即 TaskStop 該工人、修 brief 重派；MAJOR/minor → 攢到該工人 /verify 驗收時一併處理，不中斷工人；必須在工人 commit 前落實的，追加到 brief 檔尾「## 補充」節（implementer 每次 commit 前會重讀）。其餘 brief 不派影子。**只在該 brief 第一次派工時並行派；修正輪（brief 依 review 打回補第 N 輪）不再派影子，靠 review chain 把關**。影子屬「不必逐個親驗」類（上限 8），不佔實作工人名額。
 - **派工前環境前提親驗**：brief 工作環境欄引用的環境事實（DB／容器／服務位址）派工當下驗一次——環境狀態要驗不要記；前提已失效就先修環境或改 brief，別讓工人自行起 infra。
 - 分支與 worktree 一律走 /feature-flow（先 /sync-dev）。
-- `run_in_background: true` 平行派工；**派工形式（預設 in-process subagent）**、命名、單波上限、模型選配依本 skill「派工紀律」節與全域「模型選配」。
+- 平行派工（CLI 下 `run_in_background: true`；T3 下原生 Agent 用 `false`、同一則訊息並行派出，背景代理走 `delegate_task`）；**派工形式（預設 in-process subagent）**、命名、單波上限、模型選配依本 skill「派工紀律」節與全域「模型選配」。
 
 ### 3. 驗收（done ≠ done）
 
@@ -81,7 +81,7 @@ description: 派工 lane：超出 /direct（多線意圖、需派工、跨 repo�
 
 ## 派工紀律（全域唯一 source；/review-chain、/diagnose 只引用）
 
-- **派工形式**：**所有角色預設 in-process subagent**（implementer 含在內）——implementer／scout-read／scout-trace／janitor／brief-reviewer／四個 reviewer／bruno-sync 工人／臨時 prompt 診斷，Agent 呼叫**不帶 `name`**、`description` 寫「任務-角色」、`run_in_background: true`。具名 teammate 只在 Mike 點名時才派（帶 `name`「任務-角色」）；T3 下要另一個 provider 的模型或背景代理用 `delegate_task`，判準照 T3 orchestration 系統指示，這裡不重抄。subagent 的**最終回覆就是報告**；續聊用 SendMessage 帶 agent id；急停 TaskStop 帶 id；盤點用 TaskList；**不用 TaskOutput**（會把整段 transcript 倒進大腦 context），進度等完成通知或 SendMessage 問。
+- **派工形式**：**所有角色預設 in-process subagent**（implementer 含在內）——implementer／scout-read／scout-trace／janitor／brief-reviewer／四個 reviewer／bruno-sync 工人／臨時 prompt 診斷，Agent 呼叫**不帶 `name`**、`description` 寫「任務-角色」；`run_in_background` 依環境：CLI 下 `true`，T3 下 `false`、在同一則訊息並行派出，要背景代理或另一個 provider 的模型改走 `delegate_task`（判準照 T3 orchestration 系統指示，這裡不重抄）。具名 teammate 只在 Mike 點名時才派（帶 `name`「任務-角色」）。subagent 的**最終回覆就是報告**；續聊用 SendMessage 帶 agent id；急停 TaskStop 帶 id；盤點用 TaskList；**不用 TaskOutput**（會把整段 transcript 倒進大腦 context），進度等完成通知或 SendMessage 問。
 - **同時上限**按「大腦要不要逐個親驗」分（真瓶頸是大腦串行驗收）：要逐個親驗（實作工人）**5**，隊列積壓就降；不必逐個親驗（探路／掃描／文件）**8**；動用 chrome-devtools MCP 的 agent **同時 1**（共用選頁指標）。
 - **探路要不要派**：改動面 ≤3 檔、本 session 已讀過相關碼、或單一 grep 可得答案 → **大腦直讀**（片段形式，證據卡格式同 agent 檔）；跨模組呼叫鏈、不熟的 repo、要枚舉多處消費者 → 派 **scout-read**（取值）／**scout-trace**（判讀）。派了的報告仍是線索不是事實，brief 引用前只驗它引用的 `檔案:行號`。**有 graft 圖的 repo 探路一律先查圖**（`graft callers`／`graft grep`／`graft skeleton`，見 /graft）——「枚舉多處消費者」不再是派 scout-read 的理由；派 scout-trace 時把 graft 輸出附進 prompt。
 - **未動工即死**：背景具名工人零 commit、inbox 未讀，同工程累計 ≥2 次 → 視同派工基礎設施異常，停止再派背景工人，改同步派工或大腦親實作，不第三次重試。

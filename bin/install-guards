@@ -83,7 +83,7 @@ DROP_IN_NAME = "50-mike-guards.json"
 DROP_IN_LABEL = f"managed-settings.d/{DROP_IN_NAME}"
 DROP_IN_ENV = {"CLAUDE_CODE_SHELL_PREFIX": "", "REMOTE_HOSTS_FILE": ""}
 GUARD_FILES = ("hooks/bash_guard.py", "hooks/file_guard.py", "hooks/remote_access_guard.py", "hooks/reviewer_gate.py",
-               "hooks/approval.py", "hooks/push_command.py", "hooks/prod_targets.json", "hooks/branch_policy.json", "bin/gate-evidence", "bin/push-plan",
+               "hooks/answer_guard.py", "hooks/approval.py", "hooks/push_command.py", "hooks/prod_targets.json", "hooks/branch_policy.json", "bin/gate-evidence", "bin/push-plan",
                "bin/verify-run")
 GUARD_DIRS = tuple(sorted({os.path.dirname(rel) for rel in GUARD_FILES}))
 TREE_MODE = "40000"
@@ -119,6 +119,7 @@ MANAGED_HOOKS = (
     ManagedHook("Bash|Monitor", "remote_access_guard.py", 5),
     ManagedHook("Edit|Write|MultiEdit|NotebookEdit", "file_guard.py", 10),
     ManagedHook("Agent|Task", "reviewer_gate.py", 10),
+    ManagedHook("mcp__.*__(t3_pending_request(_respond)?|tool_call)", "answer_guard.py", 5),
 )
 
 

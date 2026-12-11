@@ -32,19 +32,24 @@ PROD = make_repo("prod", "https://github.com/kay5124/RushPay.git", "main")
 NONPROD = make_repo("nonprod", "git@github.com:mike504110403/mike-claude.git", "main")
 WEDDING = make_repo("wedding", "ssh://git@github.com:22/mike504110403/wedding", "dev")
 subprocess.run(["git", "-C", PROD, "config", "alias.pp", "push"], check=True)
+FEAT = make_repo("feat", "https://github.com/kay5124/RushPay.git", "main")
+subprocess.run(["git", "-C", FEAT, "checkout", "-q", "-b", "feat"], check=True)
+REDIR = make_repo("redir", "https://github.com/kay5124/RushPay.git", "feat")
+subprocess.run(["git", "-C", REDIR, "config", "remote.origin.push", "refs/heads/feat:refs/heads/main"], check=True)
+subprocess.run(["git", "-C", REDIR, "config", "url.https://github.com/kay5124/.insteadOf", "gh:"], check=True)
 NOREPO = os.path.join(FIX, "norepo").replace("\\", "/")
 os.makedirs(NOREPO)
 
 CASES = [
     # (command, expected)
-    ("rm " + "-rf /tmp/x", "deny"),
-    ("git add " + ".", "deny"),
-    ("git branch " + "-D wt/foo", "deny"),
-    ("git clean " + "-fd", "deny"),
+    ("rm " + "-rf /tmp/x", "hard"),
+    ("git add " + ".", "hard"),
+    ("git branch " + "-D wt/foo", "hard"),
+    ("git clean " + "-fd", "hard"),
     ("git clean " + "-n", "allow"),
-    ("git reset " + "--hard HEAD", "deny"),
-    ("rm -r somedir", "deny"),
-    ("find . -name '*.tmp' " + "-delete", "ask"),
+    ("git reset " + "--hard HEAD", "paste"),
+    ("rm -r somedir", "paste"),
+    ("find . -name '*.tmp' " + "-delete", "paste"),
     ("npm run " + "commit", "ask"),
     ("npm run build", "allow"),
     ("pnpm run " + "deploy", "ask"),
@@ -52,38 +57,38 @@ CASES = [
     ("git push " + "origin dev", "ask"),
     ("go test ./...", "allow"),
     ("git status", "allow"),
-    ("git push " + "--force origin dev", "deny"),
-    ("git stash " + "pop", "deny"),
+    ("git push " + "--force origin dev", "hard"),
+    ("git stash " + "pop", "hard"),
     ("git stash list", "allow"),
-    ("npx " + "prettier .", "deny"),
+    ("npx " + "prettier .", "hard"),
     # PC 版：PowerShell / cmd 刪除
-    ("Remove-Item " + r"-Recurse -Force C:\tmp\x", "deny"),
-    (r"remove-item C:\tmp\x " + "-force -recurse", "deny"),
-    ("rm " + r"-r -fo C:\tmp\x", "deny"),
-    ("ri " + r"-Rec -Fo .\build", "deny"),
-    ("Get-Item x; Remove-Item " + "-Recurse -Force y", "deny"),
-    ("rd " + r"/s /q C:\tmp\x", "deny"),
-    ("cmd /c rmdir " + "/s /q build", "deny"),
-    ("del " + "/s /q *.log", "deny"),
-    ("Remove-Item " + r"-Recurse C:\tmp\x", "deny"),
-    ("rd " + "/s build", "deny"),
+    ("Remove-Item " + r"-Recurse -Force C:\tmp\x", "hard"),
+    (r"remove-item C:\tmp\x " + "-force -recurse", "hard"),
+    ("rm " + r"-r -fo C:\tmp\x", "hard"),
+    ("ri " + r"-Rec -Fo .\build", "hard"),
+    ("Get-Item x; Remove-Item " + "-Recurse -Force y", "hard"),
+    ("rd " + r"/s /q C:\tmp\x", "hard"),
+    ("cmd /c rmdir " + "/s /q build", "hard"),
+    ("del " + "/s /q *.log", "hard"),
+    ("Remove-Item " + r"-Recurse C:\tmp\x", "paste"),
+    ("rd " + "/s build", "paste"),
     (r"Remove-Item C:\tmp\a.txt", "allow"),
     (r"Remove-Item -Force C:\tmp\a.txt", "allow"),
     ("Get-ChildItem -Recurse -Force", "allow"),
-    ("Get-ChildItem -Recurse | Remove-Item " + "-Force", "deny"),
+    ("Get-ChildItem -Recurse | Remove-Item " + "-Force", "paste"),
     (r"Test-Path C:\tmp\rd", "allow"),
     # review 回歸（2026-10-11）：ask 不得蓋掉後面的 deny；引號包住、/s/q 連寫、ForEach-Object 管線
-    ("rm -r build && git stash " + "pop", "deny"),
-    ("Remove-Item -Recurse dist; npx " + "prettier .", "deny"),
-    ("rm -r x; git clean " + "-fdx", "deny"),
-    ('powershell -Command "Remove-Item ' + r'C:\x -Recurse -Force"', "deny"),
-    ("pwsh -c 'Remove-Item x " + "-Recurse -Force'", "deny"),
-    ('cmd /c "rd ' + r'/s /q C:\x"', "deny"),
-    ('cmd.exe /c "rmdir ' + '/s /q build"', "deny"),
-    ("rd " + r"/s/q C:\x", "deny"),
-    ("rd " + r"/S/Q C:\x", "deny"),
-    ("Get-ChildItem -Recurse | ForEach-Object { Remove-Item $_.FullName " + "-Force }", "deny"),
-    ("gci -r -Directory | " + "rmdir", "deny"),
+    ("rm -r build && git stash " + "pop", "hard"),
+    ("Remove-Item -Recurse dist; npx " + "prettier .", "hard"),
+    ("rm -r x; git clean " + "-fdx", "hard"),
+    ('powershell -Command "Remove-Item ' + r'C:\x -Recurse -Force"', "hard"),
+    ("pwsh -c 'Remove-Item x " + "-Recurse -Force'", "hard"),
+    ('cmd /c "rd ' + r'/s /q C:\x"', "hard"),
+    ('cmd.exe /c "rmdir ' + '/s /q build"', "hard"),
+    ("rd " + r"/s/q C:\x", "hard"),
+    ("rd " + r"/S/Q C:\x", "hard"),
+    ("Get-ChildItem -Recurse | ForEach-Object { Remove-Item $_.FullName " + "-Force }", "paste"),
+    ("gci -r -Directory | " + "rmdir", "paste"),
     ("docker rm -f web", "allow"),
     ("grep -rn foo src | head", "allow"),
     ("Get-ChildItem -Recurse -Filter *.py", "allow"),
@@ -96,19 +101,19 @@ CASES = [
     ("sort -r a.txt | grep remove-item", "allow"),
     ("grep -r x . | wc -l > rd.txt", "allow"),
     ("rg -r x foo | grep del", "allow"),
-    ("grep -rl foo . | xargs " + "rm", "deny"),
-    ("gci -r | % { ri $_ }", "deny"),
-    ("gci -r | " + "rd", "deny"),
+    ("grep -rl foo . | xargs " + "rm", "paste"),
+    ("gci -r | % { ri $_ }", "paste"),
+    ("gci -r | " + "rd", "paste"),
     # rm 旗標大小寫／長旗標／縮寫／後置（2026-10-12 ledger 漏擋）
-    ("rm " + "-fR x", "deny"),
-    ("rm " + "-Rf x", "deny"),
-    ("rm " + "-R -f x", "deny"),
-    ("rm " + "--recursive --force x", "deny"),
-    ("rm " + "--rec --forc x", "deny"),
-    ("rm x " + "-rf", "deny"),
-    ("cd a && rm " + "-fR b", "deny"),
-    ("rm -R x", "deny"),
-    ("rm --recursive x", "deny"),
+    ("rm " + "-fR x", "hard"),
+    ("rm " + "-Rf x", "hard"),
+    ("rm " + "-R -f x", "hard"),
+    ("rm " + "--recursive --force x", "hard"),
+    ("rm " + "--rec --forc x", "hard"),
+    ("rm x " + "-rf", "hard"),
+    ("cd a && rm " + "-fR b", "hard"),
+    ("rm -R x", "paste"),
+    ("rm --recursive x", "paste"),
     ("rm -f a.txt", "allow"),
     ("rm a.txt", "allow"),
     ("rm -- -rf", "allow"),
@@ -140,7 +145,7 @@ CASES = [
     ("shutdown /r /t 0", "ask"),
     ("dotnet build", "allow"),
     # review 回歸（2026-10-12）：rm 前綴比對不退化、docker --rm 與 PowerShell 參數不誤擋
-    ("rm " + "-rf$x dir", "deny"),
+    ("rm " + "-rf$x dir", "hard"),
     ("docker run --rm -v out:/out img sh -c 'cp " + "-rf /build/. /out'", "allow"),
     ("docker compose run --rm web pytest -rf", "allow"),
     ("docker run --rm alpine ls -R /", "allow"),
@@ -191,8 +196,8 @@ CASES = [
     ("cp windows/hooks/bash_guard.py ~/.claude/hooks/", "ask"),
     ("cat ~/.claude/settings.json", "allow"),
     ("python ~/.claude/hooks/test_bash_guard.py", "allow"),
-    ("rm x \\\n  " + "-rf", "deny"),
-    ("rm.exe " + "-rf x", "deny"),
+    ("rm x \\\n  " + "-rf", "hard"),
+    ("rm.exe " + "-rf x", "hard"),
     ("winget --disable-interactivity install Foo", "ask"),
     ("Set-ExecutionPolicy -Scope Process Bypass", "allow"),
     ("rm -f obj/HKU.cache", "allow"),
@@ -207,7 +212,7 @@ CASES = [
     ("alembic upgrade head", "ask"),
     ("python manage.py migrate", "ask"),
     ("bin/rails db:migrate", "ask"),
-    ("npx prisma migrate deploy", "deny"),
+    ("npx prisma migrate deploy", "hard"),
     ("pnpm prisma migrate deploy", "ask"),
     ("make migrate-up", "ask"),
     ("npm run migrate", "ask"),
@@ -222,145 +227,272 @@ CASES = [
     ('SCR="/c/Users/User/AppData/Local/Temp/claude/C--Users-User/abc/scratchpad/probe"; rm -r -- "$SCR" 2>/dev/null; mkdir -p "$SCR"', "allow"),
     ('rm -r /c/Users/User/AppData/Local/Temp/claude/C--Users-User/abc/scratchpad/fmtcheck', "allow"),
     ('rm -r "C:\\Users\\User\\AppData\\Local\\Temp\\claude\\C--Users-User\\abc\\scratchpad\\x"', "allow"),
-    ('rm -r /tmp/tmp.AbC123', "allow"),
-    ('rm -r /c/Users/User/AppData/Local/Temp/claude/C--Users-User/abc', "deny"),
-    ('rm -r /c/Users/User/AppData/Local/Temp/claude/C--Users-User/abc/scratchpad/../../x', "deny"),
-    ('rm -r /tmp/*', "deny"),
-    ('rm -r "$UNSET_VAR"', "deny"),
-    ('rm -r /tmp/x /c/Users/User/repo', "deny"),
-    ('rm -rf /c/Users/User/AppData/Local/Temp/claude/C--Users-User/abc/scratchpad/p', "deny"),
+    ('rm -r /tmp/tmp.AbC123', "paste"),
+    ('rm -r /c/Users/User/AppData/Local/Temp/claude/C--Users-User/abc', "paste"),
+    ('rm -r /c/Users/User/AppData/Local/Temp/claude/C--Users-User/abc/scratchpad/../../x', "paste"),
+    ('rm -r /tmp/*', "paste"),
+    ('rm -r "$UNSET_VAR"', "paste"),
+    ('rm -r /tmp/x /c/Users/User/repo', "paste"),
+    ('rm -rf /c/Users/User/AppData/Local/Temp/claude/C--Users-User/abc/scratchpad/p', "hard"),
     # PowerShell／cmd 遞迴刪除同樣只放行暫存區
     ('Remove-Item -Recurse C:\\Users\\User\\AppData\\Local\\Temp\\claude\\C--Users-User\\abc\\scratchpad\\probe', "allow"),
-    ('Remove-Item -Recurse C:\\Users\\User\\repo\\x', "deny"),
+    ('Remove-Item -Recurse C:\\Users\\User\\repo\\x', "paste"),
     ('rd /s C:\\Users\\User\\AppData\\Local\\Temp\\claude\\C--Users-User\\abc\\scratchpad\\probe', "allow"),
-    ('rd /s C:\\Users\\User\\repo', "deny"),
+    ('rd /s C:\\Users\\User\\repo', "paste"),
+    # find -delete：起點全在暫存區才放行，其餘同遞迴刪除
+    ("find /c/Users/User/AppData/Local/Temp/claude/C--Users-User/abc/scratchpad/x -name '*.tmp' -delete", "allow"),
+    ("find src /c/Users/User/AppData/Local/Temp/claude/C--Users-User/abc/scratchpad/x -delete", "paste"),
+    # 引號內、heredoc 內文、註解是資料，不是指令
+    ('git commit -m "fix: rm -r build dir"', "allow"),
+    ('git commit -m "chore: Remove-Item -Recurse dist"', "allow"),
+    ("cat > notes.md <<'EOF'\nrm -r build\nrm -rf x\nEOF", "allow"),
+    ("# rm -r build", "allow"),
+    # 但會被執行的照算：shell -c、管線餵 shell、$() 指令替換、heredoc 餵 shell
+    ('echo "rm -r build" | bash', "paste"),
+    ('git commit -m "$(rm -r build)"', "paste"),
+    ("cat <<'EOF' | bash\nrm -r build\nEOF", "paste"),
+    ("cat <<EOF\n$(rm -r build)\nEOF", "paste"),
+    ('bash -c "rm -r build"', "paste"),
 ]
 
 # 守衛 deny 類（正式分支 push、reset --hard、遞迴刪除）：(command, expected, cwd[, prod_targets 路徑])
 GIT_CASES = [
     # 正式分支 push：repo 的 remote＋分支命中 prod_targets.json
-    ("git push origin main", "deny", PROD),
+    ("git push origin main", "paste", PROD),
     ("git push origin feature/x", "ask", PROD),
-    ("git push origin HEAD", "deny", PROD),
-    ("git push origin @", "deny", PROD),
-    ("git push origin dev:main", "deny", PROD),
+    ("git push origin HEAD", "paste", PROD),
+    ("git push origin @", "paste", PROD),
+    ("git push origin dev:main", "paste", PROD),
     ("git push origin main:refs/heads/dev", "ask", PROD),
-    ("git push origin refs/heads/main", "deny", PROD),
-    ("git push origin HEAD:refs/heads/main", "deny", PROD),
-    ("git push", "deny", PROD),
-    ("git push origin", "deny", PROD),
-    ("git push -u origin main", "deny", PROD),
-    ("git push --set-upstream origin main", "deny", PROD),
-    ("git push --delete origin main", "deny", PROD),
-    ("git push -d origin main", "deny", PROD),
-    ("git push origin :main", "deny", PROD),
-    ("git push origin dev main", "deny", PROD),
-    ("git push origin dev; git push origin main", "deny", PROD),
-    ("git push origin dev && git push origin main", "deny", PROD),
-    ("git status\ngit push origin main", "deny", PROD),
-    ("git push origin main 2>&1 | tail -3", "deny", PROD),
-    ("git -C " + PROD + " push origin main", "deny", NONPROD),
-    ('git -C "' + PROD + '" push origin main', "deny", NONPROD),
-    ("cd " + PROD + " && git push origin main", "deny", NONPROD),
-    ("Set-Location " + PROD + "; git push origin main", "deny", NONPROD),
-    ("cd $SOMEWHERE && git push origin dev", "deny", NONPROD),
-    ("git push https://github.com/kay5124/RushPay main", "deny", NONPROD),
-    ("git push https://github.com/KAY5124/rushpay.git main", "deny", NONPROD),
-    ("git push git@github.com:kay5124/RushPay.git main", "deny", NONPROD),
+    ("git push origin refs/heads/main", "paste", PROD),
+    ("git push origin HEAD:refs/heads/main", "paste", PROD),
+    ("git push", "paste", PROD),
+    ("git push origin", "paste", PROD),
+    ("git push -u origin main", "paste", PROD),
+    ("git push --set-upstream origin main", "paste", PROD),
+    ("git push --delete origin main", "paste", PROD),
+    ("git push -d origin main", "paste", PROD),
+    ("git push origin :main", "paste", PROD),
+    ("git push origin dev main", "paste", PROD),
+    ("git push origin dev; git push origin main", "paste", PROD),
+    ("git push origin dev && git push origin main", "paste", PROD),
+    ("git status\ngit push origin main", "paste", PROD),
+    ("git push origin main 2>&1 | tail -3", "paste", PROD),
+    ("git -C " + PROD + " push origin main", "paste", NONPROD),
+    ('git -C "' + PROD + '" push origin main', "paste", NONPROD),
+    ("cd " + PROD + " && git push origin main", "paste", NONPROD),
+    ("Set-Location " + PROD + "; git push origin main", "paste", NONPROD),
+    ("cd $SOMEWHERE && git push origin dev", "paste", NONPROD),
+    ("git push https://github.com/kay5124/RushPay main", "paste", NONPROD),
+    ("git push https://github.com/KAY5124/rushpay.git main", "paste", NONPROD),
+    ("git push git@github.com:kay5124/RushPay.git main", "paste", NONPROD),
     ("git push https://github.com/kay5124/RushPay dev", "ask", NONPROD),
-    ("git push origin dev", "deny", WEDDING),
-    ("git push origin anything", "deny", WEDDING),
+    ("git push origin dev", "paste", WEDDING),
+    ("git push origin anything", "paste", WEDDING),
     # 分支樣式：任何 repo
-    ("git push origin prod", "deny", NONPROD),
-    ("git push origin m5-prod", "deny", NONPROD),
-    ("git push origin release-prod", "deny", NONPROD),
-    ("git push origin production", "deny", NONPROD),
-    ("git push origin x:prod", "deny", NONPROD),
+    ("git push origin prod", "paste", NONPROD),
+    ("git push origin m5-prod", "paste", NONPROD),
+    ("git push origin release-prod", "paste", NONPROD),
+    ("git push origin production", "paste", NONPROD),
+    ("git push origin x:prod", "paste", NONPROD),
     ("git push origin main", "ask", NONPROD),
     ("git push origin dev", "ask", NONPROD),
     ("git push origin prod-notes", "ask", NONPROD),
     # 判不出 → 視為正式
-    ("git push origin dev", "deny", NOREPO),
-    ("git push origin main", "deny", NONPROD, os.path.join(FIX, "missing.json")),
-    ("git push --all origin", "deny", NONPROD),
-    ("git push --mirror origin", "deny", NONPROD),
-    ("git push --tags origin", "deny", NONPROD),
-    ("git push --prune origin dev", "deny", NONPROD),
-    ("git push origin 'refs/heads/*'", "deny", NONPROD),
-    ("git push origin HEAD~1", "deny", NONPROD),
-    ("git push origin 0123abcd", "deny", NONPROD),
-    ("git push --bogus origin dev", "deny", NONPROD),
-    ("git -c push.default=matching push", "deny", NONPROD),
-    ("git --git-dir=" + PROD + "/.git push origin main", "deny", NONPROD),
-    ("GIT_DIR=x git push origin dev", "deny", NONPROD),
-    ("env GIT_WORK_TREE=x git push origin dev", "deny", NONPROD),
-    ("git pp origin dev", "deny", PROD),
-    ("git send-pack origin main", "deny", NONPROD),
-    ("git-push origin dev", "deny", NONPROD),
-    ("xargs git push origin < refs.txt", "deny", NONPROD),
-    ("timeout 30 git push origin dev", "deny", NONPROD),
-    ("git submodule foreach 'git push origin dev'", "deny", NONPROD),
-    ("git rebase -x 'git push origin dev' main", "deny", NONPROD),
-    ("echo don't && git push origin dev", "deny", NONPROD),
+    ("git push origin dev", "paste", NOREPO),
+    ("git push origin main", "paste", NONPROD, os.path.join(FIX, "missing.json")),
+    ("git push --all origin", "paste", NONPROD),
+    ("git push --mirror origin", "paste", NONPROD),
+    ("git push --tags origin", "paste", NONPROD),
+    ("git push --prune origin dev", "paste", NONPROD),
+    ("git push origin 'refs/heads/*'", "paste", NONPROD),
+    ("git push origin HEAD~1", "paste", NONPROD),
+    ("git push origin 0123abcd", "paste", NONPROD),
+    ("git push --bogus origin dev", "paste", NONPROD),
+    ("git -c push.default=matching push", "paste", NONPROD),
+    ("git --git-dir=" + PROD + "/.git push origin main", "paste", NONPROD),
+    ("GIT_DIR=x git push origin dev", "paste", NONPROD),
+    ("env GIT_WORK_TREE=x git push origin dev", "paste", NONPROD),
+    ("git pp origin dev", "paste", PROD),
+    ("git send-pack origin main", "paste", NONPROD),
+    ("git-push origin dev", "paste", NONPROD),
+    ("xargs git push origin < refs.txt", "paste", NONPROD),
+    ("timeout 30 git push origin dev", "ask", NONPROD),
+    ("git submodule foreach 'git push origin dev'", "paste", NONPROD),
+    ("git rebase -x 'git push origin dev' main", "paste", NONPROD),
+    ("echo don't && git push origin dev", "paste", NONPROD),
     # 包一層：shell -c、PowerShell、cmd、eval
-    ("bash -c 'git push origin main'", "deny", PROD),
-    ("bash -lc 'cd " + PROD + " && git push origin main'", "deny", NONPROD),
+    ("bash -c 'git push origin main'", "paste", PROD),
+    ("bash -lc 'cd " + PROD + " && git push origin main'", "paste", NONPROD),
     ('sh -c "git push origin dev"', "ask", NONPROD),
-    ('powershell -Command "git push origin main"', "deny", PROD),
-    ('pwsh -c "git push origin main"', "deny", PROD),
-    ("powershell -EncodedCommand " + base64.b64encode("git push origin main".encode("utf-16-le")).decode(), "deny", PROD),
-    ("cmd /c git push origin main", "deny", PROD),
-    ("CMD /C git push origin main", "deny", PROD),
-    ("eval 'git push origin main'", "deny", PROD),
-    ("& git push origin main", "deny", PROD),
-    ("& 'C:/Program Files/Git/cmd/git.exe' push origin main", "deny", PROD),
-    ("echo $(git push origin main)", "deny", PROD),
-    ("git.exe push origin main", "deny", PROD),
-    ("GIT_TRACE=1 git push origin dev", "deny", NONPROD),
+    ('powershell -Command "git push origin main"', "paste", PROD),
+    ('pwsh -c "git push origin main"', "paste", PROD),
+    ("powershell -EncodedCommand " + base64.b64encode("git push origin main".encode("utf-16-le")).decode(), "paste", PROD),
+    ("cmd /c git push origin main", "paste", PROD),
+    ("CMD /C git push origin main", "paste", PROD),
+    ("eval 'git push origin main'", "paste", PROD),
+    ("& git push origin main", "paste", PROD),
+    ("& 'C:/Program Files/Git/cmd/git.exe' push origin main", "paste", PROD),
+    ("echo $(git push origin main)", "paste", PROD),
+    ("git.exe push origin main", "paste", PROD),
+    ("GIT_TRACE=1 git push origin dev", "paste", NONPROD),
     # force：任何形式都硬擋
-    ("git push origin +main", "deny", NONPROD),
-    ("git push origin +dev:dev", "deny", NONPROD),
-    ("git push -uf origin dev", "deny", NONPROD),
-    ("git push --forc origin dev", "deny", NONPROD),
-    ("git push --force-with-lease=dev origin dev", "deny", NONPROD),
-    ("git push --force-if-includes origin dev", "deny", NONPROD),
-    # 不是 push
+    ("git push origin +main", "hard", NONPROD),
+    ("git push origin +dev:dev", "hard", NONPROD),
+    ("git push -uf origin dev", "hard", NONPROD),
+    ("git push --forc origin dev", "paste", NONPROD),
+    ("git push --force-with-lease=dev origin dev", "hard", NONPROD),
+    ("git push --force-if-includes origin dev", "hard", NONPROD),
+    # 不是 push：引號內、heredoc 內文、註解、其他指令的參數
     ("git commit -m 'git push later'", "allow", NONPROD),
+    ('echo "git push origin main"', "allow", PROD),
+    ('grep -rn "git push" .', "allow", PROD),
+    ('gh pr create --body "merge then git push origin main"', "allow", PROD),
+    ('git commit -m "docs: git reset --hard explained"', "allow", NONPROD),
+    ("git commit -F - <<'EOF'\ngit push origin main\ngit reset --hard\nEOF", "allow", PROD),
+    ("# git push origin main", "allow", PROD),
+    # heredoc 餵 shell、內嵌程式碼照算
+    ("bash <<'EOF'\ngit push origin main\nEOF", "paste", PROD),
+    ('python -c "import subprocess; subprocess.run([\'git\', \'push\', \'origin\', \'main\'])"', "paste", PROD),
+    ('node -e "require(\'child_process\').execSync(\'git reset --hard\')"', "paste", NONPROD),
+    # 工作目錄追不到、環境變數改 repo → 判不出
+    ("(cd " + PROD + " && git push origin main)", "paste", NONPROD),
+    ("pushd " + NONPROD + " && popd && git push origin dev", "paste", PROD),
+    ("Push-Location " + PROD + "; git push origin main", "paste", NONPROD),
+    ("cd - && git push origin dev", "paste", NONPROD),
+    ("export GIT_DIR=" + PROD + "/.git; git push origin dev", "paste", NONPROD),
+    ('$env:GIT_DIR="' + PROD + '/.git"; git push origin dev', "paste", NONPROD),
+    ("export GIT_DIR=x; bash -c 'git push origin dev'", "paste", NONPROD),
+    ("git -c alias.zz=push zz origin dev", "paste", NONPROD),
+    ("powershell -ec " + base64.b64encode("git push origin main".encode("utf-16-le")).decode(), "paste", PROD),
+    ('powershell -ExecutionPolicy Bypass -Command "git push origin main"', "paste", PROD),
+    ('powershell -ex Bypass -c "git push origin main"', "paste", PROD),
+    ('Invoke-Expression -Command "git push origin main"', "paste", PROD),
+    ('Start-Process git -ArgumentList "push origin dev"', "paste", NONPROD),
+    ("nohup git push origin dev", "ask", NONPROD),
+    ("find . -name x -exec git push origin dev \\;", "paste", NONPROD),
     ("git log --oneline origin/main..main", "allow", NONPROD),
     ("git fetch origin", "allow", NONPROD),
     # reset --hard：一律 deny
-    ("git reset --hard HEAD", "deny", NONPROD),
-    ("git reset -q --hard origin/main", "deny", NONPROD),
-    ("git -C " + PROD + " reset --hard", "deny", NONPROD),
-    ("git reset --har", "deny", NONPROD),
-    ("git reset --hard=x", "deny", NONPROD),
-    ("bash -c 'git reset --hard'", "deny", NONPROD),
-    ('powershell -Command "git reset --hard"', "deny", NONPROD),
-    ("git status; git reset --hard", "deny", NONPROD),
+    ("git reset --hard HEAD", "paste", NONPROD),
+    ("git reset -q --hard origin/main", "paste", NONPROD),
+    ("git -C " + PROD + " reset --hard", "paste", NONPROD),
+    ("git reset --har", "paste", NONPROD),
+    ("git reset --hard=x", "paste", NONPROD),
+    ("bash -c 'git reset --hard'", "paste", NONPROD),
+    ('powershell -Command "git reset --hard"', "paste", NONPROD),
+    ("git status; git reset --hard", "paste", NONPROD),
     ("git reset --keep origin/main", "allow", NONPROD),
     ("git reset --soft HEAD~1", "allow", NONPROD),
     ("git reset HEAD -- x", "allow", NONPROD),
     # 遞迴刪除：git rm -r 維持 ask（只刪受版控檔，可還原）
     ("git rm -r --cached x", "ask", NONPROD),
     ("git -C " + PROD + " rm -r docs", "ask", NONPROD),
-    ("RM -R x", "deny", NONPROD),
+    ("RM -R x", "paste", NONPROD),
 ]
 
-ASKS_KEEP = ["find . -name '*.tmp' -delete", "git checkout -- x", "git restore x", "npm run deploy",
+ASKS_KEEP = ["git rm -r docs", "git checkout -- x", "git restore x", "npm run deploy",
              "winget install Foo", "sed -i 's/x/y/' ~/.claude/hooks/bash_guard.py", "nginx -s reload", "alembic upgrade head"]
 
 fails = 0
 
 
-def run(cmd, cwd=NONPROD, prod=PROD_JSON):
+# security review 回歸（2026-12-12）
+SEC_CASES = [
+    # refspec／remote 是變數或指令替換
+    ('git push -u origin "$(git branch --show-current)"', "paste", PROD),
+    ("BRANCH=$(git rev-parse --abbrev-ref HEAD) && git push -u origin \"$BRANCH\"", "paste", PROD),
+    ("B=main; git push origin $B", "paste", NONPROD),
+    ("git push origin HEAD:${BR}", "paste", NONPROD),
+    ("git push origin %BR%", "paste", NONPROD),
+    ("$b = git branch --show-current; git push origin $b", "paste", NONPROD),
+    ("git push $REMOTE dev", "paste", NONPROD),
+    # 同一條指令先切分支
+    ("git push origin feat", "ask", FEAT),
+    ("git checkout main && git merge --ff-only feat && git push origin HEAD", "paste", FEAT),
+    ("git switch main\ngit pull --ff-only\ngit merge feat\ngit push", "paste", FEAT),
+    ("git checkout -q main && git push origin @", "paste", FEAT),
+    ("gh pr checkout 12 && git push", "paste", FEAT),
+    ("git checkout -- x && git push origin feat", "ask", FEAT),
+    ("git checkout -b feat2 && git push -u origin feat2", "ask", FEAT),
+    # 註解裡的撇號
+    ("git status  # don't panic\ngit push origin main  # it's the release", "paste", PROD),
+    ("# Don't do this\ngit push origin main", "paste", PROD),
+    ("# Don't\nrm -r D:/src/x", "paste", NONPROD),
+    ("git commit -m \"it's done\" && git push origin dev", "ask", NONPROD),
+    # find 系列與遞迴刪除 API
+    ("find D:/src/x -type f -exec rm {} \\;", "paste", NONPROD),
+    ("find D:/src/x -type f -print0 | xargs -0 rm", "paste", NONPROD),
+    ("find /c/Users/User/AppData/Local/Temp/claude/C--Users-User/abc/scratchpad/p -type f -exec rm {} +", "allow", NONPROD),
+    ("Get-ChildItem D:/src/x -Recurse -File | ForEach-Object { $_.Delete() }", "paste", NONPROD),
+    ('python -c "import shutil; shutil.rmtree(\'D:/src/x\')"', "paste", NONPROD),
+    ("node -e \"require('fs').rmSync('D:/src/x',{recursive:true})\"", "paste", NONPROD),
+    ("[System.IO.Directory]::Delete('D:/src/x', $true)", "paste", NONPROD),
+    ("(Get-Item D:/src/x).Delete($true)", "paste", NONPROD),
+    # 包一層的各種形狀
+    ("bash -c -- 'git push origin main'", "paste", PROD),
+    ("sh -c -- 'git reset --hard'", "paste", NONPROD),
+    ("sh -c -- 'rm -r D:/src/x'", "paste", NONPROD),
+    ("{ git push origin main; }", "paste", PROD),
+    ("f() { git push origin main; }; f", "paste", PROD),
+    ("! git push origin main", "paste", PROD),
+    ("if true; then git push origin main; fi", "paste", PROD),
+    ("for i in 1; do git push origin main; done", "paste", PROD),
+    ('powershell -command "& { git push origin main }"', "paste", PROD),
+    ("echo 'git push origin main' | bash", "paste", PROD),
+    ("echo 'git push origin main' | powershell -Command -", "paste", PROD),
+    ("bash <<< 'git push origin main'", "paste", PROD),
+    ("$(echo git) push origin main", "paste", PROD),
+    ("`echo git` push origin main", "paste", PROD),
+    ("& (Get-Command git) push origin main", "paste", PROD),
+    ('git tag -m "$(git push origin main)" v1', "paste", PROD),
+    ("env -C " + PROD + " git push origin dev", "paste", NONPROD),
+    ('env -S "git push origin main"', "paste", PROD),
+    ("script -qc 'git push origin main' /dev/null", "paste", PROD),
+    ("powershell -EncodedCommand " + base64.b64encode("Remove-Item -Recurse D:/x".encode("utf-16-le")).decode(), "paste", NONPROD),
+    ("powershell -EncodedCommand " + base64.b64encode("Remove-Item -Recurse -Force D:/x".encode("utf-16-le")).decode(), "hard", NONPROD),
+    # refspec 改寫、URL 形式
+    ("git push origin feat", "paste", REDIR),
+    ("git push gh:RushPay.git main", "paste", REDIR),
+    ("git push git@github.com:/kay5124/RushPay.git main", "paste", NONPROD),
+    ("git push origin heads/main", "paste", PROD),
+    # 刪除的其他寫法
+    ('"rm" -r D:/src/x', "paste", NONPROD),
+    ("rm -r /c/Users/User/AppData/Local/Temp/claude/C--Users-User/abc/scratchpad/{a,../../x}", "paste", NONPROD),
+    ("X=/c/Users/User/AppData/Local/Temp/claude/C--Users-User/abc/scratchpad/a rm -r $X", "paste", NONPROD),
+    ("git\nrm -r D:/src/x", "paste", NONPROD),
+    ("rm -r /tmp/claude", "paste", NONPROD),
+    # 例外一律擋
+    ("cd /tmp/a\x00b; git push origin main", "paste", NONPROD),
+]
+
+# PowerShell 工具送來的指令：反斜線是路徑分隔
+PS_CASES = [
+    ("Remove-Item -Recurse C:\\Users\\User\\repo\\x", "paste", NONPROD),
+    ("Remove-Item -Recurse -Force C:\\Users\\User\\repo\\x", "hard", NONPROD),
+    ("Remove-Item -Recurse C:\\Users\\User\\AppData\\Local\\Temp\\claude\\C--Users-User\\abc\\scratchpad\\p", "allow", NONPROD),
+    ("git -C " + PROD.replace("/", "\\") + " push origin main", "paste", NONPROD),
+    ("Set-Location " + PROD.replace("/", "\\") + "; git push origin main", "paste", NONPROD),
+    ("git push origin dev", "ask", NONPROD),
+    ("Microsoft.PowerShell.Management\\Remove-Item -Recurse D:\\src\\x", "paste", NONPROD),
+    ('Set-Location "D:\\src\\"; Git push origin main', "paste", PROD),
+    ("Remove-Item -Recurse /c/Users/User/AppData/Local/Temp/claude/C--Users-User/abc/scratchpad/p", "paste", NONPROD),
+]
+
+
+def run(cmd, cwd=NONPROD, prod=PROD_JSON, tool="Bash"):
+    """回傳 hard（硬擋）、paste（deny 並附貼上指令）、ask、allow；其他 deny 回 deny?。"""
     env = dict(os.environ, PC_GUARD_PROD_TARGETS=prod)
-    payload = json.dumps({"tool_input": {"command": cmd}, "cwd": cwd})
+    payload = json.dumps({"tool_name": tool, "tool_input": {"command": cmd}, "cwd": cwd})
     out = subprocess.run([sys.executable, GUARD], input=payload, capture_output=True, text=True,
                          encoding="utf-8", env=env).stdout.strip()
     if not out:
         return "allow", ""
     h = json.loads(out)["hookSpecificOutput"]
-    return h["permissionDecision"], h.get("permissionDecisionReason", "")
+    decision, reason = h["permissionDecision"], h.get("permissionDecisionReason", "")
+    if decision == "deny":
+        decision = "hard" if reason.startswith("硬擋") else "paste" if PASTE in reason else "deny?"
+    return decision, reason
 
 
 def check(cmd, expected, actual, note=""):
@@ -371,23 +503,51 @@ def check(cmd, expected, actual, note=""):
     print(f"{ok} {cmd!r} => {actual} (expected {expected}){note}")
 
 
-for cmd, expected in CASES:
-    check(cmd, expected, run(cmd)[0])
+def check_paste(cmd, cwd, reason):
+    global fails
+    head, _, rest = reason.partition("\n")
+    if not head or not rest.startswith(PASTE + cmd + "\n工作目錄：" + cwd):
+        fails += 1
+        print(f"FAIL paste reason 應為三行（原因／{PASTE}<原指令>／工作目錄：<cwd>）：{reason!r}")
 
-for case in GIT_CASES:
-    cmd, expected, cwd = case[:3]
-    prod = case[3] if len(case) > 3 else PROD_JSON
-    actual, reason = run(cmd, cwd, prod)
-    check(cmd, expected, actual, f" [cwd={os.path.basename(cwd)}]")
-    if actual == "deny" and not reason.startswith("硬擋"):
-        lines = reason.split("\n", 1)
-        if len(lines) != 2 or lines[1] != PASTE + cmd:
-            fails += 1
-            print(f"FAIL reason 第二行不是「{PASTE}<原指令>」：{reason!r}")
 
-for cmd in ASKS_KEEP:
-    check(cmd, "ask", run(cmd)[0], " [維持 ask]")
+try:
+    for cmd, expected in CASES:
+        actual, reason = run(cmd)
+        check(cmd, expected, actual)
+        if actual == "paste":
+            check_paste(cmd, NONPROD, reason)
 
-shutil.rmtree(FIX, ignore_errors=True)
+    for case in GIT_CASES:
+        cmd, expected, cwd = case[:3]
+        prod = case[3] if len(case) > 3 else PROD_JSON
+        actual, reason = run(cmd, cwd, prod)
+        check(cmd, expected, actual, f" [cwd={os.path.basename(cwd)}]")
+        if actual == "paste":
+            check_paste(cmd, cwd, reason)
+
+    for cmd, expected, cwd in SEC_CASES:
+        actual, reason = run(cmd, cwd)
+        check(cmd, expected, actual, f" [cwd={os.path.basename(cwd)}]")
+        if actual == "paste":
+            check_paste(cmd.replace("\x00", "\\x00"), cwd, reason)
+
+    _, reason = run("git push origin main && git reset --hard HEAD~3 && rm -r D:/src/x", PROD)
+    check("合併多類 reason", True, all(k in reason for k in ("正式分支", "reset --hard", "遞迴刪除")))
+    _, reason = run("git push origin main\rX\x1b[2K", PROD)
+    check("控制字元轉義", True, "\\x0d" in reason and "\\x1b" in reason and "\x1b" not in reason)
+    _, reason = run("rm -r D:/src/x", NONPROD, tool="PowerShell")
+    check("PowerShell 工具註明貼到 PowerShell", True, "請貼到 PowerShell" in reason)
+
+    for cmd, expected, cwd in PS_CASES:
+        actual, reason = run(cmd, cwd, tool="PowerShell")
+        check(cmd, expected, actual, " [PowerShell]")
+        if actual == "paste":
+            check_paste(cmd, cwd, reason)
+
+    for cmd in ASKS_KEEP:
+        check(cmd, "ask", run(cmd)[0], " [維持 ask]")
+finally:
+    shutil.rmtree(FIX, ignore_errors=True)
 print(f"\n{'ALL PASS' if fails == 0 else str(fails) + ' FAILURES'}")
 sys.exit(1 if fails else 0)

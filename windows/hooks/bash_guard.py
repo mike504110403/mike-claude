@@ -25,7 +25,7 @@ def respond(decision, reason):
     sys.exit(0)
 
 
-GIT_BEFORE = re.compile(r"\bgit(?:\.exe)?\s+(?:-\S+\s+\S+\s+)*\s?$")
+GIT_BEFORE = re.compile(r"\bgit(?:\.exe)?[ \t]+(?:-\S+[ \t]+\S+[ \t]+)*[ \t]?$")
 DELETE_ALIASES = r"(?:remove-item|ri|rm|del|erase|rd|rmdir)"
 # 指令名前可為行首、分隔符、空白或引號（powershell -Command "Remove-Item ..."、cmd /c "rd ..."）
 PS_DELETE_CMD = re.compile(r"(?:^|[;&|({\"'`]\s*|\s)" + DELETE_ALIASES + r"(?=\s)", re.IGNORECASE)
@@ -154,29 +154,51 @@ def posix_rm(cmd):
     return verdict
 
 
-# Claude 的暫存區：session scratchpad 底下的子目錄（AppData/Local/Temp/claude/<proj>/<session>/scratchpad/<x>）與 Git Bash 的 /tmp/<x>
-SCRATCH_PREFIX = re.compile(r"^(?:/[a-z]|[a-z]:)/users/[^/]+/appdata/local/temp/claude/[^/]+/[^/]+/scratchpad/[^/]+|^/tmp/[^/]+", re.IGNORECASE)
+# Claude 的暫存區：session scratchpad 底下的子目錄（AppData/Local/Temp/claude/<proj>/<session>/scratchpad/<x>）
+SCRATCH_PREFIX = re.compile(r"^(?:/[a-z]|[a-z]:)/users/[^/]+/appdata/local/temp/claude/[^/]+/[^/]+/scratchpad/[^/]+", re.IGNORECASE)
 SHELL_ASSIGN = re.compile(r"""(?:^|[;&\s])([A-Za-z_]\w*)=(?:"([^"]*)"|'([^']*)'|([^\s;&|]+))""")
 
 
 def in_scratch(token, cmd):
     """rm -r 的目標是否整個落在 Claude 暫存區內（同一指令中的簡單變數指派會先展開）。"""
-    vals = {m.group(1): next(g for g in m.groups()[1:] if g is not None) for m in SHELL_ASSIGN.finditer(cmd)}
+    vals = {m.group(1): next(g for g in m.groups()[1:] if g is not None) for m in SHELL_ASSIGN.finditer(cmd)
+            if re.match(r"[ \t]*(?:[;&|\n]|$)", cmd[m.end():])}
     t = token.strip("\"'")
     t = re.sub(r"\$\{?([A-Za-z_]\w*)\}?", lambda mm: vals.get(mm.group(1), "\0"), t)
-    if "\0" in t or "*" in t or "?" in t:
+    if "\0" in t or any(c in t for c in "*?{}[]"):
         return False
     t = t.replace("\\", "/")
+    if PS_TOOL and re.match(r"^/[a-z](/|$)", t, re.IGNORECASE):
+        return False
     if any(part == ".." for part in t.split("/")):
         return False
     return bool(SCRATCH_PREFIX.match(t))
 
 
-# ── 正式分支 push／reset --hard：分段解析指令（含 cd、git -C、shell -c 包裝），判不出一律當正式（fail-closed）──
+# ── 正式分支 push／reset --hard：分段解析指令（cd、git -C、包裝指令、shell -c），判不出一律當正式（fail-closed）──
 PROD_TARGETS = os.environ.get("PC_GUARD_PROD_TARGETS") or "D:/src/mike-claude/hooks/prod_targets.json"
 PASTE_STEP = "請 Mike 在 PC 的終端機（Git Bash 或 PowerShell）貼上執行："
 PUNCT = set(";&|()")
 REDIRECT = re.compile(r"^\d*(?:>>?|<<?|>&|&>)")
+HEREDOC = re.compile(r"(?<!<)<<(?!<)-?\s*(['\"]?)([A-Za-z_][\w-]*)\1")
+SHELL_FEED = re.compile(r"(?:^|[\s;&|(])(?:bash|sh|zsh|dash|ksh|pwsh|powershell|cmd|iex|eval|source|xargs|python\d*|py|node|perl|ruby)"
+                        r"(?:\.exe)?(?=[\s;&|)]|$)", re.IGNORECASE)
+PIPE_TO_SHELL = re.compile(r"^[^;&\n]*\|\s*(?:bash|sh|zsh|dash|ksh|pwsh|powershell|cmd|iex|invoke-expression|xargs)\b", re.IGNORECASE)
+QUOTED = re.compile(r'"(?:[^"\\]|\\.)*"|\'[^\']*\'')
+QUOTE_IS_CODE = re.compile(r"(?:\s-\w*c|\s-com\w*|\s-e\w*|\s-S|\s/[ck]|<<<|\beval|\biex|\binvoke-expression|\s-argumentlist|"
+                           r"\b(?:powershell|pwsh|bash|sh|zsh|dash|ksh|cmd)(?:\.exe)?)(?:\s+--)?\s*$", re.IGNORECASE)
+SHELLS = {"bash", "sh", "zsh", "dash", "ksh", "powershell", "pwsh", "cmd", "eval", "iex", "invoke-expression"}
+INLINE_INTERPRETERS = {"python", "python3", "py", "node", "perl", "ruby", "php", "deno", "bun"}
+WRAPPERS = {"xargs", "timeout", "nohup", "time", "command", "exec", "sudo", "doas", "nice", "ionice", "stdbuf",
+            "watch", "parallel", "flock", "unbuffer", "winpty", "start", "start-process", "busybox", "ssh", "wsl",
+            "find", "builtin", "chronic", "script", "caffeinate", "setsid", "taskset"}
+REMOTE_WRAPPERS = {"ssh", "wsl", "xargs", "parallel", "find"}
+ENV_SETTERS = {"export", "set", "declare", "typeset", "local", "readonly", "setx", "set-item", "si", "new-item", "ni",
+               "set-variable", "sv"}
+PS_VALUE_PARAMS = ("-executionpolicy", "-windowstyle", "-workingdirectory", "-configurationname", "-outputformat",
+                   "-inputformat", "-version", "-psconsolefile", "-settingsfile", "-custompipename")
+CD_CMDS = {"cd", "pushd", "chdir", "set-location", "sl", "push-location"}
+CD_RESET = {"popd", "pop-location"}
 GIT_EXEC_SUBS = {"submodule", "for-each-repo", "bisect", "rebase", "filter-branch", "filter-repo"}
 GIT_KNOWN_SUBS = {
     "add", "am", "apply", "archive", "bisect", "blame", "branch", "bundle", "cat-file", "checkout", "cherry",
@@ -185,7 +207,7 @@ GIT_KNOWN_SUBS = {
     "ls-tree", "maintenance", "merge", "merge-base", "mv", "name-rev", "notes", "pull", "range-diff", "rebase", "reflog",
     "remote", "reset", "restore", "rev-list", "rev-parse", "revert", "rm", "shortlog", "show", "show-ref",
     "sparse-checkout", "stash", "status", "submodule", "switch", "symbolic-ref", "tag", "update-index", "update-ref",
-    "version", "worktree", "write-tree", "for-each-repo", "filter-branch",
+    "version", "worktree", "write-tree", "for-each-repo", "filter-branch", "push",
 }
 PUSH_LONG = {
     "all", "branches", "mirror", "tags", "no-tags", "follow-tags", "no-follow-tags", "atomic", "no-atomic", "dry-run",
@@ -197,6 +219,22 @@ PUSH_LONG = {
 PUSH_VALUE = {"repo", "receive-pack", "exec", "push-option"}
 PUSH_FORCE = {"force", "force-with-lease", "force-if-includes"}
 PUSH_MANY = {"all", "branches", "mirror", "tags", "prune"}
+TEXT_PUSH = re.compile(r"\bgit(?:\.exe)?\b[\s\S]*\bpush\b|\bgit-(?:push|send-pack|http-push|remote-)|"
+                       r"[\"']git[\"']\s*,\s*[\"']push[\"']", re.IGNORECASE)
+TEXT_RESET = re.compile(r"\bgit(?:\.exe)?\b[^;&|\n]*?\breset\b[^;&|\n]*?(?<!\S)--h(?:a(?:r(?:d)?)?)?(?=[\s\"'`;&|)]|$)|"
+                        r"[\"']git[\"']\s*,\s*[\"']reset[\"'][^\]\)]*[\"']--hard[\"']", re.IGNORECASE)
+
+
+SHELL_KEYWORDS = {"{", "}", "!", "if", "then", "else", "elif", "do", "while", "until", "function"}
+HEAD_MOVERS = {"checkout", "switch", "rebase", "bisect"}
+DYNAMIC = re.compile(r"[$`%]")
+LOCAL_URL = re.compile(r"^(?:\.|/|~|[A-Za-z]:[\\/]|file://)")
+RECURSIVE_API = re.compile(
+    r"shutil\.rmtree\s*\(|\brmSync\s*\(|\bfs(?:\.promises)?\.rm\s*\(|remove_dir_all\s*\(|FileUtils\.rm_r|"
+    r"\bos\.RemoveAll\s*\(|::Delete\([^)]*\$true|\.Delete\(\s*\$true|\s-r\w*\b[^;\n]*\|[^;\n]*\.delete\(",
+    re.IGNORECASE)
+PS_TOOL = False
+CTX = {"raw": "", "cwd": None, "tool": "Bash"}
 
 
 class Unknown(Exception):
@@ -207,21 +245,88 @@ class Force(Exception):
     pass
 
 
-def deny_paste(headline, raw):
-    respond("deny", headline + "\n" + PASTE_STEP + raw)
+def deny_paste(reasons, raw, cwd, tool):
+    shown = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", lambda m: f"\\x{ord(m.group()):02x}", raw)
+    note = f"原指令來自 {tool} 工具，請貼到 {'PowerShell' if tool == 'PowerShell' else 'Git Bash'}"
+    if shown != raw:
+        note += "；含控制字元，已轉成 \\xNN，勿照貼，先回大腦"
+    where = f"工作目錄：{cwd}（{note}；原指令沒有 cd 時，大腦交給 Mike 前補上 cd <工作目錄> &&）" if cwd \
+        else f"工作目錄：未知（{note}）"
+    respond("deny", "擋下：" + "；".join(dict.fromkeys(reasons)) + "。\n" + PASTE_STEP + shown + "\n" + where)
+
+
+def strip_comments(text):
+    """去掉不在引號內、位於詞首的 # 到行尾（註解裡的撇號不能把後面幾行吞進引號）。"""
+    out, quote, i, n = [], None, 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == "\\" and i + 1 < n and quote != "'":
+            out.append(text[i:i + 2])
+            i += 2
+            continue
+        if quote:
+            if c == quote:
+                quote = None
+        elif c in "\"'":
+            quote = c
+        elif c == "#" and (i == 0 or text[i - 1] in " \t\n;&|("):
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def prep_delete_text(text):
+    t = mask_quotes(text)
+    t = re.sub(r"([\"'])([^\s\"']+)\1", r"\2", t)
+    return re.sub(r"microsoft\.powershell\.management[\\/]", "", t, flags=re.IGNORECASE)
+
+
+def strip_heredocs(text):
+    """heredoc 內文是資料（commit 訊息、寫檔內容），只有餵給 shell 的才當指令保留。"""
+    lines, out, i = text.split("\n"), [], 0
+    while i < len(lines):
+        line = lines[i]
+        out.append(line)
+        i += 1
+        for m in HEREDOC.finditer(line):
+            body = []
+            while i < len(lines) and lines[i].strip() != m.group(2):
+                body.append(lines[i])
+                i += 1
+            i += 1
+            expands = not m.group(1) and any("$(" in b or "`" in b for b in body)
+            if expands or SHELL_FEED.search(line):
+                out.extend(body)
+    return "\n".join(out)
+
+
+def mask_quotes(text):
+    """含空白的引號字串視為資料（commit 訊息、grep 樣式）清空；shell -c、eval、PowerShell -Command 的字串保留。"""
+    def sub(m):
+        s = m.group(0)
+        if (not re.search(r"\s", s) or QUOTE_IS_CODE.search(text[:m.start()])
+                or PIPE_TO_SHELL.match(text[m.end():]) or (s[0] == '"' and ("$(" in s or "`" in s))):
+            return s
+        return s[0] + " " * (len(s) - 2) + s[-1]
+    return QUOTED.sub(sub, text)
 
 
 def split_segments(text):
     lex = shlex.shlex(text.replace("\r\n", "\n").replace("\n", " ; "), posix=True, punctuation_chars=";&|()")
     lex.whitespace_split = True
     lex.commenters = ""
-    segs = [[]]
+    segs, seps, paren = [[]], [""], False
     for tok in lex:
         if tok and set(tok) <= PUNCT:
+            paren = paren or bool(set(tok) & set("()|"))
             segs.append([])
+            seps.append(tok)
         else:
             segs[-1].append(tok)
-    return [s for s in segs if s]
+    return [(sep, seg) for sep, seg in zip(seps, segs) if seg], paren
 
 
 def strip_redirects(tokens):
@@ -239,8 +344,8 @@ def strip_redirects(tokens):
 
 
 def exe_name(tok):
-    name = tok.strip("\"'`$(&").replace("\\", "/").rsplit("/", 1)[-1].lower()
-    return name[:-4] if name.endswith(".exe") else name
+    name = tok.strip("\"'`$(&{").replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return re.sub(r"\.(?:exe|cmd|bat|com)$", "", name)
 
 
 def resolve_dir(cwd, path):
@@ -254,11 +359,14 @@ def resolve_dir(cwd, path):
         cyg = shutil.which("cygpath")
         if not cyg:
             return None
-        r = subprocess.run([cyg, "-m", path], capture_output=True, text=True)
+        try:
+            r = subprocess.run([cyg, "-m", path], capture_output=True, text=True, timeout=4)
+        except Exception:
+            return None
         if r.returncode != 0:
             return None
         path = r.stdout.strip()
-    return os.path.normpath(os.path.join(cwd, path))
+    return os.path.normpath(os.path.join(cwd, path)).replace("\\", "/")
 
 
 def git_out(cwd, *args):
@@ -358,35 +466,42 @@ def parse_push_args(args):
     return remote, specs
 
 
-def current_branch(cwd):
+def current_branch(cwd, moved=False):
+    if moved:
+        raise Unknown("同一條指令先切換過分支")
     try:
         return git_out(cwd, "symbolic-ref", "--short", "-q", "HEAD")
     except Unknown:
         raise Unknown("HEAD 不在分支上")
 
 
-def push_destinations(cwd, remote, specs):
+def push_destinations(cwd, remote, specs, moved):
+    mode = git_config(cwd, "push.default") or "simple"
+    remote_push = git_config(cwd, f"remote.{remote}.push")
     if not specs:
-        if git_config(cwd, f"remote.{remote}.push"):
+        if remote_push:
             raise Unknown(f"remote.{remote}.push 有設定")
-        mode = git_config(cwd, "push.default") or "simple"
         if mode == "nothing":
             return []
         if mode == "matching":
             raise Unknown("push.default=matching")
-        cur = current_branch(cwd)
+        cur = current_branch(cwd, moved)
         merge = git_config(cwd, f"branch.{cur}.merge")
         if mode in ("upstream", "tracking") and merge:
             return [merge]
         return [cur]
     dsts = []
     for spec in specs:
+        if DYNAMIC.search(spec):
+            raise Unknown(f"refspec {spec} 含變數或指令替換")
         if "*" in spec:
             raise Unknown("refspec 含萬用字元")
         src, colon, dst = spec.partition(":")
+        if not colon and (remote_push or mode in ("upstream", "tracking")):
+            raise Unknown(f"refspec {spec} 沒寫目的分支，remote.{remote}.push 或 push.default={mode} 會改寫目的分支")
         if not colon or not dst:
             if src in ("HEAD", "@"):
-                dst = current_branch(cwd)
+                dst = current_branch(cwd, moved)
             elif re.search(r"[~^@{}]", src) or re.fullmatch(r"[0-9a-fA-F]{7,40}", src):
                 raise Unknown(f"refspec {spec} 沒寫目的分支")
             else:
@@ -396,15 +511,23 @@ def push_destinations(cwd, remote, specs):
 
 
 def short_ref(ref):
-    for prefix in ("refs/heads/", "refs/tags/"):
+    for prefix in ("refs/heads/", "refs/tags/", "heads/", "tags/"):
         if ref.startswith(prefix):
             return ref[len(prefix):]
     return ref
 
 
 def push_urls(cwd, remote):
+    if DYNAMIC.search(remote):
+        raise Unknown(f"remote {remote} 含變數或指令替換")
     if re.search(r"[:/\\]", remote) or remote.startswith("."):
-        return [remote]
+        try:
+            rewrites = git_out(cwd, "config", "--get-regexp", r"^url\..*\.pushinsteadof$")
+        except Unknown:
+            rewrites = ""
+        if rewrites:
+            raise Unknown("有 url.*.pushInsteadOf 設定")
+        return [git_out(cwd, "ls-remote", "--get-url", remote) or remote]
     out = git_out(cwd, "remote", "get-url", "--push", "--all", remote)
     urls = [u for u in out.splitlines() if u.strip()]
     if not urls:
@@ -412,8 +535,8 @@ def push_urls(cwd, remote):
     return urls
 
 
-def classify_push(args, cwd, repo_override):
-    """回傳 None（非正式路徑）或擋下原因；force 形式丟 Force。"""
+def classify_push(args, cwd, repo_override, moved=False):
+    """回傳 None（非正式路徑）或擋下原因；force 形式丟 Force，選項判不出丟 Unknown。"""
     remote, specs = parse_push_args(args)
     try:
         if repo_override:
@@ -422,11 +545,16 @@ def classify_push(args, cwd, repo_override):
             raise Unknown("工作目錄判不出")
         patterns, remotes = load_prod_targets()
         if remote is None:
-            cur = current_branch(cwd)
+            cur = current_branch(cwd, moved)
             remote = (git_config(cwd, f"branch.{cur}.pushRemote") or git_config(cwd, "remote.pushDefault")
                       or git_config(cwd, f"branch.{cur}.remote") or "origin")
-        dsts = [short_ref(d) for d in push_destinations(cwd, remote, specs)]
-        keys = [url_key(u) for u in push_urls(cwd, remote)]
+        dsts = [short_ref(d) for d in push_destinations(cwd, remote, specs, moved)]
+        keys = []
+        for url in push_urls(cwd, remote):
+            key = url_key(url)
+            if key is None and not LOCAL_URL.match(url):
+                raise Unknown(f"看不懂 remote URL {url}")
+            keys.append(key)
     except Unknown as e:
         return f"判不出推送目標（{e}），一律視為正式分支"
     for dst in dsts:
@@ -442,16 +570,11 @@ def git_alias_pushes(cwd, sub):
     if sub in GIT_KNOWN_SUBS or cwd is None:
         return False
     value = git_config(cwd, f"alias.{sub}")
-    return bool(value) and re.search(r"\bpush\b|send-pack|http-push", value) is not None
+    return bool(value) and re.search(r"\bpush\b|send-pack|http-push|\breset\b", value) is not None
 
 
 def hard_reset(args):
     return any(a.startswith("--h") and "hard".startswith(a[2:].split("=", 1)[0]) for a in args)
-
-
-def mentions_push(tokens):
-    text = " ".join(tokens)
-    return re.search(r"\bgit(?:\.exe)?\b[\s\S]*\bpush\b|\bgit-(?:push|send-pack|http-push|remote-)", text, re.IGNORECASE)
 
 
 def shell_payload(tokens):
@@ -459,45 +582,156 @@ def shell_payload(tokens):
     rest = tokens[1:]
     if head in ("bash", "sh", "zsh", "dash", "ksh"):
         for i, t in enumerate(rest):
-            if re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", t) and i + 1 < len(rest):
-                return rest[i + 1]
+            if re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", t):
+                j = i + 1
+                while j < len(rest) and rest[j] == "--":
+                    j += 1
+                return rest[j] if j < len(rest) else None
         return None
     if head in ("powershell", "pwsh"):
+        skip = False
         for i, t in enumerate(rest):
+            if skip:
+                skip = False
+                continue
             low = t.lower()
-            if low.startswith("-e") and len(low) >= 2 and "-encodedcommand".startswith(low) and low not in ("-ex",):
-                if i + 1 < len(rest):
-                    try:
-                        return base64.b64decode(rest[i + 1]).decode("utf-16-le")
-                    except Exception:
-                        return "git push ?"
+            if low.startswith("-e") and low != "-ep" and not (len(low) >= 3 and "-executionpolicy".startswith(low)):
+                if i + 1 >= len(rest):
+                    return "git push ?"
+                try:
+                    return base64.b64decode(rest[i + 1]).decode("utf-16-le")
+                except Exception:
+                    return "git push ?"
             if len(low) >= 2 and "-command".startswith(low):
                 return " ".join(rest[i + 1:])
+            if len(low) >= 2 and "-file".startswith(low):
+                return None
+            if low == "-ep" or any(len(low) >= 3 and p.startswith(low) for p in PS_VALUE_PARAMS):
+                skip = True
+                continue
+            if not low.startswith("-") and not low.startswith("/"):
+                return " ".join(rest[i:])
         return None
     if head == "cmd":
         for i, t in enumerate(rest):
             if t.lower() in ("/c", "/k", "/r"):
                 return " ".join(rest[i + 1:])
         return None
-    if head == "eval":
-        return " ".join(rest)
+    if head in ("eval", "iex", "invoke-expression"):
+        return " ".join(t for t in rest if not t.startswith("-"))
     return None
 
 
-def analyze_git(text, cwd, findings, depth=0):
-    """findings 收集 ("force"|"deny"|"ask"|"reset", 說明)；cwd 隨 cd 更新。"""
+def handle_git(seg, cwd, repo_override, findings, state):
+    i, git_cwd = 1, cwd
+    while i < len(seg) and seg[i].startswith("-"):
+        opt = seg[i]
+        if opt == "-C" and i + 1 < len(seg):
+            git_cwd = resolve_dir(git_cwd, seg[i + 1])
+            i += 2
+        elif opt in ("-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env"):
+            repo_override = f"git 全域選項 {opt}"
+            i += 2
+        elif opt.startswith(("--git-dir=", "--work-tree=", "--namespace=", "--exec-path=", "--config-env=", "-c")):
+            repo_override = f"git 全域選項 {opt.split('=', 1)[0]}"
+            i += 1
+        else:
+            i += 1
+    if i >= len(seg):
+        return
+    sub, args = seg[i], seg[i + 1:]
+    if sub == "push":
+        try:
+            reason = classify_push(args, git_cwd, repo_override, state["moved"])
+        except Force:
+            findings.append(("force", ""))
+            return
+        except Unknown as e:
+            findings.append(("deny", f"判不出推送目標（{e}），一律視為正式分支"))
+            return
+        findings.append(("deny", reason) if reason else ("ask", ""))
+    elif sub == "reset" and hard_reset(args):
+        findings.append(("reset", ""))
+    elif sub in ("send-pack", "http-push") or sub.startswith("remote-"):
+        findings.append(("deny", "判不出推送目標（git 底層推送指令），一律視為正式分支"))
+    elif sub in GIT_EXEC_SUBS and TEXT_PUSH.search(" ".join(args)):
+        findings.append(("deny", f"判不出推送目標（git {sub} 內含 push），一律視為正式分支"))
+    elif sub not in GIT_KNOWN_SUBS and repo_override:
+        findings.append(("deny", f"判不出推送目標（{repo_override} 下的 git {sub}），一律視為正式分支"))
+    elif git_alias_pushes(git_cwd, sub):
+        findings.append(("deny", f"判不出推送目標（git alias {sub} 會 push 或 reset），一律視為正式分支"))
+    if sub in HEAD_MOVERS and not (sub == "checkout" and "--" in args):
+        state["moved"] = True
+
+
+def inline_code(tokens):
+    for i, t in enumerate(tokens[1:], 1):
+        if re.fullmatch(r"-[a-zA-Z]*[ce]", t) and i + 1 < len(tokens):
+            return tokens[i + 1]
+    return None
+
+
+def env_sets_git(seg):
+    head = seg[0].lower()
+    if head.startswith("$env:git_") or head.startswith("[environment]::setenvironmentvariable"):
+        return True
+    if exe_name(seg[0]) in ENV_SETTERS:
+        return any(re.sub(r"^(?:env:|\$env:|-\w+\s*)", "", t, flags=re.IGNORECASE).upper().startswith("GIT_")
+                   for t in seg[1:])
+    return False
+
+
+def scan_deletes(text, findings):
+    t = prep_delete_text(text)
+    verdicts = {posix_rm(t), windows_recursive_delete(t)}
+    if "deny" in verdicts:
+        findings.append(("hard", ""))
+    elif "ask" in verdicts or find_delete_outside_scratch(t) or RECURSIVE_API.search(t):
+        findings.append(("del", ""))
+
+
+def push_word_deny(findings, why):
+    findings.append(("deny", f"判不出推送目標（{why}），一律視為正式分支"))
+
+
+def analyze_git(text, cwd, findings, depth=0, override=None, state=None):
+    """findings 收集 ("force"|"deny"|"ask"|"reset"|"hard"|"del", 說明)；cwd 隨 cd 更新，追不到就變 None。"""
+    state = state if state is not None else {"moved": False}
     if depth > 4:
-        findings.append(("deny", "判不出推送目標（包裝層數過多），一律視為正式分支"))
+        push_word_deny(findings, "包裝層數過多")
         return
     try:
-        segs = split_segments(text)
+        segs, paren = split_segments(text)
     except ValueError:
-        if re.search(r"\bgit\b[^\n]*\bpush\b", text):
-            findings.append(("deny", "判不出推送目標（指令無法斷詞），一律視為正式分支"))
+        if TEXT_PUSH.search(text):
+            if re.search(r"\s(?:--f\w*|-\w*f\w*)\b|\s\+\S", text):
+                findings.append(("force", ""))
+            push_word_deny(findings, "指令無法斷詞")
+        if TEXT_RESET.search(text):
+            findings.append(("reset", ""))
         return
-    for raw_seg in segs:
-        seg = strip_redirects(raw_seg)
-        repo_override = None
+    sticky_override = override
+    prev_seg = []
+    for sep, raw_seg in segs:
+        before, prev_seg = prev_seg, raw_seg
+        here = None
+        for k, tok in enumerate(raw_seg):
+            if tok.startswith("<<<"):
+                here = tok[3:] or (raw_seg[k + 1] if k + 1 < len(raw_seg) else "")
+        for tok in raw_seg:
+            for m in re.finditer(r"\$\((.*)\)", tok):
+                analyze_git(m.group(1), cwd, findings, depth + 1, sticky_override, state)
+        seg = strip_redirects([t for t in raw_seg if not t.startswith("<<<") and (here is None or t != here)])
+        while seg and seg[0] in SHELL_KEYWORDS:
+            seg = seg[1:]
+        while seg and seg[-1] == "}":
+            seg = seg[:-1]
+        if not seg or seg[0].startswith("#"):
+            continue
+        repo_override = sticky_override
+        if env_sets_git(seg):
+            sticky_override = "指令中設定了 GIT_* 環境變數"
+            continue
         while seg and re.match(r"^[A-Za-z_]\w*=", seg[0]):
             if seg[0].upper().startswith("GIT_"):
                 repo_override = f"指令前帶 {seg[0].split('=', 1)[0]}"
@@ -505,132 +739,189 @@ def analyze_git(text, cwd, findings, depth=0):
         if seg and exe_name(seg[0]) == "env":
             seg = seg[1:]
             while seg and (seg[0].startswith("-") or re.match(r"^[A-Za-z_]\w*=", seg[0])):
-                if seg[0].upper().startswith("GIT_"):
-                    repo_override = f"指令前帶 {seg[0].split('=', 1)[0]}"
+                t = seg[0]
+                if t in ("-S", "--split-string") or t.startswith(("-S", "--split-string=")):
+                    payload = " ".join(seg[1:]) if t in ("-S", "--split-string") else t.split("=", 1)[-1].lstrip("S-")
+                    analyze_git(payload, cwd, findings, depth + 1, repo_override, state)
+                    seg = []
+                    break
+                if t in ("-C", "--chdir", "-u", "--unset"):
+                    seg = seg[1:]
+                if t.startswith(("-C", "--chdir")):
+                    repo_override = repo_override or "env -C 切換目錄"
+                if t.upper().startswith("GIT_"):
+                    repo_override = f"指令前帶 {t.split('=', 1)[0]}"
                 seg = seg[1:]
         if not seg:
             continue
         head = exe_name(seg[0])
-        if head in ("cd", "pushd", "chdir", "set-location", "sl"):
-            args = [a for a in seg[1:] if not a.startswith("-")]
-            cwd = resolve_dir(cwd, args[0]) if args else os.path.expanduser("~")
+        if head in CD_CMDS:
+            args = [a for a in seg[1:] if a == "-" or not a.startswith("-")]
+            cwd = None if paren or not args else resolve_dir(cwd, args[-1])
             continue
-        payload = shell_payload(seg)
-        if payload is not None:
-            analyze_git(payload, cwd, findings, depth + 1)
+        if head in CD_RESET:
+            cwd = None
+            continue
+        if head in ("push", "send-pack"):
+            push_word_deny(findings, "動態產生的指令名")
+            continue
+        if head == "reset":
+            if hard_reset(seg[1:]):
+                findings.append(("reset", ""))
+            continue
+        if seg[0].startswith("$") and "=" not in seg[0] and not (len(seg) > 1 and seg[1].startswith("=")):
+            words = [t.lower() for t in seg[1:]]
+            if "push" in words or "send-pack" in words:
+                push_word_deny(findings, "變數當指令名")
+            if "reset" in words and hard_reset(seg[1:]):
+                findings.append(("reset", ""))
+            continue
+        if head in SHELLS:
+            payload = shell_payload(seg)
+            if (payload is None or payload.strip() in ("", "-")) and here is not None:
+                payload = here
+            if (payload is None or payload.strip() in ("", "-")) and "|" in sep and before:
+                payload = " ".join(before[1:])
+            if payload:
+                scan_deletes(payload, findings)
+                analyze_git(payload, cwd, findings, depth + 1, repo_override, state)
             continue
         if head in ("git-push", "git-send-pack", "git-http-push") or head.startswith("git-remote-"):
-            findings.append(("deny", "判不出推送目標（直接呼叫 git 內部推送指令），一律視為正式分支"))
+            push_word_deny(findings, "直接呼叫 git 內部推送指令")
             continue
-        if head != "git":
-            if mentions_push(seg):
-                findings.append(("deny", "判不出推送目標（git push 包在其他指令裡），一律視為正式分支"))
+        if head == "git":
+            handle_git(seg, cwd, repo_override, findings, state)
             continue
-        i, git_cwd = 1, cwd
-        while i < len(seg) and seg[i].startswith("-"):
-            opt = seg[i]
-            if opt == "-C" and i + 1 < len(seg):
-                git_cwd = resolve_dir(git_cwd, seg[i + 1])
-                i += 2
-            elif opt in ("-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env"):
-                repo_override = f"git 全域選項 {opt}"
-                i += 2
-            elif opt.startswith(("--git-dir=", "--work-tree=", "--namespace=", "--exec-path=", "--config-env=", "-c")):
-                repo_override = f"git 全域選項 {opt.split('=', 1)[0]}"
-                i += 1
+        if head in ("gh", "hub") and seg[1:3] == ["pr", "checkout"]:
+            state["moved"] = True
+            continue
+        if head in INLINE_INTERPRETERS:
+            code = inline_code(seg)
+            if code and TEXT_PUSH.search(code):
+                push_word_deny(findings, f"{head} 內嵌程式碼呼叫 git push")
+            if code and TEXT_RESET.search(code):
+                findings.append(("reset", ""))
+            continue
+        if head in ("start", "start-process"):
+            if not any(exe_name(t) in ("git", "git-push", "git-send-pack") for t in seg[1:]):
+                continue
+            rest = " ".join(seg[1:])
+            if re.search(r"\bpush\b|send-pack", rest, re.IGNORECASE):
+                push_word_deny(findings, "Start-Process 呼叫 git push")
+            if re.search(r"\breset\b[\s\S]*--h", rest):
+                findings.append(("reset", ""))
+            continue
+        if head in WRAPPERS:
+            inner_cwd = None if head in REMOTE_WRAPPERS else cwd
+            for j in range(1, len(seg)):
+                name = exe_name(seg[j])
+                if name == "git":
+                    handle_git(seg[j:], inner_cwd, repo_override, findings, state)
+                    break
+                if name in SHELLS:
+                    payload = shell_payload(seg[j:])
+                    if payload:
+                        scan_deletes(payload, findings)
+                        analyze_git(payload, inner_cwd, findings, depth + 1, repo_override, state)
+                    break
+                if name in ("git-push", "git-send-pack", "git-http-push") or name.startswith("git-remote-"):
+                    push_word_deny(findings, "直接呼叫 git 內部推送指令")
+                    break
             else:
-                i += 1
-        if i >= len(seg):
+                joined = " ".join(seg[1:])
+                if TEXT_PUSH.search(joined):
+                    push_word_deny(findings, f"{head} 包住的 git push")
+                if TEXT_RESET.search(joined):
+                    findings.append(("reset", ""))
+
+
+def find_delete_outside_scratch(cmd):
+    for m in re.finditer(r"(?<![-\w])find(?:\.exe)?\s+([^;&\n]*)", cmd):
+        body = m.group(1)
+        if not re.search(r"(?:^|\s)-delete\b|\s-exec(?:dir)?\s+(?:\S*/)?rm(?:\.exe)?\b|\|\s*xargs\b[^|]*\brm\b", body):
             continue
-        sub, args = seg[i], seg[i + 1:]
-        if sub == "push":
-            try:
-                reason = classify_push(args, git_cwd, repo_override)
-            except Force:
-                findings.append(("force", ""))
-                continue
-            except Unknown as e:
-                findings.append(("deny", f"判不出推送目標（{e}），一律視為正式分支"))
-                continue
-            findings.append(("deny", reason) if reason else ("ask", ""))
-        elif sub == "reset" and hard_reset(args):
-            findings.append(("reset", ""))
-        elif sub in ("send-pack", "http-push") or sub.startswith("remote-"):
-            findings.append(("deny", "判不出推送目標（git 底層推送指令），一律視為正式分支"))
-        elif sub in GIT_EXEC_SUBS and mentions_push(args):
-            findings.append(("deny", f"判不出推送目標（git {sub} 內含 push），一律視為正式分支"))
-        elif git_alias_pushes(git_cwd, sub):
-            findings.append(("deny", f"判不出推送目標（git alias {sub} 會 push），一律視為正式分支"))
-
-
-RAW_RESET_HARD = re.compile(r"\bgit(?:\.exe)?\b[^;&|\n]*?\breset\b[^;&|\n]*?(?<!\S)--h(?:a(?:r(?:d)?)?)?(?=[\s\"'`;&|)]|$)")
+        roots = []
+        for tok in body.split():
+            if tok.startswith(("-", "(", "!", "|")):
+                break
+            roots.append(tok)
+        if not (roots and all(in_scratch(t, cmd) for t in roots)):
+            return True
+    return False
 
 
 def main():
+    global PS_TOOL
     try:
         data = json.load(sys.stdin)
     except Exception:
         sys.exit(0)
 
     raw = (data.get("tool_input") or {}).get("command") or ""
+    cwd = data.get("cwd")
+    tool = data.get("tool_name") or "Bash"
+    PS_TOOL = tool == "PowerShell"
+    CTX.update(raw=raw, cwd=cwd, tool=tool)
     cmd = raw
-    # bash 反斜線續行接回同一行（rm x \⏎ -rf）
-    cmd = re.sub(r"\\\r?\n", " ", cmd)
+    if PS_TOOL:
+        cmd = cmd.replace("\\", "/")
+    else:
+        cmd = re.sub(r"\\\r?\n", " ", cmd)
+    body = strip_comments(strip_heredocs(cmd))
+    text = prep_delete_text(body)
 
     # 硬擋：rm 帶有遞迴＋強制旗標（-rf / -fR / -r -f / --recursive --force ...）
-    rm_del = posix_rm(cmd)
+    rm_del = posix_rm(text)
     if rm_del == "deny":
         respond("deny", "硬擋：rm -rf 被全域規則禁止。請改用精確路徑逐一刪除，或請 Mike 手動執行。")
 
-    # 硬擋：force push
-    if re.search(r"\bgit\s+push\b", cmd) and re.search(r"(\s--force(-with-lease)?\b|\s-f\b)", cmd):
-        respond("deny", "硬擋：force push 被全域規則禁止。")
-
     # 硬擋：git add . / -A / --all
-    if re.search(r"\bgit\s+add\s+(\.(\s|$)|-A\b|--all\b)", cmd):
+    if re.search(r"\bgit\s+add\s+(\.(\s|$)|-A\b|--all\b)", body):
         respond("deny", "硬擋：git add . / -A 被禁止，請逐一指定要加入的檔案。")
 
     # 硬擋：強制刪分支 / 強制移除 worktree（/feature-flow：清理只用 -d / remove）
-    if re.search(r"\bgit\s+branch\s+(-\w+\s+)*-D\b", cmd):
+    if re.search(r"\bgit\s+branch\s+(-\w+\s+)*-D\b", body):
         respond("deny", "硬擋：git branch -D 被禁止——分支未完全合併就先查明差在哪些 commit，清理只用 -d（/feature-flow）。")
-    if re.search(r"\bgit\s+worktree\s+remove\b", cmd) and re.search(r"(\s--force\b|\s-f\b)", cmd):
+    if re.search(r"\bgit\s+worktree\s+remove\b", body) and re.search(r"(\s--force\b|\s-f\b)", body):
         respond("deny", "硬擋：git worktree remove --force 被禁止——先查明未 commit 改動是什麼再處置（/feature-flow）。")
 
     # Windows（PC 版）：PowerShell Remove-Item 系與 cmd rd/del 的遞迴＋強制刪除
-    ps_del = windows_recursive_delete(cmd)
+    ps_del = windows_recursive_delete(text)
     if ps_del == "deny":
         respond("deny", "硬擋：遞迴＋強制刪除（Remove-Item -Recurse -Force / rd /s /q）被全域規則禁止。請改用精確路徑逐一刪除，或請 Mike 手動執行。")
 
-    findings = []
-    analyze_git(cmd, data.get("cwd"), findings)
-    if any(kind == "force" for kind, _ in findings):
-        respond("deny", "硬擋：force push（--force、-f、+refspec 及其縮寫）被全域規則禁止。")
-    for kind, msg in findings:
-        if kind == "deny":
-            deny_paste("擋下：" + msg + "。", raw)
-    if any(kind == "reset" for kind, _ in findings) or RAW_RESET_HARD.search(cmd):
-        deny_paste("擋下：git reset --hard 會丟棄未 commit 改動。", raw)
-
-    # 遞迴刪除：目標全在 Claude 暫存區才放行（posix_rm／windows_recursive_delete 已判例外）
-    if rm_del == "ask" or ps_del == "ask":
-        deny_paste("擋下：遞迴刪除，目標不全在 Claude 暫存區。", raw)
-
     # 硬擋：git clean 帶清除旗標（會洗掉未 commit / untracked 改動，含工人未回報的修正）
-    if re.search(r"\bgit\s+clean\b", cmd) and re.search(r"\s-\w*[fdxX]", cmd):
+    if re.search(r"\bgit\s+clean\b", body) and re.search(r"\s-\w*[fdxX]", body):
         respond("deny", "硬擋：git clean -f/-d/-x 會洗掉未 commit 與 untracked 改動。先 git status 查明，逐一處置。")
 
     # 硬擋：git stash 變更操作（stash 堆疊跨 worktree 共用；乾淨樹上 push 是 no-op、pop 會彈出別人的 stash——2026-08-12/08-19 三起）
-    if re.search(r"\bgit\s+(-C\s+\S+\s+)?stash\b", cmd) and not re.search(r"\bstash\s+(list|show)\b", cmd):
+    if re.search(r"\bgit\s+(-C\s+\S+\s+)?stash\b", body) and not re.search(r"\bstash\s+(list|show)\b", body):
         respond("deny", "硬擋：git stash 變更操作被禁止（堆疊跨 worktree 共用，pop 會彈出別人的 WIP）。暫存改動用 cp 備份；取舊版用 git show <ref>:<path>；baseline 比對用 git diff <ref>。")
 
     # 硬擋：裸 npx（無 node_modules 時靜默抓 registry 新版產出假結果——/vue-dev 禁令）
-    if re.search(r"(^|[;&|]\s*)npx\s", cmd):
+    if re.search(r"(^|[;&|]\s*)npx\s", body):
         respond("deny", "硬擋：裸 npx 被禁止——沒裝依賴時會靜默抓 registry 新版產出假結果。改用 pnpm exec <tool> 或 ./node_modules/.bin/<tool>（先確認依賴已依 lock 檔安裝）。")
 
+    findings = []
+    analyze_git(body if PS_TOOL else re.sub(r"`([^`]*)`", r"$(\1)", body), cwd, findings)
+    if any(kind == "force" for kind, _ in findings):
+        respond("deny", "硬擋：force push（--force、-f、+refspec 及其縮寫）被全域規則禁止。")
+    if any(kind == "hard" for kind, _ in findings):
+        respond("deny", "硬擋：遞迴＋強制刪除被全域規則禁止（包在 shell／編碼指令裡也一樣）。請改用精確路徑逐一刪除，或請 Mike 手動執行。")
+    reasons = [msg for kind, msg in findings if kind == "deny"]
+    if any(kind == "reset" for kind, _ in findings):
+        reasons.append("git reset --hard 會丟棄未 commit 改動")
+    # 遞迴刪除：目標全在 Claude 暫存區才放行（posix_rm／windows_recursive_delete／find 已判例外）
+    if rm_del == "ask" or ps_del == "ask" or find_delete_outside_scratch(text) or RECURSIVE_API.search(text) \
+            or any(kind == "del" for kind, _ in findings):
+        reasons.append("遞迴刪除，目標不全在 Claude 暫存區")
+    if reasons:
+        deny_paste(reasons, raw, cwd, tool)
+
     # 以下是 ask：T3（bypassPermissions）會自動放行，只是提示
-    if re.search(r"\bgit\s+checkout\s+--\s", cmd):
+    if re.search(r"\bgit\s+checkout\s+--\s", body):
         respond("ask", "警示：git checkout -- 會覆蓋未 commit 改動（變異還原請改用 cp 備份）。確定要丟棄？")
-    if re.search(r"\bgit\s+restore\b", cmd) and not re.search(r"--staged\b", cmd):
+    if re.search(r"\bgit\s+restore\b", body) and not re.search(r"--staged\b", body):
         respond("ask", "警示：git restore 會覆蓋未 commit 改動。確定要丟棄？")
 
     if any(kind == "ask" for kind, _ in findings):
@@ -638,8 +929,6 @@ def main():
 
     if rm_del == "git-rm":
         respond("ask", "警示：git rm -r 會刪除工作區裡受版控的檔案（可從 git 還原）。目標確認過了嗎？")
-    if re.search(r"\bfind\b.*\s-delete\b", cmd):
-        respond("ask", "警示：find -delete 批次刪除。先跑一次不帶 -delete 確認清單。")
 
     # 強制詢問：名稱疑似含 commit/push/部署的 script（hook 看不進 script 內容）
     if re.search(r"\b(npm|pnpm|yarn)\s+run\s+(commit|push|deploy|release|publish)\b", cmd) or \
@@ -665,4 +954,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as e:
+        deny_paste([f"守衛執行例外（{type(e).__name__}），一律擋下"], CTX["raw"], CTX["cwd"], CTX["tool"])

@@ -245,7 +245,9 @@ CASES = [
     # 引號內、heredoc 內文、註解是資料，不是指令
     ('git commit -m "fix: rm -r build dir"', "allow"),
     ('git commit -m "chore: Remove-Item -Recurse dist"', "allow"),
-    ("cat > notes.md <<'EOF'\nrm -r build\nrm -rf x\nEOF", "allow"),
+    ("cat > notes.md <<'EOF'\nrm -r build\nEOF", "allow"),
+    # 硬擋掃原文（不比改版前鬆）：heredoc 內文出現 rm -rf 照樣硬擋
+    ("cat > notes.md <<'EOF'\nrm -rf x\nEOF", "hard"),
     ("# rm -r build", "allow"),
     # 但會被執行的照算：shell -c、管線餵 shell、$() 指令替換、heredoc 餵 shell
     ('echo "rm -r build" | bash', "paste"),
@@ -462,6 +464,35 @@ SEC_CASES = [
     ("X=/c/Users/User/AppData/Local/Temp/claude/C--Users-User/abc/scratchpad/a rm -r $X", "paste", NONPROD),
     ("git\nrm -r D:/src/x", "paste", NONPROD),
     ("rm -r /tmp/claude", "paste", NONPROD),
+    # code review 第二輪：前處理不得吃掉會執行的行
+    ('echo "see <<EOF"\nrm -rf D:/src/x', "hard", NONPROD),
+    ("echo $((1<<n))\nrm -rf D:/src/x", "hard", NONPROD),
+    ("echo 'a <<END'\ngit stash pop", "hard", NONPROD),
+    ('git commit -m "note <<EOF here"\ngit push origin main', "paste", PROD),
+    ("cat <<EOF\nno terminator\ngit push origin main", "paste", PROD),
+    ("echo $'a\\' #'; rm -rf D:/src/x", "hard", NONPROD),
+    ("echo $'a\\' #'; git push origin main", "paste", PROD),
+    ('CMD="git push origin main"; $CMD', "paste", PROD),
+    ('CMD="git push origin main"; eval "$CMD"', "paste", PROD),
+    ('run() { "$@"; }; run git push origin main', "paste", PROD),
+    ("git config alias.zz push && git zz origin main", "paste", PROD),
+    ('source <(echo "git push origin main")', "paste", PROD),
+    # cd 搭管線或 || 不誤擋非正式 push
+    ("cd " + NONPROD + " && git push -u origin feature/x 2>&1 | tail -3", "ask", PROD),
+    ("cd " + NONPROD + " && git push origin feature/x || echo failed", "ask", PROD),
+    ("git log --oneline -3 | cat; cd " + NONPROD + " && git push origin feature/x", "ask", PROD),
+    ("cd " + PROD + " | cat; git push origin dev", "paste", NONPROD),
+    # PR／commit 內文提到 shell 名稱與指令，不當指令
+    ("gh pr create --title \"chore: node upgrade\" --body \"$(cat <<'EOF'\n- cleanup: rm -r dist before build\nEOF\n)\"", "allow", NONPROD),
+    ("gh pr create --title \"fix(windows): cmd wrapper guard\" --body \"$(cat <<'EOF'\n## Summary\ngit push origin main is denied\nEOF\n)\"", "allow", PROD),
+    ("git commit -m \"$(cat <<'EOF'\nfix: git reset --hard and rm -r docs\nEOF\n)\"", "allow", NONPROD),
+    # 變數賦值順序
+    ("X=/d/src/x; rm -r $X; X=/c/Users/User/AppData/Local/Temp/claude/a/b/scratchpad/x", "paste", NONPROD),
+    ("X=/c/Users/User/AppData/Local/Temp/claude/a/b/scratchpad/x; rm -r $X", "allow", NONPROD),
+    # grep／git log -S 的樣式不是程式碼
+    ('grep -E "rm -r|foo" -n src', "allow", NONPROD),
+    ('git log -S "rm -r" --oneline', "allow", NONPROD),
+    ('rg -e "rm -r" windows/', "allow", NONPROD),
     # 例外一律擋
     ("cd /tmp/a\x00b; git push origin main", "paste", NONPROD),
 ]
@@ -476,6 +507,8 @@ PS_CASES = [
     ("git push origin dev", "ask", NONPROD),
     ("Microsoft.PowerShell.Management\\Remove-Item -Recurse D:\\src\\x", "paste", NONPROD),
     ('Set-Location "D:\\src\\"; Git push origin main', "paste", PROD),
+    ('Write-Output "a`" #"; git push origin main', "paste", PROD),
+    ('Write-Output "a`" #"; Remove-Item -Recurse -Force D:\\src\\x', "hard", NONPROD),
     ("Remove-Item -Recurse /c/Users/User/AppData/Local/Temp/claude/C--Users-User/abc/scratchpad/p", "paste", NONPROD),
 ]
 
@@ -538,6 +571,11 @@ try:
     check("控制字元轉義", True, "\\x0d" in reason and "\\x1b" in reason and "\x1b" not in reason)
     _, reason = run("rm -r D:/src/x", NONPROD, tool="PowerShell")
     check("PowerShell 工具註明貼到 PowerShell", True, "請貼到 PowerShell" in reason)
+    check("PowerShell 整行可貼用 Set-Location", True,
+          "整行可貼（PowerShell）：Set-Location -LiteralPath '" + NONPROD.replace("/", "\\") + "' -ErrorAction Stop; rm -r D:/src/x" in reason)
+    _, reason = run("rm -r D:/src/x", NONPROD)
+    bash_cwd = "/" + NONPROD[0].lower() + NONPROD[2:]
+    check("Git Bash 整行可貼用 cd", True, "整行可貼（Git Bash）：cd '" + bash_cwd + "' && rm -r D:/src/x" in reason)
 
     for cmd, expected, cwd in PS_CASES:
         actual, reason = run(cmd, cwd, tool="PowerShell")

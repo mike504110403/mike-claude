@@ -703,7 +703,7 @@ def cd_path_seen_after_marker(state, path):
 
 
 def subst_is_commit_lookup(subst):
-    if not subst or exe_name(subst[0]) != "git" or any(DYNAMIC.search(t) or "hard" in t.lower() for t in subst):
+    if not subst or exe_name(subst[0]) != "git" or any(not re.fullmatch(r"[\w./:@^~{}+-]+", t) or "hard" in t.lower() for t in subst):
         return False
     i = 1
     while i < len(subst) and subst[i].startswith("-"):

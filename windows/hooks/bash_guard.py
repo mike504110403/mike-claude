@@ -711,7 +711,7 @@ def subst_is_commit_lookup(subst):
         i += 2
     if i >= len(subst) or subst[i] not in ("merge-base", "rev-parse"):
         return False
-    return all(not t.startswith("-") or t in ("--verify", "-q", "--quiet") for t in subst[i + 1:])
+    return all(not t.startswith(("-", "~")) or t in ("--verify", "-q", "--quiet") for t in subst[i + 1:])
 
 
 def whole_substitution(segs, idx):

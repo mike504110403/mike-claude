@@ -595,6 +595,7 @@ SEC_CASES = [
     ("git -C " + NONPROD + " reset $(git -C " + NONPROD + " rev-parse --no-revs --no-flags --prefix - -- -h)", "paste", NONPROD),
     ("git reset --soft $(git rev-parse --no-revs --no-flags --prefix - -- -h)", "paste", NONPROD),
     ("git reset $(./git rev-parse HEAD)", "paste", NONPROD),
+    ("OLDPWD=--h; git reset $(git rev-parse ~-)", "paste", NONPROD),
     ("git reset $(git rev-parse --verify HEAD~1)", "allow", NONPROD),
     ("git reset $(git rev-parse HEAD && echo --hard)", "paste", NONPROD),
     ("xargs git reset $(git rev-parse HEAD; echo --hard)", "paste", NONPROD),

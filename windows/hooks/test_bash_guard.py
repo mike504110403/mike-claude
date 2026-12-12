@@ -523,6 +523,24 @@ SEC_CASES = [
     ("X=/c/Users/User/AppData/Local/Temp/claude/a/b/scratchpad/x; printf -v X %s D:/src/x; rm -r $X", "paste", NONPROD),
     ("X=/c/Users/User/AppData/Local/Temp/claude/a/b/scratchpad/x; read X <<< D:/src/x; rm -r $X", "paste", NONPROD),
     ("X=/c/Users/User/AppData/Local/Temp/claude/a/b/scratchpad/x; for X in D:/src/x; do rm -r $X; done", "paste", NONPROD),
+    # code review 第四輪：資料行裡的 cd 不追
+    ("cat > /dev/null <<'EOF'\ncd " + NONPROD + "\nEOF\ngit push origin main", "paste", PROD),
+    ("true # ; cd " + NONPROD + "\ngit push origin main", "paste", PROD),
+    ("f() { cd " + NONPROD + "; }; git push origin main", "paste", PROD),
+    ("python - <<'EOF'\ncd " + NONPROD + "\nEOF\ngit push origin main", "paste", PROD),
+    # 兜底改配對：重複解析、只有解析看得到、alias 吞字都不能抵銷隱藏的 push
+    ('echo "$(git push origin feature/x)" | bash; CMD="git push"; $CMD origin main', "paste", PROD),
+    ("bash -c '$(git push origin feature/x)'; CMD=\"git push\"; $CMD origin main", "paste", PROD),
+    ("eval '$(git push origin feature/x)'; CMD=\"git push\"; $CMD origin main", "paste", PROD),
+    ("bash -c 'bash -c \"$(git push origin feature/x)\"'", "ask", PROD),
+    ("g''it push origin feature/x; CMD=\"git push\"; $CMD origin main", "paste", PROD),
+    ("git p\\ush origin feature/x; CMD=\"git push\"; $CMD origin main", "paste", PROD),
+    ('echo alias.x ; CMD="git send-pack"; $CMD git@github.com:kay5124/RushPay.git main; git push origin feature/x', "paste", PROD),
+    ("git push origin feature/x && git push origin feature/y", "ask", PROD),
+    # 動態子指令、reset 引數是變數
+    ("SUB=push; git $SUB origin main", "paste", PROD),
+    ('git "$(echo push)" origin main', "paste", PROD),
+    ("X=--hard; git reset $X", "paste", NONPROD),
     # 例外一律擋
     ("cd /tmp/a\x00b; git push origin main", "paste", NONPROD),
 ]
@@ -542,6 +560,8 @@ PS_CASES = [
     ('Write-Output "a`" x"; git push origin main; Write-Output "c`"d"', "paste", PROD),
     ("$m = @'\ndon't\n'@\ngit push origin main\n# '", "paste", PROD),
     ("<# x #> git push origin main", "paste", PROD),
+    ("<#\ncd " + NONPROD + "\n#>\ngit push origin main", "paste", PROD),
+    ("Remove-Item D:/src/x `\n-Recurse", "paste", NONPROD),
     ("<# x #> git push --force origin feature/x", "hard", NONPROD),
     ("Write-Output \u201cx #\u201d; git push origin main", "paste", PROD),
     ("Remove-Item -Recurse /c/Users/User/AppData/Local/Temp/claude/C--Users-User/abc/scratchpad/p", "paste", NONPROD),

@@ -220,7 +220,10 @@ PUSH_FORCE = {"force", "force-with-lease", "force-if-includes"}
 PUSH_MANY = {"all", "branches", "mirror", "tags", "prune"}
 GIT_HEAD = r"\bgit(?:\.exe)?[\"']?\s+(?:(?:-C|-c|--git-dir|--work-tree|--namespace)\s+(?:\"[^\"]*\"|'[^']*'|\S+)\s+|-\S+\s+)*"
 RAW_PUSH = re.compile(GIT_HEAD + r"(?:push|send-pack|http-push)(?=$|[\s\"';&|)])|\bgit-(?:push|send-pack|http-push)\b"
-                      r"|[\"']git[\"']\s*,\s*[\"']push[\"']|\balias\.[\w-]+[\s=]+[\"']?[^\n]*?\bpush\b", re.IGNORECASE)
+                      r"|[\"']?\bgit[\"']?\s*,\s*[\"']?push\b", re.IGNORECASE)
+RAW_ALIAS = re.compile(r"\balias\.[\w-]+[\s=]", re.IGNORECASE)
+CD_UNTRACKABLE = re.compile(r"<<|(?:^|\s)#|<#|@[\"']|\(\s*\)|\bfunction\b", re.IGNORECASE)
+CD_UNTRACKED = False
 RAW_RESET = re.compile(GIT_HEAD + r"reset\b[^\n;&|]*?\s--h(?:a(?:r(?:d)?)?)?(?=$|[\s\"'`;&|)=])"
                        r"|[\"']git[\"']\s*,\s*[\"']reset[\"'][^\]\)]*[\"']--hard[\"']|\balias\.[\w-]+[\s=]+[\"']?[^\n]*?\breset\s+--hard",
                        re.IGNORECASE)
@@ -611,6 +614,9 @@ def handle_git(seg, cwd, repo_override, findings, state):
     if i >= len(seg):
         return
     sub, args = seg[i], seg[i + 1:]
+    if DYNAMIC.search(sub):
+        findings.append(("deny", f"判不出推送目標（git 子指令 {sub} 是變數或指令替換），一律視為正式分支"))
+        return
     if sub == "push":
         try:
             reason = classify_push(args, git_cwd, repo_override, state["moved"])
@@ -621,7 +627,9 @@ def handle_git(seg, cwd, repo_override, findings, state):
             findings.append(("deny", f"判不出推送目標（{e}），一律視為正式分支"))
             return
         findings.append(("deny", reason) if reason else ("ask", ""))
-    elif sub == "reset" and hard_reset(args):
+        if not reason:
+            state["ask_pushes"].add((git_cwd, tuple(args), repo_override))
+    elif sub == "reset" and (hard_reset(args) or any(DYNAMIC.search(a) for a in args)):
         findings.append(("reset", ""))
     elif sub in ("send-pack", "http-push") or sub.startswith("remote-"):
         findings.append(("deny", "判不出推送目標（git 底層推送指令），一律視為正式分支"))
@@ -653,12 +661,15 @@ def env_sets_git(seg):
 
 
 def scan_deletes(text, findings):
-    t = text
-    verdicts = {posix_rm(t), windows_recursive_delete(t)}
+    verdicts = {posix_rm(text), windows_recursive_delete(text)}
     if "deny" in verdicts:
         findings.append(("hard", ""))
-    elif "ask" in verdicts or find_delete_outside_scratch(t) or RECURSIVE_API.search(t):
+    elif "ask" in verdicts or find_delete_outside_scratch(text) or RECURSIVE_API.search(text):
         findings.append(("del", ""))
+
+
+def new_state():
+    return {"moved": False, "ask_pushes": set()}
 
 
 def push_word_deny(findings, why):
@@ -667,7 +678,7 @@ def push_word_deny(findings, why):
 
 def analyze_git(text, cwd, findings, depth=0, override=None, state=None):
     """findings 收集 ("force"|"deny"|"ask"|"reset"|"hard"|"del", 說明)；cwd 隨 cd 更新，追不到就變 None。"""
-    state = state if state is not None else {"moved": False}
+    state = state if state is not None else new_state()
     if depth > 4:
         push_word_deny(findings, "包裝層數過多")
         return
@@ -734,7 +745,7 @@ def analyze_git(text, cwd, findings, depth=0, override=None, state=None):
         head = exe_name(seg[0])
         if head in CD_CMDS:
             args = [a for a in seg[1:] if a == "-" or not a.startswith("-")]
-            if in_paren or piped or block or nxt == "&" or not args:
+            if CD_UNTRACKED or in_paren or piped or block or nxt == "&" or not args:
                 cwd = None
             else:
                 cwd = resolve_dir(cwd, args[-1])
@@ -831,8 +842,17 @@ def find_delete_outside_scratch(cmd):
     return False
 
 
+def delete_scan_text(cmd):
+    unquoted = re.sub(r"([\"'])([^\s\"']+)\1", r"\2", cmd)
+    return re.sub(r"microsoft\.powershell\.management/", "", unquoted, flags=re.IGNORECASE)
+
+
+def raw_pushes(cmd):
+    return len(RAW_PUSH.findall(re.sub(r"[\"'\\`^]", "", cmd)))
+
+
 def main():
-    global PS_TOOL
+    global PS_TOOL, CD_UNTRACKED
     try:
         data = json.load(sys.stdin)
     except Exception:
@@ -845,13 +865,11 @@ def main():
     CTX.update(raw=raw, cwd=cwd, tool=tool)
     cmd = raw
     if PS_TOOL:
-        cmd = cmd.replace("\\", "/")
+        cmd = re.sub(r"`\r?\n", " ", cmd).replace("\\", "/")
     else:
         cmd = re.sub(r"\\\r?\n", " ", cmd)
-
-    # 刪除掃描用：拿掉不含空白的引號（"rm"）與 PowerShell 模組前綴，只會更嚴
-    dtext = re.sub(r"microsoft\.powershell\.management/", "",
-                   re.sub(r"([\"'])([^\s\"']+)\1", r"\2", cmd.replace("\\", "/") if PS_TOOL else cmd), flags=re.IGNORECASE)
+    CD_UNTRACKED = bool(CD_UNTRACKABLE.search(cmd))
+    dtext = delete_scan_text(cmd)
 
     # 硬擋：rm 帶有遞迴＋強制旗標（-rf / -fR / -r -f / --recursive --force ...）
     rm_del = posix_rm(dtext)
@@ -859,7 +877,7 @@ def main():
         respond("deny", "硬擋：rm -rf 被全域規則禁止。請改用精確路徑逐一刪除，或請 Mike 手動執行。")
 
     # 硬擋：force push（原文掃描；解析器另外認 +refspec 與縮寫）
-    if re.search(r"\bgit\s+push\b", cmd) and RAW_FORCE.search(cmd):
+    if raw_pushes(cmd) and RAW_FORCE.search(cmd):
         respond("deny", "硬擋：force push 被全域規則禁止。")
 
     # 硬擋：git add . / -A / --all
@@ -889,15 +907,14 @@ def main():
     if re.search(r"(^|[;&|]\s*)npx\s", cmd):
         respond("deny", "硬擋：裸 npx 被禁止——沒裝依賴時會靜默抓 registry 新版產出假結果。改用 pnpm exec <tool> 或 ./node_modules/.bin/<tool>（先確認依賴已依 lock 檔安裝）。")
 
-    findings = []
-    analyze_git(cmd if PS_TOOL else re.sub(r"`([^`]*)`", r"$(\1)", cmd), cwd, findings)
+    findings, state = [], new_state()
+    analyze_git(cmd if PS_TOOL else re.sub(r"`([^`]*)`", r"$(\1)", cmd), cwd, findings, state=state)
     if any(kind == "force" for kind, _ in findings):
         respond("deny", "硬擋：force push（--force、-f、+refspec 及其縮寫）被全域規則禁止。")
     if any(kind == "hard" for kind, _ in findings):
         respond("deny", "硬擋：遞迴＋強制刪除被全域規則禁止（包在 shell／編碼指令裡也一樣）。請改用精確路徑逐一刪除，或請 Mike 手動執行。")
     reasons = [msg for kind, msg in findings if kind == "deny"]
-    # 兜底：原文裡的 push 字樣比解析到的 push 多（藏在引號、註解、heredoc、變數裡），一律當正式
-    if len(RAW_PUSH.findall(cmd)) > sum(kind in ("deny", "ask") for kind, _ in findings):
+    if raw_pushes(cmd) > len(state["ask_pushes"]) or (RAW_ALIAS.search(cmd) and TEXT_PUSH.search(cmd)):
         reasons.append("判不出推送目標（指令文字含 git push 但解析不到確切動作，含 commit 訊息與搜尋樣式），一律視為正式分支")
     if any(kind == "reset" for kind, _ in findings) or RAW_RESET.search(cmd):
         reasons.append("git reset --hard 會丟棄未 commit 改動")

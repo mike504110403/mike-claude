@@ -101,7 +101,7 @@ deny 類別（排在既有 ask 之前；寫入與 migration 兩類在單純唯�
    submodule.recurse 有設且值不是 no／false（不分大小寫）、push.pushOption 有設（任何值）→ 正式（與 remote.* 同一次
    `git config --get-regexp` 讀出）。
    prod_targets.json 只從本檔所在目錄讀，缺檔、讀不到或格式錯、任何 git 呼叫失敗、URL 不合文法 → 正式。非正式路徑只跑 gate-evidence：證據齊 → 不擋（也不發
-   字面提到 push 的 ask），證據缺或無法判定 → deny、不可核准。其餘一律走正式路徑：證據齊且快照一致附快照的 hash 指令
+   字面提到 push 的 ask），證據缺或無法判定 → deny、不可核准（gate-evidence 逾時或預算用完時下一步是稍後重跑）。其餘一律走正式路徑：證據齊且快照一致附快照的 hash 指令
    給 Mike 並可核准（指令不帶 push option）；快照後分支前進請大腦先回報差異；沒快照或無法判定請大腦先盤點；其餘請大腦先補證據。
    push option（without_push_options，push_target 與 nonprod_shape 共用）：只按位置剝 `-o <v>`（v 是緊接其後的那一個字）
    與 `--push-option=<v>` 這一個字，v 須 fullmatch MERGE_REQUEST_OPTION（`merge_request.create`、
@@ -154,7 +154,7 @@ heredoc：分隔字加引號、或內文沒有 `$(`／反引號，且內文只�
 時內文不進判定；其他 heredoc 內文照算。收件者取剝殼後的指令頭；`cat <<E` 的結果被 shell、eval、source、`.` 執行時
 內文當巢狀指令。`$(` 內另起引號上下文。
 
-時間預算：子行程共用一條 deadline（模組載入時起算 GATE_BUDGET 秒），每個子行程 timeout＝min(3, 剩餘)，剩餘不足
+時間預算：子行程共用一條 deadline（模組載入時起算 GATE_BUDGET 秒），每個子行程 timeout＝min(3, 剩餘)（非正式路徑的 gate-evidence 例外，取剩餘減 1 秒），剩餘不足
 MIN_SLICE 秒就無法判定。進 reason 的子行程輸出一律跳脫控制字元，例外訊息截到 ERROR_LIMIT 字。
 
 合併閘門（任何 repo，含 ~/.claude 主 checkout，後者另受 3a 約束）：只認 `[cd <path> &&] git [-C <path>] merge [--ff-only|--no-ff|--no-edit|-m <msg>]...
@@ -166,7 +166,7 @@ refs/heads/<branch> → ask；0 且帶 --no-ff → ask；0、沒帶 --ff-only �
 branch -f、checkout -B、cherry-pick、update-ref、`git fetch . x:dev`。
 
 push 閘門判定順序（正式路徑）：gate-evidence 先、push-plan 後，任一階段判缺就是「證據缺」。
-1. gate-evidence check（每個 src ref）：exit 1 且有輸出 → 證據缺；例外記為無法判定，仍跑 push-plan。
+1. gate-evidence check（每個 src ref）：exit 1 且有輸出 → 證據缺；例外記為無法判定（附原因行），仍跑 push-plan。
 2. push-plan（每個 refspec；沒指定 remote → 無法判定）：目的端 HEAD 解析成目前分支、去掉 refs/heads/；其他 refs/ 或
    tag → 無法判定；沒有 refs/remotes/<remote>/<分支> → 無法判定；src 等於 remote 追蹤分支 → 跳過；stage: mvp → 跳過；
    目的端沒有本地分支或改名推送 → 沒快照就證據缺、有快照則無法判定並列出會推的 commit；其餘跑 `push-plan check
@@ -299,6 +299,8 @@ SNAPSHOT_FIRST = "請大腦先執行：{}（盤點並回報 Mike 後再判定；
 REPORT_DIFF_FIRST = "請大腦先把差異回報 Mike，經同意後才重跑 push-plan snapshot；Mike 不必執行"
 EVIDENCE_FIRST = ("請大腦先補證據（依下列閘門說明跑 gate-evidence record，或親跑 ~/.claude/bin/gate-evidence check 確認）"
                   "後再判定；Mike 不必執行")
+GATE_TIMEOUT_RETRY = ("閘門子行程逾時（多半是機器忙），請大腦稍後以單獨一條指令原樣重跑（不要加 sleep 等前綴）；連續逾時就親跑 `~/.claude/bin/gate-evidence check` "
+                      "量耗時並回報 Mike；Mike 不必執行")
 MIKE_REVIEW = "hook 未逐段判定此指令，不附可複製指令：請 Mike 檢視原指令後自行以 `!` 執行"
 PARTIAL_NOTE = "（上列只是違規的那一段；其餘段未判定）"
 WAIVE_DENIAL = "gate-evidence waive 是略過閘門，一律由 Mike 執行"
@@ -314,6 +316,7 @@ VERIFY_RUN = os.path.join(BIN, "verify-run")
 GATE_BUDGET = 6  # 秒，一次 hook 呼叫的所有子行程共用；settings.json 與 managed drop-in（bin/install-guards）的 hook timeout 都是 10 秒
 CLI_TIMEOUT = 3
 MIN_SLICE = 0.5
+UNCAPPED_RESERVE = 1
 MODULE_START = time.monotonic()
 MERGE_FLAGS = {"--ff-only", "--no-ff", "--no-edit"}
 MERGE_REF_RE = re.compile(r"[A-Za-z0-9._/+@-]+")
@@ -739,16 +742,16 @@ class Budget:
         self.deadline = MODULE_START + seconds
         self.merge_records = {}
 
-    def timeout(self):
+    def timeout(self, cap=CLI_TIMEOUT):
         left = self.deadline - time.monotonic()
         if left < MIN_SLICE:
             raise BudgetExhausted(f"hook 時間預算剩 {max(left, 0):.2f} 秒")
-        return min(CLI_TIMEOUT, left)
+        return max(MIN_SLICE, left - UNCAPPED_RESERVE) if cap is None else min(cap, left)
 
 
-def run_cli(argv, budget, **spawn):
+def run_cli(argv, budget, cap=CLI_TIMEOUT, **spawn):
     """以 bytes 讀再解碼：text=True 的 universal newlines 會把輸出裡的 \\r 變成換行，跳脫就來不及了。"""
-    p = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=budget.timeout(), **spawn)
+    p = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=budget.timeout(cap), **spawn)
     return subprocess.CompletedProcess(argv, p.returncode, p.stdout.decode("utf-8", "replace"),
                                        p.stderr.decode("utf-8", "replace"))
 
@@ -1304,6 +1307,7 @@ class PhaseResult(NamedTuple):
     notes: list
     unknown: bool
     blocked_by: Optional[Finding] = None
+    timed_out: bool = False
 
 
 def push_plan_phase(repo, remote, pairs, budget):
@@ -1323,21 +1327,22 @@ def push_plan_phase(repo, remote, pairs, budget):
         return PhaseResult(None, [f"push-plan 無法判定（{error_summary(exc)}）"], True)
 
 
-def gate_evidence_phase(repo, remote, refs, budget):
+def gate_evidence_phase(repo, remote, refs, budget, *, cap):
     """任何例外都落到 unknown。"""
     notes, unknown = [], False
     try:
         for ref in refs or [None]:
             argv = [sys.executable, "-I", GATE, "check", "--repo", repo] + (["--ref", ref] if ref else []) + \
                    (["--remote", remote] if remote else [])
-            p = run_cli(argv, budget)
+            p = run_cli(argv, budget, cap=cap)
             out = p.stdout.strip()
             if p.returncode == 1 and out:
                 return PhaseResult(out, notes, unknown)
             unknown = unknown or p.returncode != 0
             notes += [out] if out else []
-    except Exception:
-        return PhaseResult(None, notes, True)
+    except Exception as exc:
+        timed_out = isinstance(exc, (subprocess.TimeoutExpired, BudgetExhausted))
+        return PhaseResult(None, notes + [f"gate-evidence 無法判定（{error_summary(exc)}）"], True, timed_out=timed_out)
     return PhaseResult(None, notes, unknown)
 
 
@@ -1354,8 +1359,8 @@ def nonprod_verdict(evidence):
         return None
     status = Evidence.MISSING if evidence.denial else Evidence.UNDECIDED
     lines = [evidence.denial] if evidence.denial else []
-    return PushVerdict(status, EVIDENCE_FIRST, lines + list(dict.fromkeys(evidence.notes)),
-                       headline=NONPROD_PUSH_HEADLINE)
+    next_step = GATE_TIMEOUT_RETRY if evidence.timed_out else EVIDENCE_FIRST
+    return PushVerdict(status, next_step, lines + list(dict.fromkeys(evidence.notes)), headline=NONPROD_PUSH_HEADLINE)
 
 
 def main_checkout_of(repo, budget):
@@ -1421,7 +1426,8 @@ def refspec_push_gate(parsed, budget):
     tag_reason = None if production else tag_source_reason(nonprod_shape(parsed.cmd), budget)
     if tag_reason:
         return refused_push(TAG_SOURCE_DENIAL, mike_runs(mike_command(parsed.cmd, parsed.cwd)), tag_reason)
-    evidence = gate_evidence_phase(target.repo, target.remote, [src for src, _ in target.pairs], budget)
+    evidence = gate_evidence_phase(target.repo, target.remote, [src for src, _ in target.pairs], budget,
+                                   cap=CLI_TIMEOUT if production else None)
     if not production:
         return nonprod_verdict(evidence)
     plan = push_plan_phase(target.repo, target.remote, target.pairs, budget)

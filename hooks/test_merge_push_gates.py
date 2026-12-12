@@ -28,6 +28,42 @@ REAL_GIT = shutil.which("git")
 REPORT_DIFF_FIRST = "請大腦先把差異回報 Mike，經同意後才重跑 push-plan snapshot；Mike 不必執行"
 EVIDENCE_FIRST = ("請大腦先補證據（依下列閘門說明跑 gate-evidence record，或親跑 ~/.claude/bin/gate-evidence check 確認）"
                   "後再判定；Mike 不必執行")
+GATE_TIMEOUT_RETRY = ("閘門子行程逾時（多半是機器忙），請大腦稍後以單獨一條指令原樣重跑（不要加 sleep 等前綴）；連續逾時就親跑 `~/.claude/bin/gate-evidence check` "
+                      "量耗時並回報 Mike；Mike 不必執行")
+GATE_DRIVER = """import json, os, subprocess, sys
+sys.path.insert(0, os.path.dirname(os.environ["GUARD"]))
+sys.argv = ["bash_guard.py"]
+import bash_guard as bg
+
+MODE = os.environ["MODE"]
+real_run, real_cli, calls = subprocess.run, bg.run_cli, []
+
+
+def run(argv, *args, **kwargs):
+    calls.append({"gate": len(argv) > 2 and argv[2] == bg.GATE, "timeout": kwargs.get("timeout")})
+    return real_run(argv, *args, **kwargs)
+
+
+def cli(argv, budget, **kwargs):
+    if MODE == "record":
+        budget.deadline = bg.time.monotonic() + 5
+    if len(argv) > 2 and argv[2] == bg.GATE:
+        if MODE == "timeout":
+            raise subprocess.TimeoutExpired(argv, 3.0)
+        if MODE == "budget":
+            budget.deadline = bg.time.monotonic()
+        if MODE == "oserror":
+            raise OSError("x")
+    return real_cli(argv, budget, **kwargs)
+
+
+subprocess.run, bg.run_cli = run, cli
+try:
+    bg.main()
+finally:
+    with open(os.environ["CALLS"], "w") as f:
+        json.dump(calls, f)
+"""
 PUSH_HEADLINE = "Push 閘門：正式分支或判不出目的端的 push 由 Mike 執行或問卷核准（{}）"
 OWNER_RELEASES = "12-10 起發版由負責人統一做，tag／刪遠端分支不由大腦執行"
 OWNER_RELEASE_HEADLINE = "上線 tag／刪遠端分支：12-10 起發版由負責人統一做，問卷核准或 Mike `!`"
@@ -1112,7 +1148,60 @@ class ProductionPushGate(PushShapeCase):
             f.write("import sys\nsys.exit(2)\n")
         reason = self.assertProduction(self.shaped("dev"), guard=guard)
         self.assertIn("無法判定", reason.split("\n")[0])
+        self.assertEqual(reason.split("\n")[1], EVIDENCE_FIRST)
         self.assertNotIn("核准碼", reason)
+
+    def driven_hook(self, mode, cmd):
+        driver = os.path.join(self.tmp, "gate_driver.py")
+        calls = os.path.join(self.tmp, "calls.json")
+        with open(driver, "w", encoding="utf-8") as f:
+            f.write(GATE_DRIVER)
+        payload = {"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": self.repo,
+                   "transcript_path": os.path.join(self.tmp, "t.jsonl")}
+        p = subprocess.run([sys.executable, driver], input=json.dumps(payload), capture_output=True, text=True,
+                           env=dict(self.env(), GUARD=GUARD, MODE=mode, CALLS=calls))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        with open(calls, encoding="utf-8") as f:
+            recorded = json.load(f)
+        if not p.stdout.strip():
+            return "allow", "", recorded
+        spec = json.loads(p.stdout)["hookSpecificOutput"]
+        return spec["permissionDecision"], spec["permissionDecisionReason"], recorded
+
+    def assertGateUndecided(self, mode, next_step, cause):
+        decision, reason, _ = self.driven_hook(mode, self.shaped("dev"))
+        lines = reason.split("\n")
+        self.assertEqual(decision, "deny", reason)
+        self.assertIn("非正式", lines[0])
+        self.assertIn("無法判定", lines[0])
+        self.assertEqual(lines[1], next_step)
+        self.assertTrue(any(line.startswith(cause) for line in lines[2:]), reason)
+        self.assertNotIn("核准碼", reason)
+
+    def test_nonprod_push_with_gate_evidence_timeout_asks_to_retry(self):
+        self.assertGateUndecided("timeout", GATE_TIMEOUT_RETRY, "gate-evidence 無法判定（子行程逾時（")
+
+    def test_nonprod_push_with_exhausted_budget_asks_to_retry(self):
+        self.assertGateUndecided("budget", GATE_TIMEOUT_RETRY, "gate-evidence 無法判定（BudgetExhausted: hook 時間預算剩")
+
+    def test_nonprod_push_with_other_gate_evidence_error_keeps_the_evidence_next_step(self):
+        self.assertGateUndecided("oserror", EVIDENCE_FIRST, "gate-evidence 無法判定（OSError: x）")
+
+    def test_nonprod_gate_evidence_gets_the_remaining_budget_while_other_children_keep_the_cap(self):
+        decision, reason, calls = self.driven_hook("record", self.shaped("dev"))
+        self.assertEqual((decision, reason), ("allow", ""))
+        gate = [c["timeout"] for c in calls if c["gate"]]
+        others = [c["timeout"] for c in calls if not c["gate"]]
+        self.assertEqual(len(gate), 1)
+        self.assertGreater(gate[0], 3)
+        self.assertTrue(others)
+        self.assertLessEqual(max(others), 3)
+
+    def test_production_gate_evidence_keeps_the_per_call_cap(self):
+        _, _, calls = self.driven_hook("record", self.shaped("prod"))
+        gate = [c["timeout"] for c in calls if c["gate"]]
+        self.assertEqual(len(gate), 1)
+        self.assertLessEqual(gate[0], 3)
 
     def test_production_branches_need_a_snapshot_and_offer_a_question(self):
         for dst in ("prod", "m5-prod", "x-prod", "production"):

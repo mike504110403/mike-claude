@@ -166,7 +166,9 @@ def in_scratch(token, cmd):
     assigns = list(SHELL_ASSIGN.finditer(cmd))
     names = [m.group(1) for m in assigns]
     vals = {m.group(1): next(g for g in m.groups()[1:] if g is not None) for m in assigns
-            if m.end() <= pos and names.count(m.group(1)) == 1 and re.match(r"[ \t]*(?:[;&|\n]|$)", cmd[m.end():])}
+            if m.end() <= pos and names.count(m.group(1)) == 1 and re.match(r"[ \t]*(?:[;&|\n]|$)", cmd[m.end():])
+            and not re.search(r"\b" + m.group(1) + r"\+=|-v\s+" + m.group(1) + r"\b|\b(?:read|for|declare|local|typeset|"
+                              r"readonly|let|mapfile|readarray|getopts)\b[^;&|\n]*\b" + m.group(1) + r"\b", cmd)}
     t = token.strip("\"'")
     t = re.sub(r"\$\{?([A-Za-z_]\w*)\}?", lambda mm: vals.get(mm.group(1), "\0"), t)
     if "\0" in t or any(c in t for c in "*?{}[]"):
@@ -184,16 +186,6 @@ PROD_TARGETS = os.environ.get("PC_GUARD_PROD_TARGETS") or "D:/src/mike-claude/ho
 PASTE_STEP = "請 Mike 在 PC 的終端機（Git Bash 或 PowerShell）貼上執行："
 PUNCT = set(";&|()")
 REDIRECT = re.compile(r"^\d*(?:>>?|<<?|>&|&>)")
-HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][\w-]*)\1")
-SHELL_WORDS = ("bash", "sh", "zsh", "dash", "ksh", "pwsh", "powershell", "cmd", "iex", "invoke-expression", "xargs")
-INTERPRETER_WORDS = ("python\\d*", "py", "node", "perl", "ruby", "php", "deno", "bun")
-PIPE_TO_SHELL = re.compile(r"^[^;&\n]*\|\s*(?:" + "|".join(SHELL_WORDS) + r")\b", re.IGNORECASE)
-QUOTED = re.compile(r'"(?:[^"\\]|\\.)*"|\'[^\']*\'')
-QUOTE_IS_CODE = re.compile(
-    r"(?:\b(?:" + "|".join(INTERPRETER_WORDS + SHELL_WORDS[:7] + ("env", "wsl", "script")) + r")(?:\.exe)?"
-    r"(?:\s+[^\s;&|]+)*?\s+(?:-\w*c|-e\w*|-com\w*|-S)"
-    r"|\bcmd(?:\.exe)?(?:\s+[^\s;&|]+)*?\s+/[ckr]|<<<|\beval|\biex|\binvoke-expression|\s-argumentlist"
-    r"|\b(?:powershell|pwsh|bash|sh|zsh|dash|ksh|cmd)(?:\.exe)?)(?:\s+--)?\s*$", re.IGNORECASE)
 SHELLS = {"bash", "sh", "zsh", "dash", "ksh", "powershell", "pwsh", "cmd", "eval", "iex", "invoke-expression"}
 INLINE_INTERPRETERS = {"python", "python3", "py", "node", "perl", "ruby", "php", "deno", "bun"}
 WRAPPERS = {"xargs", "timeout", "nohup", "time", "command", "exec", "sudo", "doas", "nice", "ionice", "stdbuf",
@@ -226,16 +218,19 @@ PUSH_LONG = {
 PUSH_VALUE = {"repo", "receive-pack", "exec", "push-option"}
 PUSH_FORCE = {"force", "force-with-lease", "force-if-includes"}
 PUSH_MANY = {"all", "branches", "mirror", "tags", "prune"}
+GIT_HEAD = r"\bgit(?:\.exe)?[\"']?\s+(?:(?:-C|-c|--git-dir|--work-tree|--namespace)\s+(?:\"[^\"]*\"|'[^']*'|\S+)\s+|-\S+\s+)*"
+RAW_PUSH = re.compile(GIT_HEAD + r"(?:push|send-pack|http-push)(?=$|[\s\"';&|)])|\bgit-(?:push|send-pack|http-push)\b"
+                      r"|[\"']git[\"']\s*,\s*[\"']push[\"']|\balias\.[\w-]+[\s=]+[\"']?[^\n]*?\bpush\b", re.IGNORECASE)
+RAW_RESET = re.compile(GIT_HEAD + r"reset\b[^\n;&|]*?\s--h(?:a(?:r(?:d)?)?)?(?=$|[\s\"'`;&|)=])"
+                       r"|[\"']git[\"']\s*,\s*[\"']reset[\"'][^\]\)]*[\"']--hard[\"']|\balias\.[\w-]+[\s=]+[\"']?[^\n]*?\breset\s+--hard",
+                       re.IGNORECASE)
+RAW_FORCE = re.compile(r"(\s--force(-with-lease)?\b|\s-f\b)")
 TEXT_PUSH = re.compile(r"\bgit(?:\.exe)?\b[\s\S]*\bpush\b|\bgit-(?:push|send-pack|http-push|remote-)|"
                        r"[\"']git[\"']\s*,\s*[\"']push[\"']", re.IGNORECASE)
 TEXT_RESET = re.compile(r"\bgit(?:\.exe)?\b[^;&|\n]*?\breset\b[^;&|\n]*?(?<!\S)--h(?:a(?:r(?:d)?)?)?(?=[\s\"'`;&|)]|$)|"
                         r"[\"']git[\"']\s*,\s*[\"']reset[\"'][^\]\)]*[\"']--hard[\"']", re.IGNORECASE)
 
 
-DYNAMIC_EXEC = re.compile(
-    r"(?:^|[;&|(\n]\s*)\$\{?\w+\}?\s*(?:[;&|)\n]|$)|\(\)\s*\{|\bfunction\s+[\w-]+|\bgit\s+config\s+(?:--?\S+\s+)*alias\."
-    r"|(?:^|[;&|\n]\s*)alias\s|\b(?:source|\.)\s+<\(|\b(?:eval|iex|invoke-expression)\s+[\"']?\$|\"\$@\"",
-    re.IGNORECASE)
 SHELL_KEYWORDS = {"{", "}", "!", "if", "then", "else", "elif", "do", "while", "until", "function"}
 HEAD_MOVERS = {"checkout", "switch", "rebase", "bisect"}
 DYNAMIC = re.compile(r"[$`%]")
@@ -260,7 +255,7 @@ def paste_line(cwd, raw, tool):
     if tool == "PowerShell":
         return "Set-Location -LiteralPath '" + cwd.replace("/", "\\").replace("'", "''") + "' -ErrorAction Stop; " + raw
     path = re.sub(r"^([A-Za-z]):[\\/]", lambda m: "/" + m.group(1).lower() + "/", cwd).replace("\\", "/")
-    return "cd '" + path.replace("'", "'\\''") + "' && " + raw
+    return "cd '" + path.replace("'", "'\\''") + "' && {\n" + raw + "\n}"
 
 
 def deny_paste(reasons, raw, cwd, tool):
@@ -278,151 +273,12 @@ def deny_paste(reasons, raw, cwd, tool):
     respond("deny", "\n".join(lines))
 
 
-def command_head(chunk):
-    words = [w for w in re.split(r"\s+", chunk.strip()) if w and not re.match(r"^[A-Za-z_]\w*=", w)]
-    return exe_name(words[0]) if words else ""
-
-
-def heredoc_body_end(text, start, delim):
-    j = start
-    while j < len(text):
-        k = text.find("\n", j)
-        k = len(text) if k < 0 else k
-        if text[j:k].strip() == delim:
-            return j, k
-        j = k + 1
-    return None
-
-
-def preprocess(text, ps=False):
-    """依 shell 的引號規則剝掉註解與 heredoc 內文；heredoc 找不到結束行、餵給 shell、會展開 $() 時保留原文。"""
-    out, stack, pending, i, n = [], [], [], 0, len(text)
-    cmd_start = 0
-    esc = "`" if ps else "\\"
-    feed_heads = set(SHELLS) | INLINE_INTERPRETERS | {"source", ".", "xargs"}
-    while i < n:
-        c = text[i]
-        ctx = stack[-1] if stack else None
-        if ctx == "'":
-            out.append(c)
-            i += 1
-            if c == "'":
-                stack.pop()
-            continue
-        if ctx == "$'":
-            if c == "\\" and i + 1 < n:
-                out.append(text[i:i + 2])
-                i += 2
-                continue
-            out.append(c)
-            i += 1
-            if c == "'":
-                stack.pop()
-            continue
-        if c == esc and i + 1 < n:
-            out.append(text[i:i + 2])
-            i += 2
-            continue
-        if ctx == "((":
-            if text.startswith("))", i):
-                stack.pop()
-                out.append("))")
-                i += 2
-            else:
-                out.append(c)
-                i += 1
-            continue
-        if text.startswith("$((", i):
-            stack.append("((")
-            out.append("$((")
-            i += 3
-            continue
-        if text.startswith("$(", i):
-            stack.append("(")
-            out.append("$(")
-            i += 2
-            cmd_start = len(out)
-            continue
-        if ctx == '"':
-            if c == '"':
-                stack.pop()
-            out.append(c)
-            i += 1
-            continue
-        if c == "'":
-            stack.append("$'" if not ps and out and out[-1] == "$" else "'")
-        elif c == '"':
-            stack.append('"')
-        elif c == "(":
-            stack.append("(")
-            out.append(c)
-            i += 1
-            cmd_start = len(out)
-            continue
-        elif c == ")" and ctx == "(":
-            stack.pop()
-        elif c == "#" and (i == 0 or text[i - 1] in " \t\n;&|("):
-            k = text.find("\n", i)
-            i = n if k < 0 else k
-            continue
-        elif not ps and text.startswith("<<", i) and not text.startswith("<<<", i):
-            m = HEREDOC.match(text, i)
-            if m:
-                k = text.find("\n", m.end())
-                rest = text[m.end():n if k < 0 else k]
-                feed = command_head("".join(out[cmd_start:])) in feed_heads or PIPE_TO_SHELL.match(rest)
-                pending.append((m.group(2), bool(m.group(1)), bool(feed)))
-                out.append(text[i:m.end()])
-                i = m.end()
-                continue
-        elif c in ";&|":
-            out.append(c)
-            i += 1
-            cmd_start = len(out)
-            continue
-        elif c == "\n":
-            out.append(c)
-            i += 1
-            cmd_start = len(out)
-            for delim, quoted, feed in pending:
-                span = heredoc_body_end(text, i, delim)
-                if span is None:
-                    break
-                body = text[i:span[0]]
-                if feed or (not quoted and ("$(" in body or "`" in body)):
-                    out.append(body)
-                out.append("\n")
-                i = min(span[1] + 1, n)
-            pending = []
-            continue
-        out.append(c)
-        i += 1
-    return "".join(out)
-
-
-def prep_delete_text(text):
-    t = mask_quotes(text)
-    t = re.sub(r"([\"'])([^\s\"']+)\1", r"\2", t)
-    return re.sub(r"microsoft\.powershell\.management[\\/]", "", t, flags=re.IGNORECASE)
-
-
-def mask_quotes(text):
-    """含空白的引號字串視為資料（commit 訊息、grep 樣式）清空；shell -c、eval、PowerShell -Command 的字串保留。"""
-    def sub(m):
-        s = m.group(0)
-        if (not re.search(r"\s", s) or QUOTE_IS_CODE.search(text[:m.start()])
-                or PIPE_TO_SHELL.match(text[m.end():]) or (s[0] == '"' and ("$(" in s or "`" in s))):
-            return s
-        return s[0] + " " * (len(s) - 2) + s[-1]
-    return QUOTED.sub(sub, text)
-
-
 def is_pipe(sep):
     return "|" in sep and "||" not in sep
 
 
 def split_segments(text):
-    """回傳 [(前一個分隔符, tokens, 在括號內, 是管線成員)]。"""
+    """回傳 [(前一個分隔符, tokens, 在括號內, 是管線成員, 下一個分隔符)]。"""
     lex = shlex.shlex(text.replace("\r\n", "\n").replace("\n", " ; "), posix=True, punctuation_chars=";&|()")
     lex.whitespace_split = True
     lex.commenters = ""
@@ -436,7 +292,7 @@ def split_segments(text):
         else:
             segs[-1].append(tok)
     seps.append("")
-    return [(seps[k], segs[k], depths[k] > 0, is_pipe(seps[k]) or is_pipe(seps[k + 1]))
+    return [(seps[k], segs[k], depths[k] > 0, is_pipe(seps[k]) or is_pipe(seps[k + 1]), seps[k + 1])
             for k in range(len(segs)) if segs[k]]
 
 
@@ -797,7 +653,7 @@ def env_sets_git(seg):
 
 
 def scan_deletes(text, findings):
-    t = prep_delete_text(text)
+    t = text
     verdicts = {posix_rm(t), windows_recursive_delete(t)}
     if "deny" in verdicts:
         findings.append(("hard", ""))
@@ -827,8 +683,14 @@ def analyze_git(text, cwd, findings, depth=0, override=None, state=None):
         return
     sticky_override = override
     prev_seg = []
-    for sep, raw_seg, in_paren, piped in segs:
+    cond_cd, block = False, 0
+    for sep, raw_seg, in_paren, piped, nxt in segs:
         before, prev_seg = prev_seg, raw_seg
+        if cond_cd and sep != "&&":
+            cwd, cond_cd = None, False
+        first = raw_seg[0].lower()
+        block += int(first in ("if", "while", "until", "for", "case", "select")) - int(first in ("fi", "done", "esac"))
+        block = max(block, 0)
         here = None
         for k, tok in enumerate(raw_seg):
             if tok.startswith("<<<"):
@@ -872,7 +734,11 @@ def analyze_git(text, cwd, findings, depth=0, override=None, state=None):
         head = exe_name(seg[0])
         if head in CD_CMDS:
             args = [a for a in seg[1:] if a == "-" or not a.startswith("-")]
-            cwd = None if in_paren or piped or not args else resolve_dir(cwd, args[-1])
+            if in_paren or piped or block or nxt == "&" or not args:
+                cwd = None
+            else:
+                cwd = resolve_dir(cwd, args[-1])
+                cond_cd = sep in ("&&", "||")
             continue
         if head in CD_RESET:
             cwd = None
@@ -982,13 +848,19 @@ def main():
         cmd = cmd.replace("\\", "/")
     else:
         cmd = re.sub(r"\\\r?\n", " ", cmd)
-    body = preprocess(cmd, PS_TOOL)
-    text = prep_delete_text(body)
+
+    # 刪除掃描用：拿掉不含空白的引號（"rm"）與 PowerShell 模組前綴，只會更嚴
+    dtext = re.sub(r"microsoft\.powershell\.management/", "",
+                   re.sub(r"([\"'])([^\s\"']+)\1", r"\2", cmd.replace("\\", "/") if PS_TOOL else cmd), flags=re.IGNORECASE)
 
     # 硬擋：rm 帶有遞迴＋強制旗標（-rf / -fR / -r -f / --recursive --force ...）
-    rm_del = posix_rm(text)
-    if "deny" in (rm_del, posix_rm(cmd)):
+    rm_del = posix_rm(dtext)
+    if rm_del == "deny":
         respond("deny", "硬擋：rm -rf 被全域規則禁止。請改用精確路徑逐一刪除，或請 Mike 手動執行。")
+
+    # 硬擋：force push（原文掃描；解析器另外認 +refspec 與縮寫）
+    if re.search(r"\bgit\s+push\b", cmd) and RAW_FORCE.search(cmd):
+        respond("deny", "硬擋：force push 被全域規則禁止。")
 
     # 硬擋：git add . / -A / --all
     if re.search(r"\bgit\s+add\s+(\.(\s|$)|-A\b|--all\b)", cmd):
@@ -1001,8 +873,8 @@ def main():
         respond("deny", "硬擋：git worktree remove --force 被禁止——先查明未 commit 改動是什麼再處置（/feature-flow）。")
 
     # Windows（PC 版）：PowerShell Remove-Item 系與 cmd rd/del 的遞迴＋強制刪除
-    ps_del = windows_recursive_delete(text)
-    if "deny" in (ps_del, windows_recursive_delete(cmd)):
+    ps_del = windows_recursive_delete(dtext)
+    if ps_del == "deny":
         respond("deny", "硬擋：遞迴＋強制刪除（Remove-Item -Recurse -Force / rd /s /q）被全域規則禁止。請改用精確路徑逐一刪除，或請 Mike 手動執行。")
 
     # 硬擋：git clean 帶清除旗標（會洗掉未 commit / untracked 改動，含工人未回報的修正）
@@ -1018,30 +890,28 @@ def main():
         respond("deny", "硬擋：裸 npx 被禁止——沒裝依賴時會靜默抓 registry 新版產出假結果。改用 pnpm exec <tool> 或 ./node_modules/.bin/<tool>（先確認依賴已依 lock 檔安裝）。")
 
     findings = []
-    analyze_git(body if PS_TOOL else re.sub(r"`([^`]*)`", r"$(\1)", body), cwd, findings)
+    analyze_git(cmd if PS_TOOL else re.sub(r"`([^`]*)`", r"$(\1)", cmd), cwd, findings)
     if any(kind == "force" for kind, _ in findings):
         respond("deny", "硬擋：force push（--force、-f、+refspec 及其縮寫）被全域規則禁止。")
     if any(kind == "hard" for kind, _ in findings):
         respond("deny", "硬擋：遞迴＋強制刪除被全域規則禁止（包在 shell／編碼指令裡也一樣）。請改用精確路徑逐一刪除，或請 Mike 手動執行。")
     reasons = [msg for kind, msg in findings if kind == "deny"]
-    if DYNAMIC_EXEC.search(body):
-        if TEXT_PUSH.search(body):
-            reasons.append("判不出推送目標（變數、函式或 alias 動態執行），一律視為正式分支")
-        if TEXT_RESET.search(body):
-            findings.append(("reset", ""))
-    if any(kind == "reset" for kind, _ in findings):
+    # 兜底：原文裡的 push 字樣比解析到的 push 多（藏在引號、註解、heredoc、變數裡），一律當正式
+    if len(RAW_PUSH.findall(cmd)) > sum(kind in ("deny", "ask") for kind, _ in findings):
+        reasons.append("判不出推送目標（指令文字含 git push 但解析不到確切動作，含 commit 訊息與搜尋樣式），一律視為正式分支")
+    if any(kind == "reset" for kind, _ in findings) or RAW_RESET.search(cmd):
         reasons.append("git reset --hard 會丟棄未 commit 改動")
     # 遞迴刪除：目標全在 Claude 暫存區才放行（posix_rm／windows_recursive_delete／find 已判例外）
-    if rm_del == "ask" or ps_del == "ask" or find_delete_outside_scratch(text) or RECURSIVE_API.search(text) \
+    if rm_del == "ask" or ps_del == "ask" or find_delete_outside_scratch(dtext) or RECURSIVE_API.search(dtext) \
             or any(kind == "del" for kind, _ in findings):
         reasons.append("遞迴刪除，目標不全在 Claude 暫存區")
     if reasons:
         deny_paste(reasons, raw, cwd, tool)
 
     # 以下是 ask：T3（bypassPermissions）會自動放行，只是提示
-    if re.search(r"\bgit\s+checkout\s+--\s", body):
+    if re.search(r"\bgit\s+checkout\s+--\s", cmd):
         respond("ask", "警示：git checkout -- 會覆蓋未 commit 改動（變異還原請改用 cp 備份）。確定要丟棄？")
-    if re.search(r"\bgit\s+restore\b", body) and not re.search(r"--staged\b", body):
+    if re.search(r"\bgit\s+restore\b", cmd) and not re.search(r"--staged\b", cmd):
         respond("ask", "警示：git restore 會覆蓋未 commit 改動。確定要丟棄？")
 
     if any(kind == "ask" for kind, _ in findings):

@@ -242,13 +242,13 @@ CASES = [
     # find -delete：起點全在暫存區才放行，其餘同遞迴刪除
     ("find /c/Users/User/AppData/Local/Temp/claude/C--Users-User/abc/scratchpad/x -name '*.tmp' -delete", "allow"),
     ("find src /c/Users/User/AppData/Local/Temp/claude/C--Users-User/abc/scratchpad/x -delete", "paste"),
-    # 引號內、heredoc 內文、註解是資料，不是指令
-    ('git commit -m "fix: rm -r build dir"', "allow"),
-    ('git commit -m "chore: Remove-Item -Recurse dist"', "allow"),
-    ("cat > notes.md <<'EOF'\nrm -r build\nEOF", "allow"),
+    # 資料（引號內、heredoc 內文、註解）提到 deny 類字樣也擋：fail-closed，commit 訊息改用 -F 檔案、搜尋樣式改寫
+    ('git commit -m "fix: rm -r build dir"', "paste"),
+    ('git commit -m "chore: Remove-Item -Recurse dist"', "paste"),
+    ("cat > notes.md <<'EOF'\nrm -r build\nEOF", "paste"),
     # 硬擋掃原文（不比改版前鬆）：heredoc 內文出現 rm -rf 照樣硬擋
     ("cat > notes.md <<'EOF'\nrm -rf x\nEOF", "hard"),
-    ("# rm -r build", "allow"),
+    ("# rm -r build", "paste"),
     # 但會被執行的照算：shell -c、管線餵 shell、$() 指令替換、heredoc 餵 shell
     ('echo "rm -r build" | bash', "paste"),
     ('git commit -m "$(rm -r build)"', "paste"),
@@ -345,14 +345,14 @@ GIT_CASES = [
     ("git push --forc origin dev", "paste", NONPROD),
     ("git push --force-with-lease=dev origin dev", "hard", NONPROD),
     ("git push --force-if-includes origin dev", "hard", NONPROD),
-    # 不是 push：引號內、heredoc 內文、註解、其他指令的參數
-    ("git commit -m 'git push later'", "allow", NONPROD),
-    ('echo "git push origin main"', "allow", PROD),
-    ('grep -rn "git push" .', "allow", PROD),
-    ('gh pr create --body "merge then git push origin main"', "allow", PROD),
-    ('git commit -m "docs: git reset --hard explained"', "allow", NONPROD),
-    ("git commit -F - <<'EOF'\ngit push origin main\ngit reset --hard\nEOF", "allow", PROD),
-    ("# git push origin main", "allow", PROD),
+    # 資料提到 git push／reset --hard 也擋（fail-closed）；真的不是 push 的照常放行
+    ("git commit -m 'git push later'", "paste", NONPROD),
+    ('echo "git push origin main"', "paste", PROD),
+    ('grep -rn "git push" .', "paste", PROD),
+    ('gh pr create --body "merge then git push origin main"', "paste", PROD),
+    ('git commit -m "docs: git reset --hard explained"', "paste", NONPROD),
+    ("git commit -F - <<'EOF'\ngit push origin main\ngit reset --hard\nEOF", "paste", PROD),
+    ("# git push origin main", "paste", PROD),
     # heredoc 餵 shell、內嵌程式碼照算
     ("bash <<'EOF'\ngit push origin main\nEOF", "paste", PROD),
     ('python -c "import subprocess; subprocess.run([\'git\', \'push\', \'origin\', \'main\'])"', "paste", PROD),
@@ -482,17 +482,47 @@ SEC_CASES = [
     ("cd " + NONPROD + " && git push origin feature/x || echo failed", "ask", PROD),
     ("git log --oneline -3 | cat; cd " + NONPROD + " && git push origin feature/x", "ask", PROD),
     ("cd " + PROD + " | cat; git push origin dev", "paste", NONPROD),
-    # PR／commit 內文提到 shell 名稱與指令，不當指令
-    ("gh pr create --title \"chore: node upgrade\" --body \"$(cat <<'EOF'\n- cleanup: rm -r dist before build\nEOF\n)\"", "allow", NONPROD),
-    ("gh pr create --title \"fix(windows): cmd wrapper guard\" --body \"$(cat <<'EOF'\n## Summary\ngit push origin main is denied\nEOF\n)\"", "allow", PROD),
-    ("git commit -m \"$(cat <<'EOF'\nfix: git reset --hard and rm -r docs\nEOF\n)\"", "allow", NONPROD),
+    # PR／commit 內文提到 deny 類字樣也擋（改用 --body-file／-F）
+    ("gh pr create --title \"chore: node upgrade\" --body \"$(cat <<'EOF'\n- cleanup: rm -r dist before build\nEOF\n)\"", "paste", NONPROD),
+    ("gh pr create --title \"fix(windows): cmd wrapper guard\" --body \"$(cat <<'EOF'\n## Summary\ngit push origin main is denied\nEOF\n)\"", "paste", PROD),
+    ("git commit -m \"$(cat <<'EOF'\nfix: git reset --hard and rm -r docs\nEOF\n)\"", "paste", NONPROD),
     # 變數賦值順序
     ("X=/d/src/x; rm -r $X; X=/c/Users/User/AppData/Local/Temp/claude/a/b/scratchpad/x", "paste", NONPROD),
     ("X=/c/Users/User/AppData/Local/Temp/claude/a/b/scratchpad/x; rm -r $X", "allow", NONPROD),
-    # grep／git log -S 的樣式不是程式碼
-    ('grep -E "rm -r|foo" -n src', "allow", NONPROD),
-    ('git log -S "rm -r" --oneline', "allow", NONPROD),
-    ('rg -e "rm -r" windows/', "allow", NONPROD),
+    # 搜尋樣式含 rm -r 也擋（改寫成 rm[ ]-r）
+    ('grep -E "rm -r|foo" -n src', "paste", NONPROD),
+    ('git log -S "rm -r" --oneline', "paste", NONPROD),
+    ('rg -e "rm -r" windows/', "paste", NONPROD),
+    # code review 第三輪：原文兜底（解析不到的 push／reset／刪除字樣一律擋）
+    ("echo `true #`; git push --force origin feature/x", "hard", NONPROD),
+    ("timeout 60 bash <<'EOF'\ngit push -f origin feature/x\nEOF", "hard", NONPROD),
+    ("(( x = 1 << y ))\ngit push --force origin feature/x\ny", "hard", NONPROD),
+    ("timeout 60 bash <<'EOF'\ngit push origin main\nEOF", "paste", PROD),
+    ("env bash <<'EOF'\ngit push origin main\nEOF", "paste", PROD),
+    ("cat <<'EOF' | timeout 9 bash\ngit push origin main\nEOF", "paste", PROD),
+    ("bash < <(cat <<'EOF'\ngit push origin main\nEOF\n)", "paste", PROD),
+    ("echo `true #`; git push origin main", "paste", PROD),
+    ("echo `true #`; git reset --hard", "paste", NONPROD),
+    ("echo `true #`; rm -r D:/src/x", "paste", NONPROD),
+    ("echo a\\ #b; git push origin main", "paste", PROD),
+    ("echo $[1<<y]\ngit push origin main\ny", "paste", PROD),
+    ("cat <<\\EOF\ndon't\nEOF\ngit push origin main\n# '", "paste", PROD),
+    ('python - <<\'EOF\'\nsubprocess.run(["git","push","origin","main"])\nEOF', "paste", PROD),
+    ('echo "$(echo ")"; git push origin main; echo "x")"', "paste", PROD),
+    ('CMD="git push"; $CMD origin main', "paste", PROD),
+    ('CMD="git push origin main"; bash -c "$CMD"', "paste", PROD),
+    ('CMD="git push"; ${CMD} origin main', "paste", PROD),
+    # cd 只有確定生效才追
+    ("true || cd " + NONPROD + "; git push origin main", "paste", PROD),
+    ("false && cd " + NONPROD + "; git push origin main", "paste", PROD),
+    ("cd " + NONPROD + " & git push origin main", "paste", PROD),
+    ("if false; then cd " + NONPROD + "; fi; git push origin main", "paste", PROD),
+    ("git fetch && cd " + NONPROD + " && git push origin dev", "ask", PROD),
+    # 變數被其他方式改值就不當暫存區
+    ("X=/c/Users/User/AppData/Local/Temp/claude/a/b/scratchpad/x; X+=/../../../../..; rm -r $X", "paste", NONPROD),
+    ("X=/c/Users/User/AppData/Local/Temp/claude/a/b/scratchpad/x; printf -v X %s D:/src/x; rm -r $X", "paste", NONPROD),
+    ("X=/c/Users/User/AppData/Local/Temp/claude/a/b/scratchpad/x; read X <<< D:/src/x; rm -r $X", "paste", NONPROD),
+    ("X=/c/Users/User/AppData/Local/Temp/claude/a/b/scratchpad/x; for X in D:/src/x; do rm -r $X; done", "paste", NONPROD),
     # 例外一律擋
     ("cd /tmp/a\x00b; git push origin main", "paste", NONPROD),
 ]
@@ -509,6 +539,11 @@ PS_CASES = [
     ('Set-Location "D:\\src\\"; Git push origin main', "paste", PROD),
     ('Write-Output "a`" #"; git push origin main', "paste", PROD),
     ('Write-Output "a`" #"; Remove-Item -Recurse -Force D:\\src\\x', "hard", NONPROD),
+    ('Write-Output "a`" x"; git push origin main; Write-Output "c`"d"', "paste", PROD),
+    ("$m = @'\ndon't\n'@\ngit push origin main\n# '", "paste", PROD),
+    ("<# x #> git push origin main", "paste", PROD),
+    ("<# x #> git push --force origin feature/x", "hard", NONPROD),
+    ("Write-Output \u201cx #\u201d; git push origin main", "paste", PROD),
     ("Remove-Item -Recurse /c/Users/User/AppData/Local/Temp/claude/C--Users-User/abc/scratchpad/p", "paste", NONPROD),
 ]
 
@@ -575,7 +610,7 @@ try:
           "整行可貼（PowerShell）：Set-Location -LiteralPath '" + NONPROD.replace("/", "\\") + "' -ErrorAction Stop; rm -r D:/src/x" in reason)
     _, reason = run("rm -r D:/src/x", NONPROD)
     bash_cwd = "/" + NONPROD[0].lower() + NONPROD[2:]
-    check("Git Bash 整行可貼用 cd", True, "整行可貼（Git Bash）：cd '" + bash_cwd + "' && rm -r D:/src/x" in reason)
+    check("Git Bash 整行可貼用 cd 加大括號", True, "整行可貼（Git Bash）：cd '" + bash_cwd + "' && {\nrm -r D:/src/x\n}" in reason)
 
     for cmd, expected, cwd in PS_CASES:
         actual, reason = run(cmd, cwd, tool="PowerShell")

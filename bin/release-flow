@@ -1,0 +1,769 @@
+#!/usr/bin/env python3
+"""release-flow — 公司專案群組（彩票群、貴金屬群）的發版命令列工具，一次處理整個群組。
+
+用法：release-flow <group> <command> [--dry-run] [--yes] [--pick=<repo名>:<iid>,...|all] [--summary=<文字>]
+
+  status   每個 repo 列待上線清單（唯讀）
+  ready    把選到的 MR 標成 Ready
+  draft    把選到的 MR 標成 Draft
+  release  release-branch 模式：建 release 分支並開 MR；per-mr 模式：逐張合併 Ready MR
+  merge    合併 release MR（只限 release-branch 模式）
+  tag      在 P 的合併點打 prod-YYYY-MM-DD.N tag 並推送
+
+設定檔預設為與腳本同目錄的 release-flow.json，RELEASE_FLOW_CONFIG 可覆寫；
+RELEASE_FLOW_TODAY=YYYY-MM-DD 可覆寫「今天」（預設 Asia/Taipei）。
+每個會改遠端的動作先印出完整指令，輸入 y 才執行；--dry-run 只印不跑。
+非互動（stdin 不是 tty）須加 --yes，並以 --pick 指定項目（身分值 <repo名>:<iid>，不收畫面編號）。
+合併時來源分支依 MR 的 force_remove_source_branch 由 GitLab 刪除，工具自己不主動刪分支。
+exit code：0 成功、1 有 repo 失敗或中止、2 用法錯誤。
+"""
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import datetime
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+import unicodedata
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
+
+TAIPEI = datetime.timezone(datetime.timedelta(hours=8))
+FEATURE_SOURCE = re.compile(r"^(feature|hotfix)/")
+RELEASE_SOURCE = re.compile(r"^release/")
+MAX_BATCH = 99
+ZH_DIGITS = "零一二三四五六七八九"
+PIPELINE_HINT = "若是 pipeline 未完成而被 GitLab 拒絕立刻合併：pipeline 未完成，稍後重跑"
+
+
+class UsageError(Exception):
+    pass
+
+
+class ToolError(Exception):
+    pass
+
+
+class Repo:
+    def __init__(self, path: str):
+        self.path = path
+        self.name = os.path.basename(path.rstrip("/"))
+        self._mrs: Optional[List[dict]] = None
+
+    def run(self, argv: List[str]) -> subprocess.CompletedProcess:
+        return subprocess.run(argv, cwd=self.path, capture_output=True, text=True, encoding="utf-8")
+
+    def git(self, *args: str) -> str:
+        done = self.run(["git", *args])
+        if done.returncode:
+            raise ToolError("git %s 失敗：%s" % (" ".join(args), done.stderr.strip()))
+        return done.stdout.strip()
+
+    def git_ok(self, *args: str) -> bool:
+        return self.run(["git", *args]).returncode == 0
+
+    def glab_json(self, *args: str):
+        done = self.run(["glab", *args])
+        if done.returncode:
+            raise ToolError("glab %s 失敗：%s" % (" ".join(args), done.stderr.strip()))
+        try:
+            return json.loads(done.stdout)
+        except ValueError:
+            raise ToolError("glab %s 輸出不是 JSON" % " ".join(args))
+
+    def open_mrs(self, prod: str) -> List[dict]:
+        if self._mrs is None:
+            self._mrs = self.glab_json("mr", "list", "--target-branch=%s" % prod, "-F", "json", "--per-page=100")
+        return sorted((mr for mr in self._mrs if mr["state"] == "opened"), key=lambda mr: mr["iid"])
+
+    def merged_mrs(self, prod: str) -> List[dict]:
+        return self.glab_json("mr", "list", "--target-branch=%s" % prod, "--merged", "-F", "json", "--per-page=100")
+
+
+@dataclasses.dataclass
+class Group:
+    name: str
+    prod: str
+    mode: str
+    tag_style: str
+    repos: List[Repo]
+
+
+@dataclasses.dataclass
+class MR:
+    repo: Repo
+    iid: int
+    source: str
+    title: str
+    draft: bool
+    removes_source: bool
+
+    @property
+    def key(self) -> str:
+        return "%s:%d" % (self.repo.name, self.iid)
+
+    def describe(self) -> str:
+        state = "Draft" if self.draft else "Ready"
+        return visible("%-24s %-6s %s  %s" % (self.key, state, self.source, self.title))
+
+
+ESCAPED_CATEGORIES = {"Cc", "Cf", "Zl", "Zp"}
+
+
+def escape_character(char: str) -> str:
+    code = ord(char)
+    if code < 0x100:
+        return "\\x%02x" % code
+    return "\\u%04x" % code if code < 0x10000 else "\\U%08x" % code
+
+
+def visible(text: str, multiline: bool = False) -> str:
+    return "".join(
+        escape_character(char) if unicodedata.category(char) in ESCAPED_CATEGORIES and not (multiline and char == "\n") else char
+        for char in text
+    )
+
+
+@dataclasses.dataclass
+class Step:
+    argv: List[str]
+    cwd: Optional[str] = None
+    stdin: Optional[str] = None
+    verify: Optional[Callable[[str], Optional[str]]] = None
+    failure_hint: str = ""
+    done: str = ""
+    on_fail: List["Step"] = dataclasses.field(default_factory=list)
+
+    def render(self) -> str:
+        line = shlex.join(self.argv)
+        return "cd %s && %s" % (shlex.quote(self.cwd), line) if self.cwd else line
+
+
+@dataclasses.dataclass
+class Plan:
+    repo: Repo
+    steps: List[Step]
+    note: str
+    cleanup: List[Step] = dataclasses.field(default_factory=list)
+    warnings: List[str] = dataclasses.field(default_factory=list)
+
+
+@dataclasses.dataclass
+class Result:
+    status: str
+    detail: str
+
+
+def git_step(repo_path: str, *args: str, **kwargs) -> Step:
+    return Step(["git", "-C", repo_path, *args], **kwargs)
+
+
+def glab_step(repo: Repo, *args: str, **kwargs) -> Step:
+    return Step(["glab", *args], cwd=repo.path, **kwargs)
+
+
+class Flow:
+    def __init__(self, group: Group, args: argparse.Namespace):
+        self.group = group
+        self.dry_run = args.dry_run
+        self.yes = args.yes
+        self.pick = args.pick
+        self.summary = args.summary
+        self.interactive = sys.stdin.isatty()
+        self.today = os.environ.get("RELEASE_FLOW_TODAY") or datetime.datetime.now(TAIPEI).strftime("%Y-%m-%d")
+        self.failures: Dict[str, str] = {}
+
+    @property
+    def prod(self) -> str:
+        return self.group.prod
+
+    def live(self) -> List[Repo]:
+        return [repo for repo in self.group.repos if repo.path not in self.failures]
+
+    def sync(self) -> None:
+        for repo in self.group.repos:
+            print("同步 %s ..." % repo.name)
+            try:
+                repo.git("fetch", "origin", "--tags")
+            except ToolError as error:
+                self.failures[repo.path] = str(error)
+
+    def gather(self, collect: Callable[[Repo], list]) -> list:
+        items = []
+        for repo in self.live():
+            try:
+                items.extend(collect(repo))
+            except ToolError as error:
+                self.failures[repo.path] = str(error)
+        return items
+
+
+def read_line(prompt: str) -> str:
+    try:
+        return input(prompt)
+    except EOFError:
+        return ""
+
+
+def list_mrs(flow: Flow, source: re.Pattern, draft: Optional[bool] = None) -> List[MR]:
+    def collect(repo: Repo) -> List[MR]:
+        return [
+            MR(repo, mr["iid"], mr["source_branch"], mr["title"], bool(mr.get("draft")), bool(mr.get("force_remove_source_branch")))
+            for mr in repo.open_mrs(flow.prod)
+            if source.match(mr["source_branch"]) and (draft is None or bool(mr.get("draft")) == draft)
+        ]
+    return flow.gather(collect)
+
+
+def pick_by_number(raw: str, mrs: List[MR], default_all: bool) -> List[MR]:
+    tokens = raw.replace(",", " ").split()
+    if not tokens:
+        return list(mrs) if default_all else []
+    if tokens == ["all"]:
+        return list(mrs)
+    chosen = []
+    for token in tokens:
+        if not token.isdigit() or not 1 <= int(token) <= len(mrs):
+            raise UsageError("無效的編號：%s（可選 1-%d）" % (token, len(mrs)))
+        if mrs[int(token) - 1] not in chosen:
+            chosen.append(mrs[int(token) - 1])
+    return chosen
+
+
+def pick_by_identity(raw: str, mrs: List[MR]) -> List[MR]:
+    tokens = raw.replace(",", " ").split()
+    if tokens == ["all"]:
+        return list(mrs)
+    by_key = {mr.key: mr for mr in mrs}
+    chosen = []
+    for token in tokens:
+        if token.isdigit():
+            raise UsageError("--pick 不收畫面編號 %s，請寫 <repo名>:<iid>（例如 %s）或 all" % (token, mrs[0].key))
+        if token not in by_key:
+            raise UsageError("--pick 找不到 %s（可選：%s）" % (visible(token), ", ".join(by_key)))
+        if by_key[token] not in chosen:
+            chosen.append(by_key[token])
+    return chosen
+
+
+def choose(flow: Flow, mrs: List[MR], default_all: bool) -> List[MR]:
+    if flow.pick is None and not flow.interactive:
+        raise UsageError("非互動模式請以 --pick=<repo名>:<iid>,... 或 --pick=all 指定項目")
+    if not mrs:
+        print("沒有符合條件的 MR")
+        return []
+    for number, mr in enumerate(mrs, 1):
+        print("[%2d] %s" % (number, mr.describe()))
+    if flow.pick is not None:
+        return pick_by_identity(flow.pick, mrs)
+    return pick_by_number(read_line("輸入編號（空白分隔%s）：" % ("，Enter＝全選" if default_all else "")), mrs, default_all)
+
+
+def by_repo(mrs: List[MR]) -> Dict[Repo, List[MR]]:
+    grouped: Dict[Repo, List[MR]] = {}
+    for mr in mrs:
+        grouped.setdefault(mr.repo, []).append(mr)
+    return grouped
+
+
+def show_step(step: Step, label: str = "") -> None:
+    print("  %s$ %s" % (label, visible(step.render(), multiline=True)))
+    if step.stdin:
+        for line in step.stdin.rstrip("\n").splitlines():
+            print("      | %s" % visible(line))
+
+
+def show_plans(plans: List[Plan]) -> None:
+    for plan in plans:
+        print("== %s ==" % plan.repo.name)
+        if not plan.steps:
+            print("  略過：%s" % visible(plan.note))
+            continue
+        for warning in plan.warnings:
+            print("  ! %s" % visible(warning))
+        for step in plan.steps:
+            show_step(step)
+            for undo in step.on_fail:
+                show_step(undo, "失敗時 ")
+        for step in plan.cleanup:
+            show_step(step, "收尾 ")
+
+
+def run_step(step: Step) -> Optional[str]:
+    done = subprocess.run(step.argv, cwd=step.cwd, input=step.stdin, capture_output=True, text=True, encoding="utf-8")
+    if done.returncode:
+        lines = [line for line in (done.stdout + done.stderr).splitlines() if line.strip()]
+        hint = [step.failure_hint] if step.failure_hint else []
+        return "\n".join([step.render(), *lines[-4:], *hint])
+    return step.verify(done.stdout) if step.verify else None
+
+
+def execute_plan(plan: Plan) -> Result:
+    if not plan.steps:
+        return Result("SKIP", plan.note)
+    problems: List[str] = []
+    finished: List[str] = []
+    interrupted = False
+    try:
+        for step in plan.steps:
+            error = run_step(step)
+            if error:
+                problems.append(error)
+                problems += [undo_error for undo_error in map(run_step, step.on_fail) if undo_error]
+                if any(later.done for later in plan.steps):
+                    problems.append("同 repo 已完成：%s" % (", ".join(finished) or "無"))
+                break
+            if step.done:
+                finished.append(step.done)
+    except KeyboardInterrupt:
+        interrupted = True
+    finally:
+        problems += [cleanup_error for cleanup_error in map(run_step, plan.cleanup) if cleanup_error]
+    if interrupted:
+        print("\n".join(["%s 被中斷（Ctrl-C），已執行收尾" % plan.repo.name, *map(visible, problems)]), file=sys.stderr)
+        raise KeyboardInterrupt
+    return Result("FAIL", "\n".join(problems)) if problems else Result("OK", plan.note)
+
+
+def print_summary(flow: Flow, results: Dict[str, Result]) -> int:
+    print("== 結果 ==")
+    failed = False
+    for repo in flow.group.repos:
+        if repo.path in flow.failures:
+            result = Result("FAIL", flow.failures[repo.path])
+        else:
+            result = results.get(repo.path, Result("SKIP", "沒有要處理的項目"))
+        failed = failed or result.status == "FAIL"
+        detail = visible(result.detail, multiline=True).replace("\n", "\n      ")
+        print("%-18s %-4s %s" % (repo.name, result.status, detail))
+    return 1 if failed else 0
+
+
+def print_failures(flow: Flow) -> int:
+    for repo in flow.group.repos:
+        if repo.path in flow.failures:
+            print("%s 失敗：%s" % (repo.name, visible(flow.failures[repo.path], multiline=True)), file=sys.stderr)
+    return 1 if flow.failures else 0
+
+
+def confirm(flow: Flow) -> bool:
+    if flow.yes:
+        return True
+    return read_line("以上指令要執行嗎？輸入 y 確認，其他任何輸入都中止：").strip() == "y"
+
+
+def run_plans(flow: Flow, plans: List[Plan]) -> int:
+    show_plans(plans)
+    if flow.dry_run:
+        print("dry-run：以上指令未執行")
+        return print_summary(flow, {plan.repo.path: Result("SKIP", "dry-run") for plan in plans})
+    if not any(plan.steps for plan in plans):
+        return print_summary(flow, {plan.repo.path: Result("SKIP", plan.note) for plan in plans})
+    if not confirm(flow):
+        print("已中止，未做任何改動")
+        return 1
+    results = {}
+    for plan in plans:
+        if plan.steps:
+            print("執行 %s ..." % plan.repo.name)
+        results[plan.repo.path] = execute_plan(plan)
+    return print_summary(flow, results)
+
+
+def verify_field(iid: int, field: str, wanted) -> Callable[[str], Optional[str]]:
+    def verify(output: str) -> Optional[str]:
+        try:
+            actual = json.loads(output)[field]
+        except (ValueError, KeyError):
+            return "!%d 的 mr view 輸出缺少 %s" % (iid, field)
+        return None if actual == wanted else "!%d 的 %s 是 %r，預期 %r" % (iid, field, actual, wanted)
+    return verify
+
+
+def view_step(repo: Repo, iid: int, field: str, wanted, done: str = "") -> Step:
+    return glab_step(repo, "mr", "view", str(iid), "-F", "json", verify=verify_field(iid, field, wanted), done=done)
+
+
+def zh_number(number: int) -> str:
+    if number < 10:
+        return ZH_DIGITS[number]
+    tens, ones = divmod(number, 10)
+    return ("" if tens == 1 else ZH_DIGITS[tens]) + "十" + (ZH_DIGITS[ones] if ones else "")
+
+
+def batch_name(today: str, batch: int) -> str:
+    return today if batch == 1 else "%s.%d" % (today, batch)
+
+
+def release_title(today: str, batch: int) -> str:
+    if batch == 1:
+        return "release: %s 發版" % today
+    return "release: %s 第%s批發版" % (today, zh_number(batch))
+
+
+def cmd_set_draft(flow: Flow, draft: bool) -> int:
+    flow.sync()
+    chosen = choose(flow, list_mrs(flow, FEATURE_SOURCE), default_all=False)
+    state = "Draft" if draft else "Ready"
+    flag = "--draft" if draft else "--ready"
+    plans = []
+    for repo, mrs in by_repo(chosen).items():
+        todo = [mr for mr in mrs if mr.draft != draft]
+        steps = []
+        for mr in todo:
+            steps += [glab_step(repo, "mr", "update", str(mr.iid), flag), view_step(repo, mr.iid, "draft", draft)]
+        note = "已設為 %s：%s" % (state, ", ".join("!%d" % mr.iid for mr in todo)) if todo else "選到的 MR 已是 %s" % state
+        plans.append(Plan(repo, steps, note))
+    return run_plans(flow, plans)
+
+
+def merge_steps(repo: Repo, mr: MR, message: Optional[str] = None) -> List[Step]:
+    args = ["mr", "merge", str(mr.iid)]
+    if message is not None:
+        args.append("--message=%s" % message)
+    merge = glab_step(repo, *args, "--auto-merge=false", "--yes", failure_hint=PIPELINE_HINT)
+    return [merge, view_step(repo, mr.iid, "state", "merged", done="!%d" % mr.iid)]
+
+
+MessageFor = Callable[[MR, List[str]], Optional[str]]
+
+
+def merge_plan(repo: Repo, mrs: List[MR], message_for: MessageFor) -> Plan:
+    steps = []
+    for index, mr in enumerate(mrs):
+        steps += merge_steps(repo, mr, message_for(mr, [earlier.source for earlier in mrs[:index]]))
+    warnings = ["!%d 合併後 GitLab 會刪除來源分支 %s" % (mr.iid, mr.source) for mr in mrs if mr.removes_source]
+    return Plan(repo, steps, "已合併：%s" % ", ".join("!%d %s" % (mr.iid, mr.source) for mr in mrs), warnings=warnings)
+
+
+def plan_merges(flow: Flow, chosen: List[MR], message_for: MessageFor) -> List[Plan]:
+    plans = []
+    for repo, mrs in by_repo(chosen).items():
+        try:
+            plans.append(merge_plan(repo, mrs, message_for))
+        except ToolError as error:
+            flow.failures[repo.path] = str(error)
+    return plans
+
+
+def cmd_merge(flow: Flow) -> int:
+    if flow.group.mode != "release-branch":
+        raise UsageError("merge 只限 release-branch 模式（群組 %s 是 %s）" % (flow.group.name, flow.group.mode))
+    flow.sync()
+    chosen = choose(flow, list_mrs(flow, RELEASE_SOURCE), default_all=False)
+    return run_plans(flow, plan_merges(flow, chosen, lambda mr, earlier: None))
+
+
+def commit_titles(repo: Repo, flow: Flow, source: str, merged_before: Sequence[str] = ()) -> List[str]:
+    excluded = ["^origin/%s" % branch for branch in [flow.prod, *merged_before]]
+    return repo.git("log", "--reverse", "--no-merges", "--format=%s", "origin/%s" % source, *excluded).splitlines()
+
+
+def per_mr_merge_message(flow: Flow, mr: MR, merged_before: List[str]) -> str:
+    titles = commit_titles(mr.repo, flow, mr.source, merged_before) or [mr.title]
+    more = " 等 %d 項" % len(titles) if len(titles) > 1 else ""
+    head = "Merge branch '%s' into %s（%s 上線批次）：%s%s" % (mr.source, flow.prod, flow.today, titles[0], more)
+    return "%s\n\n%s" % (head, "\n".join("- %s" % title for title in titles))
+
+
+def release_per_mr(flow: Flow, chosen: List[MR]) -> int:
+    return run_plans(flow, plan_merges(flow, chosen, lambda mr, earlier: per_mr_merge_message(flow, mr, earlier)))
+
+
+@dataclasses.dataclass
+class ReleaseFacts:
+    heads: Dict[str, str]
+    merged: List[int]
+    seen: List[int]
+
+
+def batch_number(today: str, branch: str) -> Optional[int]:
+    match = re.fullmatch(r"release/%s(?:\.(\d+))?" % re.escape(today), branch)
+    return int(match.group(1) or 1) if match else None
+
+
+def release_facts(flow: Flow, repo: Repo) -> ReleaseFacts:
+    listed = repo.git("ls-remote", "--heads", "origin", "refs/heads/release/%s*" % flow.today)
+    heads = {}
+    for line in listed.splitlines():
+        sha, ref = line.split("\t")
+        heads[ref[len("refs/heads/"):]] = sha
+    merge_points = repo.git(
+        "log", "--first-parent", "--merges", "--fixed-strings", "--grep=Merge branch 'release/%s" % flow.today,
+        "--format=%s", "origin/%s" % flow.prod,
+    ).splitlines()
+    merged_branches = [match.group(1) for match in map(re.compile(r"Merge branch '([^']+)'").match, merge_points) if match]
+    merged_branches += [mr["source_branch"] for mr in repo.merged_mrs(flow.prod)]
+    merged = [number for number in map(lambda name: batch_number(flow.today, name), merged_branches) if number]
+    existing = [number for number in map(lambda name: batch_number(flow.today, name), heads) if number]
+    return ReleaseFacts(heads, merged, merged + existing)
+
+
+def release_branch_state(repo: Repo, head: Optional[str], sources: List[str]) -> str:
+    if head is None:
+        return "absent"
+    complete = all(repo.git_ok("merge-base", "--is-ancestor", "origin/%s" % source, head) for source in sources)
+    return "complete" if complete else "lacking"
+
+
+def release_name(flow: Flow, batch: int) -> str:
+    return "release/%s" % batch_name(flow.today, batch)
+
+
+def pick_batch(flow: Flow, sources: Dict[Repo, List[str]]) -> Tuple[int, Dict[Repo, str]]:
+    facts: Dict[Repo, ReleaseFacts] = {}
+    for repo in flow.live():
+        try:
+            facts[repo] = release_facts(flow, repo)
+        except ToolError as error:
+            flow.failures[repo.path] = str(error)
+    latest = max([number for fact in facts.values() for number in fact.seen], default=0)
+    if latest:
+        branch = release_name(flow, latest)
+        merged_and_gone = any(latest in fact.merged and branch not in fact.heads for fact in facts.values())
+        repo_states = {repo: release_branch_state(repo, fact.heads.get(branch), sources.get(repo, [])) for repo, fact in facts.items()}
+        reusable = not merged_and_gone and "lacking" not in repo_states.values() and any(repo_states[repo] == "complete" for repo in sources if repo in repo_states)
+        if reusable:
+            return latest, repo_states
+    if latest + 1 > MAX_BATCH:
+        raise UsageError("release 批次超過 %d" % MAX_BATCH)
+    return latest + 1, {repo: "absent" for repo in facts}
+
+
+def release_branch_plan(flow: Flow, repo: Repo, mrs: List[MR], batch: int, state: str) -> Plan:
+    branch = release_name(flow, batch)
+    steps: List[Step] = []
+    cleanup: List[Step] = []
+    notes = []
+    if state == "absent":
+        tree = os.path.join(tempfile.gettempdir(), "release-flow-%s-%s-%d" % (repo.name, batch_name(flow.today, batch), os.getpid()))
+        steps.append(git_step(repo.path, "worktree", "add", "--detach", tree, "origin/%s" % flow.prod))
+        for mr in mrs:
+            steps.append(git_step(
+                tree, "merge", "--no-ff", "-m", "Merge branch '%s' into %s" % (mr.source, branch), "origin/%s" % mr.source,
+                on_fail=[git_step(tree, "merge", "--abort")],
+            ))
+        steps.append(git_step(tree, "push", "origin", "HEAD:refs/heads/%s" % branch))
+        cleanup.append(git_step(repo.path, "worktree", "remove", "--force", tree))
+        notes.append("%s 已推送" % branch)
+    if not any(mr["source_branch"] == branch for mr in repo.open_mrs(flow.prod)):
+        steps.append(glab_step(
+            repo, "mr", "create", "--push=false", "--source-branch=%s" % branch, "--target-branch=%s" % flow.prod,
+            "--title=%s" % release_title(flow.today, batch), "--yes",
+        ))
+        notes.append("已開 MR")
+    return Plan(repo, steps, "、".join(notes) or "%s 已含勾選分支且 MR 已存在" % branch, cleanup)
+
+
+def release_branch(flow: Flow, chosen: List[MR]) -> int:
+    grouped = by_repo(chosen)
+    if not grouped:
+        return run_plans(flow, [])
+    batch, repo_states = pick_batch(flow, {repo: [mr.source for mr in mrs] for repo, mrs in grouped.items()})
+    print("release 名稱：%s" % release_name(flow, batch))
+    plans = []
+    for repo, mrs in grouped.items():
+        if repo in repo_states:
+            try:
+                plans.append(release_branch_plan(flow, repo, mrs, batch, repo_states[repo]))
+            except ToolError as error:
+                flow.failures[repo.path] = str(error)
+    return run_plans(flow, plans)
+
+
+RELEASE_MODES = {"release-branch": release_branch, "per-mr": release_per_mr}
+
+
+def cmd_release(flow: Flow) -> int:
+    flow.sync()
+    chosen = choose(flow, list_mrs(flow, FEATURE_SOURCE, draft=False), default_all=True)
+    return RELEASE_MODES[flow.group.mode](flow, chosen)
+
+
+@dataclasses.dataclass
+class PendingTag:
+    repo: Repo
+    sha: str
+    name: str
+    titles: List[str]
+
+
+TAG_HEADLINES: Dict[str, Callable[[str, str], str]] = {
+    "m5": lambda name, summary: "M5 正式上線：%s" % summary,
+    "plain": lambda name, summary: "prod 上線 %s" % name[len("prod-"):],
+}
+
+
+def remote_prod_tags(repo: Repo) -> Dict[str, str]:
+    tags: Dict[str, str] = {}
+    for line in repo.git("ls-remote", "--tags", "origin", "refs/tags/prod-*").splitlines():
+        sha, ref = line.split("\t")
+        name = ref[len("refs/tags/"):]
+        if name.endswith("^{}"):
+            tags[name[:-3]] = sha
+        else:
+            tags.setdefault(name, sha)
+    local_only = [name for name in repo.git("tag", "-l", "prod-*").splitlines() if name not in tags]
+    if local_only:
+        raise ToolError("本機有、遠端沒有的 prod-* tag：%s（可能是上次中斷殘留，請確認後處理）" % ", ".join(local_only))
+    return tags
+
+
+def untagged_points(flow: Flow, repo: Repo, tags: Dict[str, str]) -> List[str]:
+    tip = "origin/%s" % flow.prod
+    chain = repo.git("rev-list", "--first-parent", tip).split()
+    tagged = set(tags.values())
+    latest = next((sha for sha in chain if sha in tagged), None)
+    if latest is None:
+        return chain[:1]
+    return repo.git("rev-list", "--first-parent", "--merges", "--reverse", "%s..%s" % (latest, tip)).split()
+
+
+def point_titles(repo: Repo, sha: str) -> List[str]:
+    if repo.git_ok("rev-parse", "-q", "--verify", "%s^2" % sha):
+        titles = repo.git("log", "--reverse", "--no-merges", "--format=%s", "%s^1..%s^2" % (sha, sha)).splitlines()
+    else:
+        titles = []
+    return titles or [repo.git("log", "-1", "--format=%s", sha)]
+
+
+def last_tag_number(tags: Dict[str, str], today: str) -> int:
+    pattern = re.compile(r"prod-%s\.(\d+)" % re.escape(today))
+    return max([int(match.group(1)) for match in map(pattern.fullmatch, tags) if match], default=0)
+
+
+def pending_tags(flow: Flow, repo: Repo) -> List[PendingTag]:
+    tags = remote_prod_tags(repo)
+    first = last_tag_number(tags, flow.today) + 1
+    return [
+        PendingTag(repo, sha, "prod-%s.%d" % (flow.today, first + offset), point_titles(repo, sha))
+        for offset, sha in enumerate(untagged_points(flow, repo, tags))
+    ]
+
+
+def tag_message(style: str, tag: PendingTag, summary: Optional[str]) -> str:
+    headline = TAG_HEADLINES[style](tag.name, summary or "、".join(tag.titles))
+    return "%s\n\n%s\n" % (headline, "\n".join("- %s" % title for title in tag.titles))
+
+
+def ask_summary(flow: Flow, pending: List[PendingTag]) -> Optional[str]:
+    if flow.group.tag_style != "m5" or flow.summary is not None or not flow.interactive or not pending:
+        return flow.summary
+    print("預設摘要：")
+    for tag in pending:
+        print("  %-18s %s  %s" % (tag.repo.name, tag.name, visible("、".join(tag.titles))))
+    return read_line("輸入新的摘要套用到全部 tag，Enter＝沿用各自預設：").strip() or None
+
+
+def tag_plan(flow: Flow, repo: Repo, tags: List[PendingTag], summary: Optional[str]) -> Plan:
+    steps = []
+    for tag in tags:
+        steps.append(git_step(repo.path, "tag", "-a", tag.name, "-F", "-", tag.sha, stdin=tag_message(flow.group.tag_style, tag, summary)))
+        steps.append(git_step(
+            repo.path, "push", "origin", "refs/tags/%s" % tag.name, done=tag.name, on_fail=[git_step(repo.path, "tag", "-d", tag.name)],
+        ))
+    return Plan(repo, steps, "已打 %s" % ", ".join(tag.name for tag in tags) if tags else "沒有待打 tag 的合併點")
+
+
+def cmd_tag(flow: Flow) -> int:
+    flow.sync()
+    pending = flow.gather(lambda repo: pending_tags(flow, repo))
+    summary = ask_summary(flow, pending)
+    tags_by_repo = {repo: [tag for tag in pending if tag.repo is repo] for repo in flow.live()}
+    return run_plans(flow, [tag_plan(flow, repo, tags, summary) for repo, tags in tags_by_repo.items()])
+
+
+def print_mr_section(flow: Flow, repo: Repo, heading: str, mrs: List[dict]) -> None:
+    print("%s（%d）" % (heading, len(mrs)))
+    for mr in mrs:
+        print("  !%d %s  %s" % (mr["iid"], visible(mr["source_branch"]), visible(mr["title"])))
+        for title in commit_titles(repo, flow, mr["source_branch"]):
+            print("    - %s" % visible(title))
+
+
+def cmd_status(flow: Flow) -> int:
+    flow.sync()
+    for repo in flow.live():
+        print("== %s ==" % repo.name)
+        try:
+            opened = repo.open_mrs(flow.prod)
+            work = [mr for mr in opened if not RELEASE_SOURCE.match(mr["source_branch"])]
+            print_mr_section(flow, repo, "Ready", [mr for mr in work if not mr.get("draft")])
+            print_mr_section(flow, repo, "Draft", [mr for mr in work if mr.get("draft")])
+            print_mr_section(flow, repo, "開著的 release MR", [mr for mr in opened if RELEASE_SOURCE.match(mr["source_branch"])])
+            points = untagged_points(flow, repo, remote_prod_tags(repo))
+            print("P 上尚未打 tag 的合併點（%d）" % len(points))
+            for sha in points:
+                print("  %s %s" % (sha[:8], visible(repo.git("log", "-1", "--format=%s", sha))))
+        except ToolError as error:
+            flow.failures[repo.path] = str(error)
+    return print_failures(flow)
+
+
+COMMANDS = {
+    "status": cmd_status,
+    "ready": lambda flow: cmd_set_draft(flow, draft=False),
+    "draft": lambda flow: cmd_set_draft(flow, draft=True),
+    "release": cmd_release,
+    "merge": cmd_merge,
+    "tag": cmd_tag,
+}
+
+
+def load_group(name: str) -> Group:
+    path = os.environ.get("RELEASE_FLOW_CONFIG") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "release-flow.json")
+    try:
+        with open(path, encoding="utf-8") as handle:
+            config = json.load(handle)
+    except (OSError, ValueError) as error:
+        raise UsageError("讀不到設定檔 %s：%s" % (path, error))
+    if name not in config:
+        raise UsageError("未知的群組 %s（設定檔 %s 有：%s）" % (name, path, ", ".join(config)))
+    raw = config[name]
+    missing = [key for key in ("prod", "mode", "repos", "tag_style") if key not in raw]
+    if missing:
+        raise UsageError("群組 %s 缺少設定：%s" % (name, ", ".join(missing)))
+    if raw["mode"] not in RELEASE_MODES:
+        raise UsageError("群組 %s 的 mode 必須是 %s" % (name, " 或 ".join(RELEASE_MODES)))
+    if raw["tag_style"] not in TAG_HEADLINES:
+        raise UsageError("群組 %s 的 tag_style 必須是 %s" % (name, " 或 ".join(TAG_HEADLINES)))
+    return Group(name, raw["prod"], raw["mode"], raw["tag_style"], [Repo(p) for p in raw["repos"]])
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="release-flow", description=__doc__.split("\n\n")[0], epilog=__doc__.split("\n\n", 1)[1],
+        formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False,
+    )
+    parser.add_argument("group", help="設定檔裡的群組鍵（lottery、gold）")
+    parser.add_argument("command", choices=sorted(COMMANDS))
+    parser.add_argument("--dry-run", action="store_true", help="只印指令，不執行任何改動")
+    parser.add_argument("--yes", action="store_true", help="跳過確認提示")
+    parser.add_argument("--pick", help="選擇項目：<repo名>:<iid>（逗號分隔）或 all；不收畫面編號")
+    parser.add_argument("--summary", help="tag（m5）的摘要，取代預設值")
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        flow = Flow(load_group(args.group), args)
+        if args.command != "status" and not args.yes and not flow.interactive:
+            raise UsageError("stdin 不是終端機，請加 --yes（搭配 --pick 選擇項目）")
+        return COMMANDS[args.command](flow)
+    except UsageError as error:
+        print("錯誤：%s" % visible(str(error), multiline=True), file=sys.stderr)
+        return 2
+    except ToolError as error:
+        print("錯誤：%s" % visible(str(error), multiline=True), file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

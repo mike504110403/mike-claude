@@ -12,7 +12,7 @@ hook 例外、壞 payload、逾 TIME_LIMIT 秒 → deny 附 file_guard.RESCUE。
 （含每個 deny 標題與寫入目標的 realpath），對話紀錄裡有 Mike 親答的有效核准就不再 deny，其後的 ask 照舊；任一命中不可核准就照
 第一個 deny 原文、不附題目。整條指令不合 approval.simple_command 的文法（可選 `cd <tok> && ` 加一段只由安全字元組成、
 不以賦值或 env 開頭的簡單指令），或解析後任何段帶賦值、任何 token 的 basename 是 FORWARDERS 的包裝指令，一律不可核准。可核准：
-gate-evidence waive、正式路徑的 push 證據齊且組得出快照 push 指令、migration（核准不綁定 migration 檔內容）、主 checkout 的
+gate-evidence waive、release-flow 執行、正式路徑的 push 證據齊且組得出快照 push 指令、migration（核准不綁定 migration 檔內容）、主 checkout 的
 merge --ff-only 改到受保護檔、主 checkout 的可核准形狀（見 3a）、上線 tag／刪非正式遠端分支。不可核准：硬擋、超長、Bash 寫入受保護
 路徑（題目看不到寫入內容）、寫入對話紀錄、主 checkout 白名單外的其他 git、glab 白名單外、合併閘門缺紀錄、非正式分支的 push
 證據缺或無法判定、src 是 tag 的非正式 push、帶 merge_request.remove_source_branch 的 push、寫入目標判不出
@@ -78,6 +78,11 @@ deny 類別（排在既有 ask 之前；寫入與 migration 兩類在單純唯�
    ci run／trigger／retry、job play、子命令前帶選項、mr create 的 --auto-merge／--push／--recover／--remove-source-branch
    等）與切不開的字面含 glab（OPAQUE_GLAB）→ GLAB_DENIAL、不可核准。
    只是字面提到（commit 訊息、grep 引數、echo）不算。
+3d. release-flow（段頭、或直譯器的第一個運算元，basename 以 fnmatch 命中 release-flow）：放行只認精確形狀——段非巢狀且
+   runs_here、release-flow 之後的全部字 fullmatch RELEASE_FLOW_LITERAL_ARG，且第一個 `--` 前有字等於 `-h`／`--help`／
+   `--dry-run`，或 `args[0]` 非選項且下一個字（至多跳過一個 `--`）是 `status`；其餘 → RELEASE_FLOW_HEADLINE、可核准。
+   直譯器的任一字、redirect 目標、inline 程式、餵入的 heredoc 含 release-flow（script 字本身不是時），與切不開的字面在
+   引號外或命令替換內含 release-flow → 同標題（切不開者不可核准）。
 4. push：git（含轉交）子命令是 push、`git subtree push`、`gh repo create --push`、段首是 `$…`／反引號且接 push（切不開時
    字面同時含 git 與 push）、send-pack、http-push、remote-*（含直接執行 `git-remote-*`）、for-each-repo、git alias、help.autocorrect →
    跑 push 閘門。repo 內任何 git alias 一律當 push（不解析值、不可核准），要用 alias 請改寫成原指令。除 push 與
@@ -304,6 +309,11 @@ GATE_TIMEOUT_RETRY = ("閘門子行程逾時（多半是機器忙），請大腦
 MIKE_REVIEW = "hook 未逐段判定此指令，不附可複製指令：請 Mike 檢視原指令後自行以 `!` 執行"
 PARTIAL_NOTE = "（上列只是違規的那一段；其餘段未判定）"
 WAIVE_DENIAL = "gate-evidence waive 是略過閘門，一律由 Mike 執行"
+RELEASE_FLOW_HEADLINE = "公司發版工具 release-flow：會合併 MR、推 release 分支、打 tag 並推送，大腦執行前須 Mike 問卷核准或 Mike `!`"
+RELEASE_FLOW = "release-flow"
+RELEASE_FLOW_READONLY_FLAGS = frozenset({"-h", "--help", "--dry-run"})
+RELEASE_FLOW_LITERAL_ARG = re.compile(r"[A-Za-z0-9_@%+=:,./~-]+")
+OPAQUE_RELEASE_FLOW = re.compile(r"(?<![\w.-])release-flow(?![\w.-])", re.IGNORECASE)
 MIGRATION_DENIAL = "全域規則：DB migration 一律由 Mike 執行"
 REWRITE_LITERALLY = "請大腦改用絕對路徑（git 用絕對路徑的 -C）或 cd <字面路徑> && 重寫後再跑；Mike 不必執行"
 TOO_LONG_HEADLINE = "超長指令（超過 {} 字元）命中 deny 類別關鍵字「{}」，hook 無法判定"
@@ -487,7 +497,7 @@ TRANSCRIPT_TEXT = re.compile(r"\.claude/+projects(?![\w.-])", re.IGNORECASE)
 PROJECTS_WORD = re.compile(r"(?<![\w.-])projects(?![\w-])", re.IGNORECASE)
 PROJECTS_COMPONENT = re.compile(r"(?:^|/)projects(?:/|$)", re.IGNORECASE)
 GUARD_NAME = "bash_guard"
-TOO_LONG_KEYWORDS = re.compile(r"\.claude|waive|migrat|alembic|flyway|goose|supabase|psql|mysql|mariadb|glab",
+TOO_LONG_KEYWORDS = re.compile(r"\.claude|waive|migrat|alembic|flyway|goose|supabase|psql|mysql|mariadb|glab|release-flow",
                                re.IGNORECASE)
 HEREDOC = re.compile(r"(?<!<)<<(?!<)(-?)\s*(['\"]?)([A-Za-z_][\w.-]*)\2")
 ASSIGNMENT = re.compile(r"(?P<name>[A-Za-z_]\w*)\+?=(?P<value>.*)", re.DOTALL)
@@ -2561,6 +2571,18 @@ def unquoted(text):
     return re.sub(r"[\"'\\]", "", text)
 
 
+def executed_text(text, depth=0):
+    if depth > MAX_SUBSTITUTION_NESTING:
+        return text
+    parts = []
+    for piece in ShellScan(text):
+        if piece.kind is Live.PLAIN:
+            parts.append(text[piece.start:piece.end])
+        elif piece.kind is Live.SUBSTITUTION:
+            parts.append(f" {executed_text(text[piece.start:piece.end], depth + 1)} ")
+    return "".join(parts)
+
+
 def changes_path(parsed):
     assigned = {name.casefold() for segment in parsed.segments for name in segment.assigns} | \
         {name.casefold() for name in parsed.exported}
@@ -3624,6 +3646,63 @@ def waive_hit(parsed):
     return Hit(WAIVE_DENIAL, segment) if segment else None
 
 
+def is_release_flow(word):
+    return fnmatch.fnmatchcase(RELEASE_FLOW, command_name(word))
+
+
+def release_flow_args(segment):
+    words = segment.words
+    if not words:
+        return None
+    index = 0
+    if interpreter_name(words[0]):
+        script = next(iter(operands(words[1:])), None)
+        index = None if script is None else words.index(script, 1)
+    return words[index + 1:] if index is not None and is_release_flow(words[index]) else None
+
+
+def release_flow_informational(segment, args):
+    if segment.nested or not segment.runs_here or not all(RELEASE_FLOW_LITERAL_ARG.fullmatch(arg) for arg in args):
+        return False
+    options = args[:args.index("--")] if "--" in args else args
+    if RELEASE_FLOW_READONLY_FLAGS.intersection(options):
+        return True
+    subcommand = args[1:]
+    subcommand = subcommand[1:] if subcommand[:1] == ["--"] else subcommand
+    return bool(args) and not args[0].startswith("-") and subcommand[:1] == ["status"]
+
+
+def mentions_release_flow(text):
+    return bool(OPAQUE_RELEASE_FLOW.search(text))
+
+
+def interpreter_mentions_release_flow(segment):
+    words = segment.words
+    if not words or not interpreter_name(words[0]):
+        return False
+    texts = [r.target for r in segment.redirects] + inline_code(segment)
+    return any(mentions_release_flow(word) or is_release_flow(word) for word in words[1:]) or \
+        any(mentions_release_flow(text) for text in texts)
+
+
+def release_flow_denied(segment):
+    args = release_flow_args(segment)
+    if args is None:
+        return interpreter_mentions_release_flow(segment)
+    return not release_flow_informational(segment, args)
+
+
+def release_flow_hit(parsed):
+    if any(mentions_release_flow(doc.body) for doc in parsed.heredocs.fed if interpreter_name(doc.receiver)):
+        return Hit(RELEASE_FLOW_HEADLINE, None)
+    segment = next((s for s in parsed.segments if release_flow_denied(s)), None)
+    return Hit(RELEASE_FLOW_HEADLINE, segment) if segment else None
+
+
+def opaque_release_flow(parsed):
+    return any(OPAQUE_RELEASE_FLOW.search(executed_text(text)) for text in parsed.opaque)
+
+
 class RmFlags(NamedTuple):
     recursive: bool
     force: bool
@@ -3730,6 +3809,10 @@ def hit_denial(parsed, hit, approvable):
 def gate_denials(parsed, readonly, push, main_denials):
     hit = waive_hit(parsed)
     denials = ([hit_denial(parsed, hit, True)] if hit else []) + main_denials
+    release_flow = release_flow_hit(parsed)
+    denials += [hit_denial(parsed, release_flow, True)] if release_flow else []
+    if opaque_release_flow(parsed):
+        denials.append(Denial(deny_reason(RELEASE_FLOW_HEADLINE, MIKE_REVIEW), False))
     if push:
         reason = deny_reason(push.headline.format(push.status.value), push.next_step, *push.lines)
         denials.append(Denial(reason, push.approvable))

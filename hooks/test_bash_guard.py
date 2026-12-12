@@ -1445,6 +1445,7 @@ LONG_CASES = [
     (f"{PUSH} origin dev; curl -f x{PAD}", "deny", "force push"),
     ("rm " + f"-rf /tmp/x{PAD}", "deny", "rm -rf"),
     (f"glab mr merge 1{PAD}", "deny", "超長"),
+    (f"release-flow lottery tag{PAD}", "deny", "超長"),
     (f"git status{PAD}", "allow", ""),
     (f"echo pu" + f"sh{PAD}", "allow", ""),
 ]
@@ -1854,6 +1855,85 @@ def merge_gate_calls(fx, payload):
     return len(calls)
 
 
+RELEASE_FLOW_HEADLINE = ("公司發版工具 release-flow：會合併 MR、推 release 分支、打 tag 並推送，"
+                         "大腦執行前須 Mike 問卷核准或 Mike `!`")
+RELEASE_FLOW_APPROVABLE = (
+    "~/.claude/bin/release-flow lottery release", "/Users/mike/.claude/bin/release-flow gold tag --pick=all --yes",
+    "python3 /Users/mike/.claude/bin/release-flow lottery merge", "cd /tmp && release-flow lottery ready",
+    "./bin/release-flow lottery release", "RELEASE-FLOW lottery release", "release-flow lottery --summary status tag --yes",
+    "release-flow lottery tag --summary=--dry-run --yes", "release-flow --pick x status",
+    "python3 /x/release-flow lottery --summary status tag", "release-flow lottery tag -- --dry-run",
+    "python3 -W ignore /x/release-flow lottery release", "python3 -X utf8 /x/release-flow lottery release",
+    "python3 -W error::DeprecationWarning /x/release-flow gold release --pick=all --yes",
+    "python3 -m cProfile /x/release-flow lottery release", "python3 -X utf8 ~/.claude/bin/release-flow lottery tag",
+    "release-flow lottery release --dry", "release-flow -- --dry-run tag", "release-flow -1 tag --su status",
+    "release-flow lottery tag --dry-run=1")
+RELEASE_FLOW_BLOCKED = (
+    "FOO=1 release-flow lottery release", "env release-flow lottery tag", "sh -c 'release-flow lottery release'",
+    "xargs release-flow lottery release", ": a(N); release-flow lottery release",
+    ": a(N); grep release-flow x", "release-flow lottery tag x(N)",
+    "release-flow lottery status && release-flow lottery tag --yes", "release-flow lottery tag --yes; echo --dry-run",
+    "release-flow lottery --dry-run=no tag && release-flow lottery status",
+    "~/.claude/bin/releas?-flow lottery tag", "release-flow {lottery,tag,--yes,--summary} status",
+    "release-flow ${=G} status", "G='lottery tag --yes --summary'; release-flow $G status",
+    "release-flow lottery tag $G --dry-run", "release-flow lottery tag --dry-run {a,b}",
+    "ls *(N); x=$(release-flow lottery release --yes)", 'bash -c "~/.claude/bin/release-flow gold merge"',
+    "echo $(release-flow lottery status)", "sh -c 'release-flow lottery status'", "release-flow lottery tag; ls *(.)",
+    "sh -c 'release-flow lottery tag \"'", "sh -c \"sh -c \\\"sh -c 'release-flow lottery tag'\\\"\"",
+    "echo tag | xargs -I status release-flow lottery status --yes", "release-flow lottery --yes${IFS}tag${IFS}--summary status",
+    "release-flow lottery --yes${=X}tag", "env RELEASE_FLOW_CONFIG=/x release-flow lottery tag",
+    "exec ./release-flow lottery tag", "echo 1 | xargs release-flow lottery tag",
+    "python3 - lottery tag --yes < ~/.claude/bin/release-flow",
+    "python3 -c 'import os; os.system(\"release-flow lottery tag\")'",
+    "python3 - <<'EOF'\nimport os\nos.system('release-flow lottery tag')\nEOF",
+    "release-flow lottery status | xargs release-flow lottery tag", "find . -exec release-flow lottery tag --help ;")
+RELEASE_FLOW_ALLOWED = (
+    "release-flow lottery status", "release-flow gold -h", "release-flow lottery release --help",
+    "release-flow lottery release --dry-run", "python3 /x/release-flow lottery release --dry-run",
+    "release-flow lottery release --dry-run --yes --pick=all", "release-flow gold tag --dry-run --yes",
+    "python3 ~/.claude/bin/release-flow lottery tag --help", "release-flow lottery -- status",
+    "release-flow -h", "ls ~/.claude/bin/release-flow", "grep release-flow file.txt",
+    "grep -n release-flow bin/release-flow", "git log --grep=release-flow",
+    "cat ~/.claude/bin/release-flow.json", "python3 -m unittest bin/tests/test_release_flow.py",
+    "cat bin/release-flow", "python3 -c 'print(1)'", "release-flow lottery status --verbose",
+    "git commit -m 'release-flow 新增守衛'", "echo 'release-flow lottery release'",
+    ": a(N); echo 'release-flow lottery release'", ": a(N); echo \"release-flow\" && true", ": a(N); echo hi")
+
+
+def release_flow_cases():
+    fails = 0
+    with tempfile.TemporaryDirectory() as tmp:
+        fx = approval_home(os.path.realpath(tmp))
+
+        def guard(command, label):
+            return hook_decision(GUARD, bash_payload(fx, command, label, "/tmp"), fx.env)
+
+        for index, command in enumerate(RELEASE_FLOW_APPROVABLE):
+            decision, reason = guard(command, f"RA{index}")
+            question = offered_question(reason)
+            fails += check(decision == "deny" and reason.split("\n")[0] == RELEASE_FLOW_HEADLINE and question is not None and
+                           f"擋下原因：{RELEASE_FLOW_HEADLINE}" in question,
+                           f"release-flow 執行 → deny 且附核准題目：{command!r}（got {reason!r}）")
+        for index, command in enumerate(RELEASE_FLOW_BLOCKED):
+            decision, reason = guard(command, f"RB{index}")
+            fails += check(decision == "deny" and reason.split("\n")[0] == RELEASE_FLOW_HEADLINE and
+                           offered_question(reason) is None, f"release-flow 包裝、賦值、切不開 → deny 不可核准：{command!r}（got {reason!r}）")
+        for index, command in enumerate(RELEASE_FLOW_ALLOWED):
+            fails += check(guard(command, f"RC{index}") == ("allow", ""), f"release-flow 唯讀用法與字面提及放行：{command!r}")
+
+        command = "~/.claude/bin/release-flow lottery release"
+        payload = bash_payload(fx, command, "RE", "/tmp")
+        decision, reason = hook_decision(GUARD, payload, fx.env)
+        question = offered_question(reason)
+        fails += check(decision == "deny" and "核准碼" in reason and question and f"擋下原因：{RELEASE_FLOW_HEADLINE}" in question,
+                       f"完整入口：reason 最後附核准題目（got {reason!r}）")
+        append_approval(fx.transcript, question)
+        fails += check(hook_decision(GUARD, payload, fx.env) == ("allow", ""), "完整入口：有效核准後原樣重跑 → allow")
+        decision, reason = hook_decision(GUARD, payload, fx.env)
+        fails += check(decision == "deny" and offered_question(reason) is not None, "完整入口：同一份核准第二次 → deny")
+    return fails
+
+
 def approval_gate_cases():
     fails = 0
     with tempfile.TemporaryDirectory() as tmp:
@@ -2224,7 +2304,8 @@ def main():
         elapsed = time.monotonic() - started
         fails += check(len(cmd) <= LIMIT and elapsed < 2, f"病態 {cmd[:24]!r} len={len(cmd)} {elapsed:.2f}s < 2s")
 
-    fails += approval_question_cases() + approval_record_cases() + approval_transcript_cases() + approval_gate_cases()
+    fails += (approval_question_cases() + approval_record_cases() + approval_transcript_cases() + approval_gate_cases() +
+              release_flow_cases())
 
     print(f"\n{'ALL PASS' if fails == 0 else str(fails) + ' FAILURES'}")
     sys.exit(1 if fails else 0)

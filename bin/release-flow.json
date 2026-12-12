@@ -1,0 +1,25 @@
+{
+  "lottery": {
+    "prod": "m5-prod",
+    "mode": "release-branch",
+    "tag_style": "m5",
+    "repos": [
+      "/Users/mike/Documents/kabo/lottery/lottery-platform",
+      "/Users/mike/Documents/kabo/lottery/frontend",
+      "/Users/mike/Documents/kabo/lottery/backend",
+      "/Users/mike/Documents/kabo/lottery/game-hub-v2",
+      "/Users/mike/Documents/kabo/lottery/game-core",
+      "/Users/mike/Documents/kabo/lottery/forever"
+    ]
+  },
+  "gold": {
+    "prod": "prod",
+    "mode": "per-mr",
+    "tag_style": "plain",
+    "repos": [
+      "/Users/mike/Documents/kabo/gold-price/gold-price",
+      "/Users/mike/Documents/kabo/gold-price/gold_frontend",
+      "/Users/mike/Documents/kabo/gold-price/gold_backend"
+    ]
+  }
+}

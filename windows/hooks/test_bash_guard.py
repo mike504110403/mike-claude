@@ -541,6 +541,40 @@ SEC_CASES = [
     ("SUB=push; git $SUB origin main", "paste", PROD),
     ('git "$(echo push)" origin main', "paste", PROD),
     ("X=--hard; git reset $X", "paste", NONPROD),
+    # security review 第二輪
+    ("git -C D:/src/x clean -fdx", "hard", NONPROD),
+    ("git --no-pager clean -fd", "hard", NONPROD),
+    ("git -C D:/src/x add -A", "hard", NONPROD),
+    ("git -c core.autocrlf=false add .", "hard", NONPROD),
+    ("git -C D:/src/x branch -D feat", "hard", NONPROD),
+    ("git branch --delete --force feat", "hard", NONPROD),
+    ("git branch -d -f feat", "hard", NONPROD),
+    ("git branch -d feature/pc-guard-deny", "allow", NONPROD),
+    ("git -C D:/src/x worktree remove --force ../wt", "hard", NONPROD),
+    ("git -c x=y stash pop", "hard", NONPROD),
+    ('git -C "D:/My Repo" stash pop', "hard", NONPROD),
+    ("cmd //c rd //s //q D:\\src\\x", "hard", NONPROD),
+    ("cmd //c rd //s D:\\src\\x", "paste", NONPROD),
+    ("cmd //c del //s //q D:\\src\\x\\*.log", "hard", NONPROD),
+    ("pnpm exec rimraf D:/src/x/node_modules", "paste", NONPROD),
+    ("./node_modules/.bin/rimraf D:/src/x/dist", "paste", NONPROD),
+    ('python -c "from shutil import rmtree; rmtree(\'D:/src/x\')"', "paste", NONPROD),
+    ('python -c "import shutil as sh; sh.rmtree(\'D:/src/x\')"', "paste", NONPROD),
+    ("node -e \"require('fs').rmdirSync('D:/src/x', {recursive: true})\"", "paste", NONPROD),
+    ("node -e \"const {rm}=require('fs/promises'); rm('D:/src/x',{recursive:true})\"", "paste", NONPROD),
+    ('python -c "a=[1]; a.remove(1)"', "allow", NONPROD),
+    ("git branch -M main && git push -u origin HEAD", "paste", FEAT),
+    ("git remote set-url origin https://github.com/kay5124/RushPay.git && git push origin main", "paste", NONPROD),
+    ("git config remote.origin.pushurl https://github.com/kay5124/RushPay.git && git push origin main", "paste", NONPROD),
+    ("git config --get push.default && git push origin dev", "ask", NONPROD),
+    ("find D:/src/x -name '*.log' | while read f; do rm \"$f\"; done", "paste", NONPROD),
+    ("find D:/src/x -type f -exec sh -c 'rm \"$1\"' _ {} \\;", "paste", NONPROD),
+    ("python - <<'EOF'\nsubprocess.run([\"git\", \"-C\", \"x\", \"push\", \"origin\", \"main\"])\nEOF", "paste", NONPROD),
+    ("node - <<'EOF'\nspawnSync('git', ['push', 'origin', 'main'])\nEOF", "paste", NONPROD),
+    ("python -c \"import subprocess; subprocess.run(['rm', '-rf', 'D:/src/x'])\"", "paste", NONPROD),
+    ("(cd " + PROD + " && git pp origin main)", "paste", NONPROD),
+    ("X=/c/Users/User/AppData/Local/Temp/claude/a/b/scratchpad/x; unset X; rm -r \"$X\"/build", "paste", NONPROD),
+    ("X=/c/Users/User/AppData/Local/Temp/claude/a/b/scratchpad/x; X=; rm -r \"$X\"/build", "paste", NONPROD),
     # 例外一律擋
     ("cd /tmp/a\x00b; git push origin main", "paste", NONPROD),
 ]
@@ -562,6 +596,8 @@ PS_CASES = [
     ("<# x #> git push origin main", "paste", PROD),
     ("<#\ncd " + NONPROD + "\n#>\ngit push origin main", "paste", PROD),
     ("Remove-Item D:/src/x `\n-Recurse", "paste", NONPROD),
+    ("Remove-Item -Recurse /c/Users/User/AppData/Local/Temp/claude/a/b/scratchpad/x/a,D:/src/x", "paste", NONPROD),
+    ("rm -r /c/Users/User/AppData/Local/Temp/claude/a/b/scratchpad/x/a,D:/src/x", "paste", NONPROD),
     ("<# x #> git push --force origin feature/x", "hard", NONPROD),
     ("Write-Output \u201cx #\u201d; git push origin main", "paste", PROD),
     ("Remove-Item -Recurse /c/Users/User/AppData/Local/Temp/claude/C--Users-User/abc/scratchpad/p", "paste", NONPROD),
@@ -642,5 +678,11 @@ try:
         check(cmd, "ask", run(cmd)[0], " [維持 ask]")
 finally:
     shutil.rmtree(FIX, ignore_errors=True)
+import time
+t0 = time.time()
+run("git " + "-C -C " * 13 + "status", NONPROD)
+big = "git status # don't\n" * 2000 + "rm -r D:/src/x/build"
+decision, _ = run(big, NONPROD)
+check("大型輸入 6 秒內判完且擋下", True, time.time() - t0 < 6 and decision == "paste")
 print(f"\n{'ALL PASS' if fails == 0 else str(fails) + ' FAILURES'}")
 sys.exit(1 if fails else 0)

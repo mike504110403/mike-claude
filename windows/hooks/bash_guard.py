@@ -40,14 +40,15 @@ def windows_recursive_delete(cmd):
             continue
         seg = re.split(r"[;|&\n]", cmd[m.end():], maxsplit=1)[0]
         ps_flags = [f.lower() for f in re.findall(r"(?:^|\s)-([A-Za-z]+)", seg)]
-        cmd_flags = [c.lower() for grp in re.findall(r"(?:^|\s)((?:/[A-Za-z])+)(?=[\s\"']|$)", seg) for c in grp[1::2]]
+        cmd_flags = [c.lower() for grp in re.findall(r"(?:^|\s)((?:/{1,2}[A-Za-z])+)(?=[\s\"']|$)", seg)
+                     for c in grp.replace("/", "")]
         recurse = "s" in cmd_flags or any("recurse".startswith(f) for f in ps_flags)
         force = "q" in cmd_flags or any(len(f) >= 2 and "force".startswith(f) for f in ps_flags)
         if recurse and force:
             return "deny"
         # 旗標：PowerShell 的 -X、cmd 的 /s /q（可連寫）；其餘都算刪除目標（含 /c/... 這種 Git Bash 路徑）
         targets = [t for t in seg.split()
-                   if t != "--" and not t.startswith("-") and not re.fullmatch(r"(?:/[A-Za-z])+", t)
+                   if t != "--" and not t.startswith("-") and not re.fullmatch(r"(?:/{1,2}[A-Za-z])+", t)
                    and not re.match(r"\d*>", t)]
         if recurse and not (targets and all(in_scratch(t, cmd) for t in targets)):
             verdict = "ask"
@@ -155,7 +156,7 @@ def posix_rm(cmd):
 
 
 # Claude 的暫存區：session scratchpad 底下的子目錄（AppData/Local/Temp/claude/<proj>/<session>/scratchpad/<x>）
-SCRATCH_PREFIX = re.compile(r"^(?:/[a-z]|[a-z]:)/users/[^/]+/appdata/local/temp/claude/[^/]+/[^/]+/scratchpad/[^/]+", re.IGNORECASE)
+SCRATCH_PREFIX = re.compile(r"^(?:/[a-z]|[a-z]:)/users/[^/]+/appdata/local/temp/claude/[^/]+/[^/]+/scratchpad/[^/,;]+(?=/|$)", re.IGNORECASE)
 SHELL_ASSIGN = re.compile(r"""(?:^|[;&\s])([A-Za-z_]\w*)=(?:"([^"]*)"|'([^']*)'|([^\s;&|]+))""")
 
 
@@ -167,11 +168,11 @@ def in_scratch(token, cmd):
     names = [m.group(1) for m in assigns]
     vals = {m.group(1): next(g for g in m.groups()[1:] if g is not None) for m in assigns
             if m.end() <= pos and names.count(m.group(1)) == 1 and re.match(r"[ \t]*(?:[;&|\n]|$)", cmd[m.end():])
-            and not re.search(r"\b" + m.group(1) + r"\+=|-v\s+" + m.group(1) + r"\b|\b(?:read|for|declare|local|typeset|"
+            and not re.search(r"\bunset\s+[^;&|\n]*\b" + m.group(1) + r"\b|\b" + m.group(1) + r"=(?:[\s;&|]|$)|\b" + m.group(1) + r"\+=|-v\s+" + m.group(1) + r"\b|\b(?:read|for|declare|local|typeset|"
                               r"readonly|let|mapfile|readarray|getopts)\b[^;&|\n]*\b" + m.group(1) + r"\b", cmd)}
     t = token.strip("\"'")
     t = re.sub(r"\$\{?([A-Za-z_]\w*)\}?", lambda mm: vals.get(mm.group(1), "\0"), t)
-    if "\0" in t or any(c in t for c in "*?{}[]"):
+    if "\0" in t or any(c in t for c in "*?{}[],;"):
         return False
     t = t.replace("\\", "/")
     if PS_TOOL and re.match(r"^/[a-z](/|$)", t, re.IGNORECASE):
@@ -218,9 +219,9 @@ PUSH_LONG = {
 PUSH_VALUE = {"repo", "receive-pack", "exec", "push-option"}
 PUSH_FORCE = {"force", "force-with-lease", "force-if-includes"}
 PUSH_MANY = {"all", "branches", "mirror", "tags", "prune"}
-GIT_HEAD = r"\bgit(?:\.exe)?[\"']?\s+(?:(?:-C|-c|--git-dir|--work-tree|--namespace)\s+(?:\"[^\"]*\"|'[^']*'|\S+)\s+|-\S+\s+)*"
+GIT_HEAD = r"\bgit(?:\.exe)?[\"']?\s+(?:(?:-C|-c|--git-dir|--work-tree|--namespace)\s+(?:\"[^\"]*\"|'[^']*'|\S+)\s+|-\S+\s+)*+"
 RAW_PUSH = re.compile(GIT_HEAD + r"(?:push|send-pack|http-push)(?=$|[\s\"';&|)])|\bgit-(?:push|send-pack|http-push)\b"
-                      r"|[\"']?\bgit[\"']?\s*,\s*[\"']?push\b", re.IGNORECASE)
+                      r"|\bgit[\"']?(?:\s*,\s*[^,\]\)\n]{1,200}?){0,8}?\s*,\s*\[?\s*[\"']?push\b", re.IGNORECASE)
 RAW_ALIAS = re.compile(r"\balias\.[\w-]+[\s=]", re.IGNORECASE)
 CD_UNTRACKABLE = re.compile(r"<<|(?:^|\s)#|<#|@[\"']|\(\s*\)|\bfunction\b", re.IGNORECASE)
 CD_UNTRACKED = False
@@ -228,7 +229,7 @@ RAW_RESET = re.compile(GIT_HEAD + r"reset\b[^\n;&|]*?\s--h(?:a(?:r(?:d)?)?)?(?=$
                        r"|[\"']git[\"']\s*,\s*[\"']reset[\"'][^\]\)]*[\"']--hard[\"']|\balias\.[\w-]+[\s=]+[\"']?[^\n]*?\breset\s+--hard",
                        re.IGNORECASE)
 RAW_FORCE = re.compile(r"(\s--force(-with-lease)?\b|\s-f\b)")
-TEXT_PUSH = re.compile(r"\bgit(?:\.exe)?\b[\s\S]*\bpush\b|\bgit-(?:push|send-pack|http-push|remote-)|"
+TEXT_PUSH_OTHER = re.compile(r"\bgit-(?:push|send-pack|http-push|remote-)|"
                        r"[\"']git[\"']\s*,\s*[\"']push[\"']", re.IGNORECASE)
 TEXT_RESET = re.compile(r"\bgit(?:\.exe)?\b[^;&|\n]*?\breset\b[^;&|\n]*?(?<!\S)--h(?:a(?:r(?:d)?)?)?(?=[\s\"'`;&|)]|$)|"
                         r"[\"']git[\"']\s*,\s*[\"']reset[\"'][^\]\)]*[\"']--hard[\"']", re.IGNORECASE)
@@ -239,7 +240,8 @@ HEAD_MOVERS = {"checkout", "switch", "rebase", "bisect"}
 DYNAMIC = re.compile(r"[$`%]")
 LOCAL_URL = re.compile(r"^(?:\.|/|~|[A-Za-z]:[\\/]|file://)")
 RECURSIVE_API = re.compile(
-    r"shutil\.rmtree\s*\(|\brmSync\s*\(|\bfs(?:\.promises)?\.rm\s*\(|remove_dir_all\s*\(|FileUtils\.rm_r|"
+    r"\brmtree\b|\brimraf\b|\brmSync\s*\(|\brmdirSync\s*\([^)]*recursive|\brm\s*\([^)]*recursive\s*:\s*true|"
+    r"\bfs(?:\.promises)?\.rm\s*\(|\b(?:fs|fse|fsExtra)\w*\.remove(?:Sync)?\s*\(|remove_dir_all\s*\(|FileUtils\.rm_r|\brm\s*,\s*\[?\s*-\w*[rR]|"
     r"\bos\.RemoveAll\s*\(|::Delete\([^)]*\$true|\.Delete\(\s*\$true|\s-r\w*\b[^;\n]*\|[^;\n]*\.delete\(",
     re.IGNORECASE)
 PS_TOOL = False
@@ -584,7 +586,7 @@ def shell_payload(tokens):
         return None
     if head == "cmd":
         for i, t in enumerate(rest):
-            if t.lower() in ("/c", "/k", "/r"):
+            if t.lower().lstrip("/") in ("c", "k", "r") and t.startswith("/"):
                 return " ".join(rest[i + 1:])
         return None
     if head in ("eval", "iex", "invoke-expression"):
@@ -618,6 +620,8 @@ def handle_git(seg, cwd, repo_override, findings, state):
         findings.append(("deny", f"判不出推送目標（git 子指令 {sub} 是變數或指令替換），一律視為正式分支"))
         return
     if sub == "push":
+        if state["remote_dirty"]:
+            repo_override = repo_override or "同一條指令改過 remote 或 git 設定"
         try:
             reason = classify_push(args, git_cwd, repo_override, state["moved"])
         except Force:
@@ -633,14 +637,24 @@ def handle_git(seg, cwd, repo_override, findings, state):
         findings.append(("reset", ""))
     elif sub in ("send-pack", "http-push") or sub.startswith("remote-"):
         findings.append(("deny", "判不出推送目標（git 底層推送指令），一律視為正式分支"))
-    elif sub in GIT_EXEC_SUBS and TEXT_PUSH.search(" ".join(args)):
+    elif sub in GIT_EXEC_SUBS and text_push(" ".join(args)):
         findings.append(("deny", f"判不出推送目標（git {sub} 內含 push），一律視為正式分支"))
     elif sub not in GIT_KNOWN_SUBS and repo_override:
         findings.append(("deny", f"判不出推送目標（{repo_override} 下的 git {sub}），一律視為正式分支"))
+    elif sub not in GIT_KNOWN_SUBS and git_cwd is None:
+        findings.append(("deny", f"判不出推送目標（工作目錄判不出時的 git {sub}），一律視為正式分支"))
     elif git_alias_pushes(git_cwd, sub):
         findings.append(("deny", f"判不出推送目標（git alias {sub} 會 push 或 reset），一律視為正式分支"))
     if sub in HEAD_MOVERS and not (sub == "checkout" and "--" in args):
         state["moved"] = True
+    if sub == "branch" and any(a in ("-m", "-M", "--move", "-c", "-C", "--copy") for a in args):
+        state["moved"] = True
+    if sub == "symbolic-ref" and len([a for a in args if not a.startswith("-")]) >= 2:
+        state["moved"] = True
+    if (sub == "remote" and args and args[0] in ("add", "set-url", "rename", "remove", "rm")) or \
+            (sub == "config" and not any(a in ("--get", "--get-all", "--get-regexp", "--list", "-l", "get", "list")
+                                         for a in args)):
+        state["remote_dirty"] = True
 
 
 def inline_code(tokens):
@@ -668,8 +682,13 @@ def scan_deletes(text, findings):
         findings.append(("del", ""))
 
 
+def text_push(text):
+    m = re.search(r"\bgit(?:\.exe)?\b", text, re.IGNORECASE)
+    return bool(m and re.search(r"\bpush\b", text[m.end():], re.IGNORECASE)) or bool(TEXT_PUSH_OTHER.search(text))
+
+
 def new_state():
-    return {"moved": False, "ask_pushes": set()}
+    return {"moved": False, "remote_dirty": False, "ask_pushes": set()}
 
 
 def push_word_deny(findings, why):
@@ -685,7 +704,7 @@ def analyze_git(text, cwd, findings, depth=0, override=None, state=None):
     try:
         segs = split_segments(text)
     except ValueError:
-        if TEXT_PUSH.search(text):
+        if text_push(text):
             if re.search(r"\s(?:--f\w*|-\w*f\w*)\b|\s\+\S", text):
                 findings.append(("force", ""))
             push_word_deny(findings, "指令無法斷詞")
@@ -789,7 +808,7 @@ def analyze_git(text, cwd, findings, depth=0, override=None, state=None):
             continue
         if head in INLINE_INTERPRETERS:
             code = inline_code(seg)
-            if code and TEXT_PUSH.search(code):
+            if code and text_push(code):
                 push_word_deny(findings, f"{head} 內嵌程式碼呼叫 git push")
             if code and TEXT_RESET.search(code):
                 findings.append(("reset", ""))
@@ -821,7 +840,7 @@ def analyze_git(text, cwd, findings, depth=0, override=None, state=None):
                     break
             else:
                 joined = " ".join(seg[1:])
-                if TEXT_PUSH.search(joined):
+                if text_push(joined):
                     push_word_deny(findings, f"{head} 包住的 git push")
                 if TEXT_RESET.search(joined):
                     findings.append(("reset", ""))
@@ -830,7 +849,9 @@ def analyze_git(text, cwd, findings, depth=0, override=None, state=None):
 def find_delete_outside_scratch(cmd):
     for m in re.finditer(r"(?<![-\w])find(?:\.exe)?\s+([^;&\n]*)", cmd):
         body = m.group(1)
-        if not re.search(r"(?:^|\s)-delete\b|\s-exec(?:dir)?\s+(?:\S*/)?rm(?:\.exe)?\b|\|\s*xargs\b[^|]*\brm\b", body):
+        rest = cmd[m.start():]
+        if not (re.search(r"(?:^|\s)-delete\b|\s-exec(?:dir)?\s+(?:\S*/)?rm(?:\.exe)?\b|\|\s*xargs\b[^|]*\brm\b", body)
+                or re.search(r"^[^\n;&]*\|\s*while\b[^\n]*?\brm\b|^[^\n;&]*-exec(?:dir)?\s+\S*sh\s+-c\s+\S*?rm\b", rest)):
             continue
         roots = []
         for tok in body.split():
@@ -881,13 +902,14 @@ def main():
         respond("deny", "硬擋：force push 被全域規則禁止。")
 
     # 硬擋：git add . / -A / --all
-    if re.search(r"\bgit\s+add\s+(\.(\s|$)|-A\b|--all\b)", cmd):
+    if re.search(GIT_HEAD + r"add\s+(?:\S+\s+)*?(\.(\s|$)|-A\b|--all\b)", cmd, re.IGNORECASE):
         respond("deny", "硬擋：git add . / -A 被禁止，請逐一指定要加入的檔案。")
 
     # 硬擋：強制刪分支 / 強制移除 worktree（/feature-flow：清理只用 -d / remove）
-    if re.search(r"\bgit\s+branch\s+(-\w+\s+)*-D\b", cmd):
+    if re.search(GIT_HEAD + r"branch\s+(?:\S+\s+)*?(?:-D\b|-\w*(?:df|fd)\w*\b|--delete\s+(?:\S+\s+)*?(?:--force|-f)\b"
+                 r"|(?:--force|-f)\s+(?:\S+\s+)*?(?:--delete|-d)\b|-d\s+(?:\S+\s+)*?(?:--force|-f)\b)", cmd):
         respond("deny", "硬擋：git branch -D 被禁止——分支未完全合併就先查明差在哪些 commit，清理只用 -d（/feature-flow）。")
-    if re.search(r"\bgit\s+worktree\s+remove\b", cmd) and re.search(r"(\s--force\b|\s-f\b)", cmd):
+    if re.search(GIT_HEAD + r"worktree\s+remove\b", cmd, re.IGNORECASE) and re.search(r"(\s--force\b|\s-f\b)", cmd):
         respond("deny", "硬擋：git worktree remove --force 被禁止——先查明未 commit 改動是什麼再處置（/feature-flow）。")
 
     # Windows（PC 版）：PowerShell Remove-Item 系與 cmd rd/del 的遞迴＋強制刪除
@@ -896,11 +918,11 @@ def main():
         respond("deny", "硬擋：遞迴＋強制刪除（Remove-Item -Recurse -Force / rd /s /q）被全域規則禁止。請改用精確路徑逐一刪除，或請 Mike 手動執行。")
 
     # 硬擋：git clean 帶清除旗標（會洗掉未 commit / untracked 改動，含工人未回報的修正）
-    if re.search(r"\bgit\s+clean\b", cmd) and re.search(r"\s-\w*[fdxX]", cmd):
+    if re.search(GIT_HEAD + r"clean\b", cmd, re.IGNORECASE) and re.search(r"\s-\w*[fdxX]|\s--force\b", cmd):
         respond("deny", "硬擋：git clean -f/-d/-x 會洗掉未 commit 與 untracked 改動。先 git status 查明，逐一處置。")
 
     # 硬擋：git stash 變更操作（stash 堆疊跨 worktree 共用；乾淨樹上 push 是 no-op、pop 會彈出別人的 stash——2026-08-12/08-19 三起）
-    if re.search(r"\bgit\s+(-C\s+\S+\s+)?stash\b", cmd) and not re.search(r"\bstash\s+(list|show)\b", cmd):
+    if re.search(GIT_HEAD + r"stash\b", cmd, re.IGNORECASE) and not re.search(r"\bstash\s+(list|show)\b", cmd):
         respond("deny", "硬擋：git stash 變更操作被禁止（堆疊跨 worktree 共用，pop 會彈出別人的 WIP）。暫存改動用 cp 備份；取舊版用 git show <ref>:<path>；baseline 比對用 git diff <ref>。")
 
     # 硬擋：裸 npx（無 node_modules 時靜默抓 registry 新版產出假結果——/vue-dev 禁令）
@@ -914,7 +936,7 @@ def main():
     if any(kind == "hard" for kind, _ in findings):
         respond("deny", "硬擋：遞迴＋強制刪除被全域規則禁止（包在 shell／編碼指令裡也一樣）。請改用精確路徑逐一刪除，或請 Mike 手動執行。")
     reasons = [msg for kind, msg in findings if kind == "deny"]
-    if raw_pushes(cmd) > len(state["ask_pushes"]) or (RAW_ALIAS.search(cmd) and TEXT_PUSH.search(cmd)):
+    if raw_pushes(cmd) > len(state["ask_pushes"]) or (RAW_ALIAS.search(cmd) and text_push(cmd)):
         reasons.append("判不出推送目標（指令文字含 git push 但解析不到確切動作，含 commit 訊息與搜尋樣式），一律視為正式分支")
     if any(kind == "reset" for kind, _ in findings) or RAW_RESET.search(cmd):
         reasons.append("git reset --hard 會丟棄未 commit 改動")

@@ -689,36 +689,43 @@ def text_push(text):
     return bool(m and re.search(r"\bpush\b", text[m.end():], re.IGNORECASE)) or bool(TEXT_PUSH_OTHER.search(text))
 
 
-def new_state(cmd=""):
+def new_state(cmd):
     marker = CD_UNTRACKABLE.search(cmd)
     return {"moved": False, "remote_dirty": False, "ask_pushes": set(), "cmd": cmd,
-            "cd_marker": marker.start() if marker else None}
+            "cd_marker": marker.start() if marker else None, "subst": None}
 
 
-def cd_untracked(state, path):
+def cd_path_seen_after_marker(state, path):
     if state["cd_marker"] is None:
         return False
-    pos = state["cmd"].find(path)
-    return pos < 0 or pos > state["cd_marker"]
+    return state["cmd"].rfind(path) >= state["cd_marker"]
+
+
+def subst_is_commit_lookup(subst):
+    if not subst or exe_name(subst[0]) != "git" or any(DYNAMIC.search(t) or "hard" in t.lower() for t in subst):
+        return False
+    i = 1
+    while i < len(subst) and subst[i].startswith("-"):
+        i += 2 if subst[i] == "-C" else 1
+    return i < len(subst) and subst[i] in ("merge-base", "rev-parse")
 
 
 def reset_mode_unknown(args, state):
-    if any(a in RESET_MODES for a in args):
-        return False
     before = args[:args.index("--")] if "--" in args else args
-    dynamic = [a for a in before if DYNAMIC.search(a)]
-    if dynamic == ["$"] and re.search(r"\breset\b[^;&|\n]*\$\(\s*git\b", state["cmd"]):
+    dynamic = [k for k, a in enumerate(before) if DYNAMIC.search(a)]
+    if not dynamic:
         return False
-    return bool(dynamic)
+    if before[-1] == "$" and dynamic == [len(before) - 1] and subst_is_commit_lookup(state["subst"]):
+        return False
+    return not any(a in RESET_MODES for a in before[dynamic[-1] + 1:])
 
 
 def push_word_deny(findings, why):
     findings.append(("deny", f"判不出推送目標（{why}），一律視為正式分支"))
 
 
-def analyze_git(text, cwd, findings, depth=0, override=None, state=None):
+def analyze_git(text, cwd, findings, depth, override, state):
     """findings 收集 ("force"|"deny"|"ask"|"reset"|"hard"|"del", 說明)；cwd 隨 cd 更新，追不到就變 None。"""
-    state = state if state is not None else new_state()
     if depth > 4:
         push_word_deny(findings, "包裝層數過多")
         return
@@ -735,7 +742,7 @@ def analyze_git(text, cwd, findings, depth=0, override=None, state=None):
     sticky_override = override
     prev_seg = []
     cond_cd, block = False, 0
-    for sep, raw_seg, in_paren, piped, nxt in segs:
+    for idx, (sep, raw_seg, in_paren, piped, nxt) in enumerate(segs):
         before, prev_seg = prev_seg, raw_seg
         if cond_cd and sep != "&&":
             cwd, cond_cd = None, False
@@ -749,6 +756,7 @@ def analyze_git(text, cwd, findings, depth=0, override=None, state=None):
         for tok in raw_seg:
             for m in re.finditer(r"\$\((.*)\)", tok):
                 analyze_git(m.group(1), cwd, findings, depth + 1, sticky_override, state)
+        state["subst"] = segs[idx + 1][1] if nxt == "(" and idx + 1 < len(segs) else None
         seg = strip_redirects([t for t in raw_seg if not t.startswith("<<<") and (here is None or t != here)])
         while seg and seg[0] in SHELL_KEYWORDS:
             seg = seg[1:]
@@ -785,7 +793,7 @@ def analyze_git(text, cwd, findings, depth=0, override=None, state=None):
         head = exe_name(seg[0])
         if head in CD_CMDS:
             args = [a for a in seg[1:] if a == "-" or not a.startswith("-")]
-            if not args or cd_untracked(state, args[-1]) or in_paren or piped or block or nxt == "&":
+            if not args or cd_path_seen_after_marker(state, args[-1]) or in_paren or piped or block or nxt == "&":
                 cwd = None
             else:
                 cwd = resolve_dir(cwd, args[-1])
@@ -951,7 +959,7 @@ def main():
         respond("deny", "硬擋：裸 npx 被禁止——沒裝依賴時會靜默抓 registry 新版產出假結果。改用 pnpm exec <tool> 或 ./node_modules/.bin/<tool>（先確認依賴已依 lock 檔安裝）。")
 
     findings, state = [], new_state(cmd)
-    analyze_git(cmd if PS_TOOL else re.sub(r"`([^`]*)`", r"$(\1)", cmd), cwd, findings, state=state)
+    analyze_git(cmd if PS_TOOL else re.sub(r"`([^`]*)`", r"$(\1)", cmd), cwd, findings, 0, None, state)
     if any(kind == "force" for kind, _ in findings):
         respond("deny", "硬擋：force push（--force、-f、+refspec 及其縮寫）被全域規則禁止。")
     if any(kind == "hard" for kind, _ in findings):

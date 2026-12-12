@@ -703,12 +703,15 @@ def cd_path_seen_after_marker(state, path):
 
 
 def subst_is_commit_lookup(subst):
-    if not subst or exe_name(subst[0]) != "git" or any(not re.fullmatch(r"[\w./:@^~{}+-]+", t) or "hard" in t.lower() for t in subst):
+    if not subst or subst[0].lower() not in ("git", "git.exe") or \
+            any(not re.fullmatch(r"[\w./:@^~{}+-]+", t) or "hard" in t.lower() for t in subst):
         return False
     i = 1
-    while i < len(subst) and subst[i].startswith("-"):
-        i += 2 if subst[i] == "-C" else 1
-    return i < len(subst) and subst[i] in ("merge-base", "rev-parse")
+    while i < len(subst) and subst[i] == "-C":
+        i += 2
+    if i >= len(subst) or subst[i] not in ("merge-base", "rev-parse"):
+        return False
+    return all(not t.startswith("-") or t in ("--verify", "-q", "--quiet") for t in subst[i + 1:])
 
 
 def whole_substitution(segs, idx):

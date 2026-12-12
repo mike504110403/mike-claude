@@ -598,7 +598,7 @@ def is_internal_push(name):
     return name in ("git-push", "git-send-pack", "git-http-push") or name.startswith("git-remote-")
 
 
-def handle_git(seg, cwd, repo_override, findings, state):
+def handle_git(seg, cwd, repo_override, findings, state, subst):
     i, git_cwd = 1, cwd
     while i < len(seg) and seg[i].startswith("-"):
         opt = seg[i]
@@ -635,7 +635,7 @@ def handle_git(seg, cwd, repo_override, findings, state):
             state["ask_pushes"].add((git_cwd, tuple(args), repo_override))
     elif sub == "reset" and hard_reset(args):
         findings.append(("reset", ""))
-    elif sub == "reset" and reset_mode_unknown(args, state):
+    elif sub == "reset" and reset_mode_unknown(args, subst):
         findings.append(("reset_dyn", ""))
     elif sub in ("send-pack", "http-push") or sub.startswith("remote-"):
         findings.append(("deny", "判不出推送目標（git 底層推送指令），一律視為正式分支"))
@@ -692,13 +692,14 @@ def text_push(text):
 def new_state(cmd):
     marker = CD_UNTRACKABLE.search(cmd)
     return {"moved": False, "remote_dirty": False, "ask_pushes": set(), "cmd": cmd,
-            "cd_marker": marker.start() if marker else None, "subst": None}
+            "cd_marker": marker.start() if marker else None}
 
 
 def cd_path_seen_after_marker(state, path):
     if state["cd_marker"] is None:
         return False
-    return state["cmd"].rfind(path) >= state["cd_marker"]
+    pos = state["cmd"].rfind(path)
+    return pos < 0 or pos >= state["cd_marker"]
 
 
 def subst_is_commit_lookup(subst):
@@ -710,12 +711,20 @@ def subst_is_commit_lookup(subst):
     return i < len(subst) and subst[i] in ("merge-base", "rev-parse")
 
 
-def reset_mode_unknown(args, state):
+def whole_substitution(segs, idx):
+    if idx + 1 >= len(segs) or segs[idx][4] != "(" or not re.fullmatch(r"\)[;&|]*", segs[idx + 1][4]):
+        return None
+    if idx + 2 < len(segs) and segs[idx + 2][0] == ")":
+        return None
+    return segs[idx + 1][1]
+
+
+def reset_mode_unknown(args, subst):
     before = args[:args.index("--")] if "--" in args else args
     dynamic = [k for k, a in enumerate(before) if DYNAMIC.search(a)]
     if not dynamic:
         return False
-    if before[-1] == "$" and dynamic == [len(before) - 1] and subst_is_commit_lookup(state["subst"]):
+    if before[-1] == "$" and dynamic == [len(before) - 1] and subst_is_commit_lookup(subst):
         return False
     return not any(a in RESET_MODES for a in before[dynamic[-1] + 1:])
 
@@ -756,7 +765,7 @@ def analyze_git(text, cwd, findings, depth, override, state):
         for tok in raw_seg:
             for m in re.finditer(r"\$\((.*)\)", tok):
                 analyze_git(m.group(1), cwd, findings, depth + 1, sticky_override, state)
-        state["subst"] = segs[idx + 1][1] if nxt == "(" and idx + 1 < len(segs) else None
+        subst = whole_substitution(segs, idx)
         seg = strip_redirects([t for t in raw_seg if not t.startswith("<<<") and (here is None or t != here)])
         while seg and seg[0] in SHELL_KEYWORDS:
             seg = seg[1:]
@@ -830,7 +839,7 @@ def analyze_git(text, cwd, findings, depth, override, state):
             push_word_deny(findings, "直接呼叫 git 內部推送指令")
             continue
         if head == "git":
-            handle_git(seg, cwd, repo_override, findings, state)
+            handle_git(seg, cwd, repo_override, findings, state, subst)
             continue
         if head in ("gh", "hub") and seg[1:3] == ["pr", "checkout"]:
             state["moved"] = True
@@ -856,7 +865,7 @@ def analyze_git(text, cwd, findings, depth, override, state):
             for j in range(1, len(seg)):
                 name = exe_name(seg[j])
                 if name == "git":
-                    handle_git(seg[j:], inner_cwd, repo_override, findings, state)
+                    handle_git(seg[j:], inner_cwd, repo_override, findings, state, subst)
                     break
                 if name in SHELLS:
                     payload = shell_payload(seg[j:])

@@ -485,14 +485,13 @@ assert_eq "--record 寫出以 toplevel 雜湊命名的檔" 1 "$(file_exists "$RE
 assert_eq "record.repo 是 toplevel realpath" "$(cd "$REPO" && pwd -P)" "$(json_field "$REC" 'd["repo"]')"
 assert_eq "record.base" "base" "$(json_field "$REC" 'd["base"]')"
 assert_eq "record.head 是 HEAD 的 hash" "$HEAD_HASH" "$(json_field "$REC" 'd["head"]')"
-assert_eq "record.checkout_head 是 HEAD 的 hash" "$HEAD_HASH" "$(json_field "$REC" 'd["checkout_head"]')"
 assert_eq "record.worktree 預設 False" "False" "$(json_field "$REC" 'd["worktree"]')"
 assert_eq "record.reviewers" "code-reviewer,security-reviewer" "$(json_field "$REC" '",".join(d["reviewers"])')"
 assert_eq "record.lane_floor" "/dispatch（硬排除：金流）" "$(json_field "$REC" 'd["lane_floor"]')"
 assert_eq "record.categories 是類別名清單" "金流" "$(json_field "$REC" '",".join(d["categories"])')"
 assert_eq "record.time 是 +00:00 形 ISO8601" 1 \
   "$(json_field "$REC" 'int(d["time"].endswith("+00:00") and __import__("datetime").datetime.fromisoformat(d["time"]).utcoffset().total_seconds()==0)')"
-assert_eq "record 欄位齊全" "base,categories,checkout_head,head,lane_floor,repo,reviewers,scope_check,test_weakening,time,worktree" "$(json_field "$REC" '",".join(sorted(d))')"
+assert_eq "record 欄位齊全" "base,categories,head,lane_floor,repo,reviewers,scope_check,test_weakening,time,worktree" "$(json_field "$REC" '",".join(sorted(d))')"
 
 echo "--- --record：--head、--include-worktree、覆寫 ---"
 new_repo; fresh_state; put svc/a.go 'package a'; commit_all
@@ -501,7 +500,6 @@ put svc/b.go 'package b'; commit_all
 OLD_HEAD="$(git -C "$REPO" rev-parse HEAD~1)"
 run --head HEAD~1 --record
 assert_eq "--head 指定 → record.head 為該 ref 的 hash" "$OLD_HEAD" "$(json_field "$REC" 'd["head"]')"
-assert_eq "--head 指定 → record.checkout_head 仍是目前 checkout 的 HEAD" "$(git -C "$REPO" rev-parse HEAD)" "$(json_field "$REC" 'd["checkout_head"]')"
 run --include-worktree --record
 assert_eq "--include-worktree → record.head 為 HEAD hash" "$(git -C "$REPO" rev-parse HEAD)" "$(json_field "$REC" 'd["head"]')"
 assert_eq "--include-worktree → record.worktree True" "True" "$(json_field "$REC" 'd["worktree"]')"
@@ -568,7 +566,6 @@ EMPTY_TREE="$(git -C "$REPO" hash-object -t tree /dev/null)"
 OUT="$("$DIFF_SURFACE" --repo "$REPO" --base "$EMPTY_TREE" --include-worktree --record 2>&1)"; RC=$?
 assert_eq "unborn HEAD＋空樹 base＋--include-worktree＋--record → exit 0" 0 "$RC"
 assert_eq "unborn HEAD → record.head 為 null" "None" "$(json_field "$(rec_file "$REPO")" 'd["head"]')"
-assert_eq "unborn HEAD → record.checkout_head 為 null" "None" "$(json_field "$(rec_file "$REPO")" 'd["checkout_head"]')"
 
 echo "--- --record：失敗不寫檔 ---"
 new_repo; fresh_state

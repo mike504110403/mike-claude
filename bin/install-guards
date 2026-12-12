@@ -36,7 +36,7 @@ hosts 另加 /usr/sbin/chown -h、/bin/chmod -h；不執行 repo 裡的程式。
 已接受殘留（本設計未擴大也未消除）：
   (a) Mike 貼的 /usr/bin/sudo 仍經過 Mike 的 shell：agent 可寫的 shell 啟動檔與 ~/.claude/shell-snapshots 可定義
       同名 zsh 函式劫持絕對路徑指令；
-  (b) 守衛走 PATH 找 git（bash_guard、reviewer_gate、push-plan），可寫的 PATH 目錄放假 git 可影響判定；
+  (b) 守衛走 PATH 找 git（bash_guard 與其叫起的 gate-evidence、verify-run，push-plan），可寫的 PATH 目錄放假 git 可影響判定；
   (c) 守衛讀的環境變數（HOME、GATE_EVIDENCE_DIR、DIFF_SURFACE_STATE、VERIFY_RUN_CHECKS、VERIFY_RUN_EVIDENCE）與
       evidence／state 可被偽造；REMOTE_HOSTS_FILE 由 drop-in 的 env 釘成空字串（沿用「managed env 優先於使用者層與
       專案層」的既有前提，未另行驗證）；

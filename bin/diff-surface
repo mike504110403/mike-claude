@@ -16,11 +16,11 @@
                       範圍節標題是 "## 範圍" 後接空白、全形或半形括號、或行尾；code fence 內的行不看。
                       同一行含「只讀」「唯讀」「不改」「不碰」的 inline code 不收；repo 根下的絕對路徑剝前綴後收；
                       不含 "/" 的 glob（如 *_test.go）只用於比對越界，不列入未動的範圍項。
-  --record            正常輸出後，把 repo（toplevel realpath）／base／head（被審的 hash）／checkout_head（記錄當下 HEAD 的 hash）／worktree／reviewers／
+  --record            正常輸出後，把 repo（toplevel realpath）／base／head（被審的 hash）／worktree／reviewers／
                       lane_floor／categories（類別名）／test_weakening／scope_check／time（UTC，+00:00 形）寫到
                       ${DIFF_SURFACE_STATE:-~/.claude/state/diff-surface}/<repo 的 sha1 前 12 碼>.json
                       （同 worktree 覆寫、不同 worktree 並存）；--include-worktree 時 head 記 HEAD 的 hash、
-                      worktree 為 true；unborn HEAD（空樹 base＋--include-worktree 才走得到）head 與 checkout_head 記 null。
+                      worktree 為 true；unborn HEAD（空樹 base＋--include-worktree 才走得到）head 記 null。
                       寫入是同目錄暫存檔＋os.replace，state 目錄新建時為 0700。最後印 RECORDED <路徑>
                       （搭配 --json 時印到 stderr，stdout 維持單一 JSON）。
                       紀錄的讀取與放行契約（有效期、路徑比對）見 hooks/reviewer_gate.py 檔頭。
@@ -653,7 +653,6 @@ def write_record(repo, base, head, include_worktree, result):
         "repo": repo,
         "base": base,
         "head": head_hash_or_none(repo, "HEAD" if include_worktree else head),
-        "checkout_head": head_hash_or_none(repo, "HEAD"),
         "worktree": include_worktree,
         "reviewers": result["reviewers"],
         "lane_floor": result["lane_floor"],

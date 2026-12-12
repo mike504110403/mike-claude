@@ -313,13 +313,13 @@ def main():
         null_state = os.path.join(tmp, "null-head-state")
         write_state(null_state, "a.json", head_repo, -30, checkout_head=None)
         rc, out, err = run_gate(agent("code-reviewer", f"審 {head_repo}"), null_state)
-        check(rc == 0 and out == "" and err == "", "checkout_head 為 null → 放行")
+        check(rc == 0 and out == "" and err == "", "帶 gate 不讀的多餘欄位（舊版 checkout_head 為 null）→ 放行")
 
         old_format_state = os.path.join(tmp, "old-format-state")
         write_state(old_format_state, "a.json", head_repo, 0,
                     raw=json.dumps({"repo": head_repo, "head": "x", "time": iso(-30)}))
         rc, out, err = run_gate(agent("code-reviewer", f"審 {head_repo}"), old_format_state)
-        check(rc == 0 and out == "" and err == "", "缺 checkout_head 欄的舊格式紀錄 → 放行")
+        check(rc == 0 and out == "" and err == "", "只有 repo／head／time 的最小欄位紀錄 → 放行")
 
         review_repo = git_repo(tmp, "e2e-review-head")
         subprocess.run(["git", "-C", review_repo, "branch", "other", "HEAD~1"], check=True, capture_output=True)

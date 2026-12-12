@@ -575,6 +575,15 @@ SEC_CASES = [
     ("(cd " + PROD + " && git pp origin main)", "paste", NONPROD),
     ("X=/c/Users/User/AppData/Local/Temp/claude/a/b/scratchpad/x; unset X; rm -r \"$X\"/build", "paste", NONPROD),
     ("X=/c/Users/User/AppData/Local/Temp/claude/a/b/scratchpad/x; X=; rm -r \"$X\"/build", "paste", NONPROD),
+    # code review 第五輪：標記在 cd 之後不影響 cd；reset 寫了模式不算；/feature-flow 壓 commit
+    ("cd " + NONPROD + " && git commit -m \"fix: closes #12\" && git push origin feature/x", "ask", PROD),
+    ("cd " + NONPROD + " && git commit -m \"fix: parse function null\" && git push origin feature/x", "ask", PROD),
+    ("cd " + NONPROD + " && git push origin feature/x  # publish", "ask", PROD),
+    ("git -C " + NONPROD + " reset --soft $(git -C " + NONPROD + " merge-base HEAD dev)", "allow", NONPROD),
+    ("git reset $(git merge-base HEAD dev)", "allow", NONPROD),
+    ('f=a.py; git reset -- "$f"', "allow", NONPROD),
+    ("X=HEAD; git reset $X", "paste", NONPROD),
+    ('"C:\\Program Files\\Git\\cmd\\git.exe" push origin feature/x; CMD="git push"; $CMD origin main', "paste", PROD),
     # 例外一律擋
     ("cd /tmp/a\x00b; git push origin main", "paste", NONPROD),
 ]
@@ -596,6 +605,8 @@ PS_CASES = [
     ("<# x #> git push origin main", "paste", PROD),
     ("<#\ncd " + NONPROD + "\n#>\ngit push origin main", "paste", PROD),
     ("Remove-Item D:/src/x `\n-Recurse", "paste", NONPROD),
+    ("git reset `\n--hard", "paste", NONPROD),
+    ("git push origin `\nmain", "paste", PROD),
     ("Remove-Item -Recurse /c/Users/User/AppData/Local/Temp/claude/a/b/scratchpad/x/a,D:/src/x", "paste", NONPROD),
     ("rm -r /c/Users/User/AppData/Local/Temp/claude/a/b/scratchpad/x/a,D:/src/x", "paste", NONPROD),
     ("<# x #> git push --force origin feature/x", "hard", NONPROD),
@@ -658,6 +669,8 @@ try:
 
     _, reason = run("git push origin main && git reset --hard HEAD~3 && rm -r D:/src/x", PROD)
     check("合併多類 reason", True, all(k in reason for k in ("正式分支", "reset --hard", "遞迴刪除")))
+    _, reason = run("git push origin main", PROD)
+    check("正式 push 不附兜底原因", True, "push 到正式分支" in reason and "解析不到確切動作" not in reason)
     _, reason = run("git push origin main\rX\x1b[2K", PROD)
     check("控制字元轉義", True, "\\x0d" in reason and "\\x1b" in reason and "\x1b" not in reason)
     _, reason = run("rm -r D:/src/x", NONPROD, tool="PowerShell")

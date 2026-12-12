@@ -224,7 +224,7 @@ RAW_PUSH = re.compile(GIT_HEAD + r"(?:push|send-pack|http-push)(?=$|[\s\"';&|)])
                       r"|\bgit[\"']?(?:\s*,\s*[^,\]\)\n]{1,200}?){0,8}?\s*,\s*\[?\s*[\"']?push\b", re.IGNORECASE)
 RAW_ALIAS = re.compile(r"\balias\.[\w-]+[\s=]", re.IGNORECASE)
 CD_UNTRACKABLE = re.compile(r"<<|(?:^|\s)#|<#|@[\"']|\(\s*\)|\bfunction\b", re.IGNORECASE)
-CD_UNTRACKED = False
+RESET_MODES = ("--soft", "--mixed", "--keep", "--merge")
 RAW_RESET = re.compile(GIT_HEAD + r"reset\b[^\n;&|]*?\s--h(?:a(?:r(?:d)?)?)?(?=$|[\s\"'`;&|)=])"
                        r"|[\"']git[\"']\s*,\s*[\"']reset[\"'][^\]\)]*[\"']--hard[\"']|\balias\.[\w-]+[\s=]+[\"']?[^\n]*?\breset\s+--hard",
                        re.IGNORECASE)
@@ -633,8 +633,10 @@ def handle_git(seg, cwd, repo_override, findings, state):
         findings.append(("deny", reason) if reason else ("ask", ""))
         if not reason:
             state["ask_pushes"].add((git_cwd, tuple(args), repo_override))
-    elif sub == "reset" and (hard_reset(args) or any(DYNAMIC.search(a) for a in args)):
+    elif sub == "reset" and hard_reset(args):
         findings.append(("reset", ""))
+    elif sub == "reset" and reset_mode_unknown(args, state):
+        findings.append(("reset_dyn", ""))
     elif sub in ("send-pack", "http-push") or sub.startswith("remote-"):
         findings.append(("deny", "判不出推送目標（git 底層推送指令），一律視為正式分支"))
     elif sub in GIT_EXEC_SUBS and text_push(" ".join(args)):
@@ -687,8 +689,27 @@ def text_push(text):
     return bool(m and re.search(r"\bpush\b", text[m.end():], re.IGNORECASE)) or bool(TEXT_PUSH_OTHER.search(text))
 
 
-def new_state():
-    return {"moved": False, "remote_dirty": False, "ask_pushes": set()}
+def new_state(cmd=""):
+    marker = CD_UNTRACKABLE.search(cmd)
+    return {"moved": False, "remote_dirty": False, "ask_pushes": set(), "cmd": cmd,
+            "cd_marker": marker.start() if marker else None}
+
+
+def cd_untracked(state, path):
+    if state["cd_marker"] is None:
+        return False
+    pos = state["cmd"].find(path)
+    return pos < 0 or pos > state["cd_marker"]
+
+
+def reset_mode_unknown(args, state):
+    if any(a in RESET_MODES for a in args):
+        return False
+    before = args[:args.index("--")] if "--" in args else args
+    dynamic = [a for a in before if DYNAMIC.search(a)]
+    if dynamic == ["$"] and re.search(r"\breset\b[^;&|\n]*\$\(\s*git\b", state["cmd"]):
+        return False
+    return bool(dynamic)
 
 
 def push_word_deny(findings, why):
@@ -764,7 +785,7 @@ def analyze_git(text, cwd, findings, depth=0, override=None, state=None):
         head = exe_name(seg[0])
         if head in CD_CMDS:
             args = [a for a in seg[1:] if a == "-" or not a.startswith("-")]
-            if CD_UNTRACKED or in_paren or piped or block or nxt == "&" or not args:
+            if not args or cd_untracked(state, args[-1]) or in_paren or piped or block or nxt == "&":
                 cwd = None
             else:
                 cwd = resolve_dir(cwd, args[-1])
@@ -869,11 +890,12 @@ def delete_scan_text(cmd):
 
 
 def raw_pushes(cmd):
-    return len(RAW_PUSH.findall(re.sub(r"[\"'\\`^]", "", cmd)))
+    return max(len(RAW_PUSH.findall(re.sub(r"[\"'`^]", "", text)))
+               for text in (cmd.replace("\\", ""), cmd.replace("\\", "/")))
 
 
 def main():
-    global PS_TOOL, CD_UNTRACKED
+    global PS_TOOL
     try:
         data = json.load(sys.stdin)
     except Exception:
@@ -889,7 +911,6 @@ def main():
         cmd = re.sub(r"`\r?\n", " ", cmd).replace("\\", "/")
     else:
         cmd = re.sub(r"\\\r?\n", " ", cmd)
-    CD_UNTRACKED = bool(CD_UNTRACKABLE.search(cmd))
     dtext = delete_scan_text(cmd)
 
     # 硬擋：rm 帶有遞迴＋強制旗標（-rf / -fR / -r -f / --recursive --force ...）
@@ -929,17 +950,19 @@ def main():
     if re.search(r"(^|[;&|]\s*)npx\s", cmd):
         respond("deny", "硬擋：裸 npx 被禁止——沒裝依賴時會靜默抓 registry 新版產出假結果。改用 pnpm exec <tool> 或 ./node_modules/.bin/<tool>（先確認依賴已依 lock 檔安裝）。")
 
-    findings, state = [], new_state()
+    findings, state = [], new_state(cmd)
     analyze_git(cmd if PS_TOOL else re.sub(r"`([^`]*)`", r"$(\1)", cmd), cwd, findings, state=state)
     if any(kind == "force" for kind, _ in findings):
         respond("deny", "硬擋：force push（--force、-f、+refspec 及其縮寫）被全域規則禁止。")
     if any(kind == "hard" for kind, _ in findings):
         respond("deny", "硬擋：遞迴＋強制刪除被全域規則禁止（包在 shell／編碼指令裡也一樣）。請改用精確路徑逐一刪除，或請 Mike 手動執行。")
     reasons = [msg for kind, msg in findings if kind == "deny"]
-    if raw_pushes(cmd) > len(state["ask_pushes"]) or (RAW_ALIAS.search(cmd) and text_push(cmd)):
+    if not reasons and (raw_pushes(cmd) > len(state["ask_pushes"]) or (RAW_ALIAS.search(cmd) and text_push(cmd))):
         reasons.append("判不出推送目標（指令文字含 git push 但解析不到確切動作，含 commit 訊息與搜尋樣式），一律視為正式分支")
     if any(kind == "reset" for kind, _ in findings) or RAW_RESET.search(cmd):
         reasons.append("git reset --hard 會丟棄未 commit 改動")
+    elif any(kind == "reset_dyn" for kind, _ in findings):
+        reasons.append("git reset 的引數含變數、沒寫模式，判不出是不是 --hard")
     # 遞迴刪除：目標全在 Claude 暫存區才放行（posix_rm／windows_recursive_delete／find 已判例外）
     if rm_del == "ask" or ps_del == "ask" or find_delete_outside_scratch(dtext) or RECURSIVE_API.search(dtext) \
             or any(kind == "del" for kind, _ in findings):

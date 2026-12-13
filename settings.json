@@ -176,15 +176,6 @@
             "async": true
           }
         ]
-      },
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node \"$HOME/.claude/helpers/graft-hooks-global.cjs\" prompt",
-            "timeout": 15
-          }
-        ]
       }
     ],
     "Stop": [

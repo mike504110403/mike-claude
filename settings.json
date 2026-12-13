@@ -69,7 +69,7 @@
     ],
     "defaultMode": "bypassPermissions"
   },
-  "model": "claude-fable-5-1[1m]",
+  "model": "opus[1m]",
   "hooks": {
     "PreToolUse": [
       {
@@ -80,6 +80,16 @@
             "command": "python3 ~/.claude/hooks/send_guard.py",
             "timeout": 10,
             "statusMessage": "檢查回報格式…"
+          }
+        ]
+      },
+      {
+        "matcher": "Bash|Monitor",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/Library/Developer/CommandLineTools/usr/bin/python3 -I -S -B /Users/mike/.claude/hooks/branch_policy_guard.py",
+            "timeout": 5
           }
         ]
       },
@@ -125,17 +135,6 @@
         ]
       },
       {
-        "matcher": "TaskStop",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "\"$HOME/.claude/hooks/cmux_pane_cleanup.sh\"",
-            "timeout": 20,
-            "statusMessage": "盤點/清理 cmux 殘留 pane"
-          }
-        ]
-      },
-      {
         "matcher": "Write|Edit|MultiEdit",
         "hooks": [
           {
@@ -152,6 +151,17 @@
             "type": "command",
             "command": "node \"$HOME/.claude/helpers/graft-hooks-global.cjs\" tool-savings",
             "timeout": 8
+          }
+        ]
+      },
+      {
+        "matcher": "Edit|Write|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ~/.claude/hooks/comment_check.py",
+            "timeout": 5,
+            "statusMessage": "新增註解檢查…"
           }
         ]
       }
@@ -231,6 +241,26 @@
             "timeout": 8
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$HOME/.claude/hooks/guards_alive.py\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ~/.claude/hooks/delegate_log.py",
+            "timeout": 5
+          }
+        ]
       }
     ]
   },
@@ -243,13 +273,20 @@
   "enabledPlugins": {
     "gitkraken-hooks@gitkraken": true,
     "gopls-lsp@claude-plugins-official": true,
-    "swift-lsp@claude-plugins-official": true
+    "swift-lsp@claude-plugins-official": true,
+    "paste-preview@paste-preview": true
   },
   "extraKnownMarketplaces": {
     "gitkraken": {
       "source": {
         "source": "directory",
         "path": "/Users/mike/.claude/plugins/marketplaces/gitkraken"
+      }
+    },
+    "paste-preview": {
+      "source": {
+        "source": "github",
+        "repo": "alan890104/claude-code-paste-preview"
       }
     }
   },
@@ -258,6 +295,7 @@
   "tui": "fullscreen",
   "skipDangerousModePermissionPrompt": true,
   "theme": "dark-ansi",
+  "switchModelsOnFlag": false,
   "remoteControlAtStartup": true,
   "inputNeededNotifEnabled": true,
   "agentPushNotifEnabled": true

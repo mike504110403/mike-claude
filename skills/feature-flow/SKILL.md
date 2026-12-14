@@ -59,7 +59,7 @@ git worktree add ../<repo名>-wt-<task-slug> -b wt/<需求slug>/<task-slug> feat
 
 ## 公司 repo（雙站）
 
-本節即現行公司開發流程（Mike 12-10 公告版；下文 `<功能分支>` 為 `feature/<slug>` 或 `hotfix/<slug>`）：P 是基準，功能分支從 P 開、MR 開進 P、測試時另外 `--no-ff` 合進 T；**發版由負責人統一做**——大腦不按 Merge、不開 release 分支、不打 tag、不把 P 合回 T、不刪功能分支。T／P／`forbidden_bases` 一律從 `~/.claude/hooks/branch_policy.json` 取，不憑記憶；repo 裡找不到 T 或 P → 先問 Mike，不猜。訊息格式照主管 Ray 的實際做法。違規指令會被 branch_policy_guard 擋下，reason 第二行是改法。
+本節即現行公司開發流程（Mike 12-10 公告版；下文 `<功能分支>` 為 `feature/<slug>` 或 `hotfix/<slug>`）：P 是基準，功能分支從 P 開、MR 開進 P、測試時另外 `--no-ff` 合進 T；**發版由負責人統一做**——大腦不按 Merge、不開 release 分支、不打 tag、不把 P 合回 T、不刪功能分支（彩票：開 release 分支、總發版 MR、打 tag 並推送由大腦代做，見「上正式站」）。T／P／`forbidden_bases` 一律從 `~/.claude/hooks/branch_policy.json` 取，不憑記憶；repo 裡找不到 T 或 P → 先問 Mike，不猜。訊息格式照主管 Ray 的實際做法。違規指令會被 branch_policy_guard 擋下，reason 第二行是改法。
 
 **首次套用**：主 checkout 不在 T（例：彩票原站 dev）→ 跑 /sync-dev，由它確認乾淨並切到 T；這是主 checkout 唯一一次切換。
 
@@ -79,7 +79,7 @@ git worktree add ../<repo名>-wt-<task-slug> -b wt/<需求slug>/<task-slug> feat
 2. **檢查**：每個功能分支的測試、lint、build 三項各要有證據——有 verify.json 先跑合併閘門（同階段四第 3 步），缺哪項就親跑補上（Go：`go build ./...`、`go test -v ./...`（回報附 SKIP 數，非 0 先查缺的環境變數）、`go vet ./...`，repo 有 `.golangci.*` 再加 `golangci-lint run`；前端照 /vue-dev 的 typecheck、lint、build），回報逐項列；並確認分支只有本次的 commit：`git -C <主checkout> fetch origin` → `git -C <主checkout> log --oneline <起點ref>..<功能分支>` 只列本功能的 commit（起點 ref 取看板）。
 3. **回報、等 Mike 說「推上」**：附檢查結果與各分支 commit 清單（這份回報即 /push 盤點）；沒說「推上」不推任何東西。「推上」涵蓋本批功能分支與第 8 步推 T；第 7 步重驗失敗回頭重走，要重新等「推上」。
 4. **推功能分支並開 MR**：/push「上測試站」推功能分支 → `cd <主checkout> && glab mr create --push=false --draft --reviewer Ray --source-branch <功能分支> --target-branch <P> --title="<commit 標題>" --yes`（`--push=false` 必帶、不可加 `-R`；帶值旗標一律寫 `--旗標=值`，值以 `-` 開頭的空格寫法守衛擋）→ `cd <主checkout> && glab mr view <功能分支>` 確認 `reviewers:` 有 Ray、`cd <主checkout> && glab mr view <功能分支> -F json --jq .draft` 為 `true`，才算開完；跨 repo 每張都要。MR 已存在（再推）不重開，推送會自動更新。
-5. **逐一合進 T**：`git -C <主checkout> branch --show-current` 確認是 T → /sync-dev → 本批每個功能 `git -C <主checkout> merge --no-ff -m "Merge branch '<功能分支>' into <T>：<摘要>" -m "<逐條 - <commit 標題>>" <功能分支>`（條目取 `git log --no-merges --reverse --format='- %s' <T>..<功能分支>`）。衝突就在這裡逐塊解，保留兩邊意圖，解不掉回報 Mike。
+5. **逐一合進 T**：`git -C <主checkout> branch --show-current` 確認是 T → /sync-dev → 本批每個功能 `git -C <主checkout> merge --no-ff -m "Merge branch '<功能分支>' into <T>：<摘要>" -m "<逐條 - <commit 標題>>" <功能分支>`（條目取 `git log --no-merges --reverse --format='- %s' <T>..<功能分支>`）。衝突就在這裡逐塊解，保留兩邊意圖，解不掉回報 Mike；從 P tip 切的分支在 main.go／`bruno/MANIFEST.md` 衝突（兩邊 release 解法不同）以 T 側為底，再補回本功能自己新增的行（migration 註冊照 T 上的相對順序），commit 前 `git diff --cached --stat origin/<T>` 確認只多本功能的檔。
 6. **合併結果核對**（本批全部合完後整批比一次）：`migrations.go` 沒有重複的註冊行（兩邊註冊位置不同時，合併會留下兩行）；`git -C <主checkout> diff --diff-filter=D --name-only origin/<T> HEAD` 列出的刪除逐一對本批功能自己的改動，T 專屬的設定檔被刪（P 已刪而 T 仍要用的，如 `config/config-prod.yml`）→ `git -C <主checkout> checkout origin/<T> -- <檔>` 還原後另開一顆 commit，不 amend；`.gitlab-ci.yml` 衝突取 T 版。
 7. **重驗一次**：全部合完後在主 checkout 重跑整套驗收，graft 圖重建同階段四第 5 步。失敗 → 確認 `git -C <主checkout> log origin/<T>..<T>` 只有本批的 merge → 單獨一次呼叫 `git -C <主checkout> reset --hard origin/<T>` 丟掉未推的 merge → 本批某功能造成的：該功能回分支修（新增一顆 commit）、從第 2 步重走，其餘功能照常重合；T 上別人的 commit 造成的：停下回報 Mike。
 8. **推 T 一次**：/push「上測試站」。
@@ -94,6 +94,7 @@ git worktree add ../<repo名>-wt-<task-slug> -b wt/<需求slug>/<task-slug> feat
 
 - MR 開著就好；**未完成維持 Draft**。Mike 說「標 ready」或「取消 draft」→ 大腦跑 `cd <主checkout> && glab mr update <功能分支> --ready`；說「標回 draft」→ 跑 `cd <主checkout> && glab mr update <功能分支> --draft`（Mike 也可在 GitLab 按）。跑完以 `cd <主checkout> && glab mr view <功能分支> -F json --jq .draft` 確認（`--ready` 後為 `false`、`--draft` 後為 `true`）。
 - 上線後要再改：從最新 `origin/<P>` 開一條新的功能分支，不沿用已上線的分支。
+- **彩票（負責人＝Mike）**：Mike 指示時大腦代做發版。`~/.claude/bin/release-flow lottery status` 盤點 → `git -C <主checkout> worktree add -b release/YYYY-MM-DD <路徑> origin/<P>`（同日第二批起 `release/YYYY-MM-DD.N`），在該 worktree 依序 `merge --no-ff` 已 ready 且已合過 T（`merge-base --is-ancestor origin/<功能分支> origin/<T>` exit 0）的功能分支（main.go 的 migration 註冊行衝突照 T 上的相對順序排）→ `git -C <主checkout> push origin <release 分支>:<release 分支>` → 開總發版 MR 進 P，Merge 由 Mike 按（GitLab 合併時自動刪遠端 release 分支）→ 打 annotated tag `prod-YYYY-MM-DD.N`（打在 origin/<P>；訊息首行 `M5 正式上線：<本批功能摘要，、分隔>`，同 `release-flow` 的 m5 格式），照 /push 推 tag（問卷核准）；本機已打 tag 就不再跑 `release-flow … tag` → `worktree remove`。P 與 release 不合回 T；發版後 `git log --no-merges origin/<T>..origin/<P>` 有輸出，只把該來源分支（已刪就用該 commit）照上測試站 `--no-ff` 補合 T。`release-flow` 執行要問卷核准；release 分支 `branch -d` 失敗交 Mike；MR 描述避開「migration」字樣（守衛會誤擋）。
 - Mike 通知已上線：`git -C <主checkout> fetch origin` → `git -C <主checkout> merge-base --is-ancestor <功能分支> origin/<P>` exit 0 才算落地 → 三清照階段四第 8 步（本地分支留著，負責人處理遠端）；不是 exit 0（例：負責人用 squash 合）→ 回報 Mike 確認，不卡流程。
 
 ### 禁止（公司 repo）

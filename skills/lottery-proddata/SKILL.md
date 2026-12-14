@@ -7,7 +7,7 @@ description: 彩票群的地端 prod 資料副本——查生產環境資料、l
 
 ## 鐵律
 
-**查生產資料、驗證 migration、實測資料形狀 → 一律先用地端副本,不連 RDS。** 只有「必須是此刻最新值」的查詢（對帳、事故當下狀態）才連生產,且唯讀。
+**查生產資料、驗證 migration、實測資料形狀 → 一律先用地端副本,不連 RDS。** 只有「必須是此刻最新值」的查詢（對帳、事故當下狀態）才連生產,且唯讀:DB 客戶端連非本機守衛不可核准,指令交 Mike `!`。
 
 ## 連線參數
 
@@ -17,6 +17,7 @@ description: 彩票群的地端 prod 資料副本——查生產環境資料、l
 | DB          | `lottery`(內容=m5_prod 副本)                                                                                                                                                                               |
 | 帳密        | `root` / `0000`                                                                                                                                                                                            |
 | 容器        | `lottery_mysql_dev`(docker exec 路徑:`docker exec lottery_mysql_dev mysql -uroot -p0000 --default-character-set=utf8mb4 lottery -e "..."`;中文欄位/註解必帶 `--default-character-set=utf8mb4`,否則顯示 ??) |
+| 其他副本    | 3312 `lottery_mysql_dev_base`=沒動過的 base 副本,唯讀,供彩排與比對;3311 `agentbig_test`=合成大團隊效能庫 |
 
 ## 副本血統(判斷時效用)
 
@@ -46,4 +47,7 @@ description: 彩票群的地端 prod 資料副本——查生產環境資料、l
 
 - 副本裡是真實會員資料(帳號、銀行卡、餘額)——**只留在地端,任何輸出/截圖注意遮罩**,不進 git、不上傳。
 - 起 forever 前 de-fang 必須已生效(providers status=1 =0 筆),否則會對 AG/OKAI/CR 真端點發請求。
+- **三方外溢**:`status=0` 擋不住一鍵回收(停用廠商照樣轉出)。刷副本或起棧後、觸發三方轉帳或查餘額前,確認 `providers` 的 api_endpoint 與 additional_data 內 URL 已改成 `http://127.0.0.1:1`,不含真站 host。
+- 效能結論不可從 3312 外推 prod(缺第二批索引),要在 3311 驗;查詢慢先懷疑 prepared statement 計畫翻轉,用 PREPARE/EXECUTE 重現。
+- 3310 與 dc-m5 雙棧同跑會撐爆 Docker 記憶體。
 - dump 檔用完可刪(佔 4.7GB);刷新程序以本 skill 為準。

@@ -15,13 +15,13 @@ description: 把專案 API 整理成 Bruno collection。repo 沒有 bruno/ 時�
 ## 大腦執行流程
 
 1. 偵測框架與路由註冊位置（gin/echo/express…）。**Code 是唯一真相來源**：swagger/openapi 檔只作交叉參考；被註解掉的路由不收。
-2. 按大腦規則寫自足 brief 派工人（sonnet、in-process subagent 不帶 name、背景，報告＝最終回覆），brief 必含下方規則集全文。
+2. 寫自足 brief，照 /work「派工」派工人，brief 必含下方規則集全文。
 3. 驗收（不能只信回報）：
    - 路由數對帳：大腦自己 grep 路由註冊數 vs 工人回報數，**差額必須逐條解釋**（例：註解掉的路由）
    - 跨組抽讀 .bru：method / 完整路徑（含 group 前綴）/ 認證 / body 欄位對 DTO
    - Secrets 掃描：拿 config 檔的實際憑證全文比對 collection，必須零命中
-4. 審查（/work「審查」）：code-reviewer 必跑；金流專案要求 reviewer 也做 secrets 比對。
-5. Git flow：`feature/bruno-*` 分支 → review 過 commit → 地端 `merge --no-ff` 回 dev → **停住不推**；公司 repo 改走 /feature-flow「上測試站」。
+4. 審查依 /work 分級（大改才跑 code-reviewer）；金流專案的 reviewer 另做 secrets 比對。
+5. Git flow：`feature/bruno-*` 分支，照 /feature-flow 階段四合回 dev（公司 repo 走「上測試站」）→ **停住不推**。
 
 ## 規則集（原文放進工人 brief）
 

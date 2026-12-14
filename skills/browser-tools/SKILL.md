@@ -10,13 +10,13 @@ description: 瀏覽器與桌面自動化工具選擇的唯一 source（playwrigh
 ## 選擇規則
 
 - **預設 playwright-cli**：流程已知、要寫成可重跑的 test、CI 會執行、單純跑一次表單／頁面驗證。
-- **改用 Playwright MCP**：不確定頁面結構、要來回試探元素、需要完整 accessibility tree 做 self-healing 或跨步驟 diff。探索完把步驟收斂回 playwright-cli script 或 Playwright Test，探索 session 不長期跑。
+- **改用 Playwright MCP**：不確定頁面結構、要來回試探元素、需要完整 accessibility tree 做 self-healing 或跨步驟 diff。探索完把步驟收斂回 playwright-cli script 或 Playwright Test，探索 session 不長期跑。專案停用了 Playwright MCP 就退回 `playwright-cli snapshot`。
 - 判斷不出 → 先 `playwright-cli snapshot` 看一次結構，真的需要即時推理再切 MCP。
 - **截圖一律存檔、不進大腦 context**（全域 CLAUDE.md「判斷原則」）：存檔後交 subagent 判讀。
 - **大腦不呼叫 `playwright-cli show --annotate`**——標註截圖會直接回傳呼叫者，繞過上一條。要 UI 回饋：**請 Mike 給截圖檔案路徑**。不改派 subagent 跑它（互動式，要 Mike 在瀏覽器上畫框，subagent 背景跑 Mike 不會知道）。
 - 測試帳號／登入 session：一律用獨立測試帳號的 storage state（`state-save`／`state-load`），不用 persistent profile 殘留登入態。
 - 多 agent 並行各用具名 session（`playwright-cli -s=<agent名>`），不共用預設 session。
-- **非瀏覽器原生 app、或 Playwright 流程被原生對話框（檔案選擇器、macOS 權限提示）擋住 → Computer Use（獨立 helper app，MCP `cmux-cua`）**，細則見下節；瀏覽器內的事永遠不用它。
+- **非瀏覽器原生 app、或 Playwright 流程被原生對話框（檔案選擇器、macOS 權限提示）擋住 → Computer Use**（cmux 退役後 `cmux-cua` 已未掛載：要用先問 Mike），細則見下節；瀏覽器內的事永遠不用它。
 
 ## T3 內嵌瀏覽器
 

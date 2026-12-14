@@ -17,7 +17,7 @@ description: 新專案 MVP lane：專案未上線、無真實用戶、無真實�
 
 | 規則 | MVP 期間 |
 | --- | --- |
-| 碰這些一律大改 | 只豁免 `金流`、`認證授權`、`DB migration`（無真實資料；migration 執行 hook 仍一律 deny，由 Mike `!` 執行）——直接寫，畢業總審補；`守衛`、`全域配置`、`不可逆操作` **照舊走 /work 大改** |
+| 碰這些一律大改 | 只豁免 `金流`、`認證授權`、`DB migration`（無真實資料；migration 執行 hook 仍 deny，問卷核准或 Mike `!`）——直接寫，畢業總審補；`守衛`、`全域配置`、`不可逆操作` **照舊走 /work 大改** |
 | 大改計畫卡 | 不出。需求不清才問，問完就做 |
 | /work「驗收」證據 | 改為：能 build、能跑起來＋Mike 試用一輪（前端不必 /local-stack、不記驗證債）。宣告仍帶改動面 |
 | 主 checkout 恆 dev＋worktree 拓撲（/feature-flow） | 不走——直接在 `main` 上小顆 commit |
@@ -26,7 +26,7 @@ description: 新專案 MVP lane：專案未上線、無真實用戶、無真實�
 | 既有雷 ledger、/wip 狀態卡、裁決攢批 | 不開；看到的範圍外問題丟 TODO 另開一片；裁決題即時問 |
 | ADR | 不寫；技術選型一行寫進專案 `CLAUDE.md`（畢業時補必要 ADR） |
 | 實作工人同時上限 5 | **上限 2**，大腦親寫優先；工人只寫檔不碰 git，**大腦逐一 commit**（共用 checkout，避免 index 互相污染）；兩工人改同檔則不並行 |
-| Commit／Push 紀律、/push | 自驗過就 commit 到 `main` 繼續下一片，不停下；push 不走 /push：Mike 說「推」→ build 一次 → push → `git ls-remote` 比對 hash |
+| Commit／Push 紀律、/push | 自驗過就 commit 到 `main` 繼續下一片，不停下；push 不走 /push：Mike 說「推」→ build 一次 → `git -C <絕對路徑> push <remote> <hash>:<分支>`（遠端還沒有該分支用 `<分支>:<分支>`）→ `git ls-remote` 比對 hash |
 | 回報格式 | 一段式（見下） |
 
 ## 照舊不變（紅線）
@@ -40,7 +40,7 @@ description: 新專案 MVP lane：專案未上線、無真實用戶、無真實�
 
 1. 宣告、重確認三條件 → 理解要做的切片（一句話目標）。
 2. 大腦直接寫；切片大且彼此獨立（不同檔）才派 implementer（≤2），brief 四行。
-3. 自驗：build＋跑起來看到行為，附實際輸出；有 UI 就請 Mike 試用。
+3. 自驗：build＋跑起來看到行為，附實際輸出；有 UI 就請 Mike 試用。測出的已知問題直接修、重測到沒問題，不列清單問要不要修。
 4. 小顆 commit 到 `main`，繼續下一片。
 
 ## 畢業（回到 /work）

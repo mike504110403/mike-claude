@@ -1,0 +1,90 @@
+---
+name: work
+description: 工程任務的唯一流程：小改／大改兩級分流、派工（brief 五欄）、驗收（機械證據＋大腦重跑）、審查（只有大改）、收尾。任何改 code、改設定、修 bug、做功能的工程任務都載入它；根因不明的壞行為也從這裡開始（先重現再分級）。
+---
+
+# /work — 工程任務
+
+原則：品質靠機械證據（測試、build、`verify-run`、`gate-evidence`）把關，不靠清單；能交給判斷的不寫死。Mike 只在三個時點被打斷：大改計畫卡點頭、說「推上」、不可逆動作。
+
+## 分級
+
+第一句宣告「小改／大改：一句原因；改動面：後端／前端／前後端」。
+
+- **小改**：單一意圖、做法清楚、單一 repo。直接做 → 證據 → commit → 停。**不派 reviewer。**
+- **大改**：其他全部；碰金流、認證、DB migration、守衛、全域配置、nginx 設定、不可逆操作一律大改。動工前給 Mike ≤5 行計畫卡，點頭才做：
+  ```
+  目標：
+  範圍：
+  不做什麼：
+  怎麼驗收：
+  風險：
+  ```
+  碰金額、報表、統計口徑時，計畫卡附 2–3 組數字例（輸入 → 預期輸出，手算過）。
+- **途中變大**：宣告「轉大改」，補計畫卡等點頭；大改轉小改先問 Mike。可逆的純 UI 呈現取捨大腦先決定、回報時提一句。
+- **根因不明**（壞了、錯了、變慢）：先重現、定根因、留回歸測試（先紅後綠），再依大小走小改或大改。重現不了就回報已排除什麼、下一步要什麼證據，不猜修。
+- 未上線、無真實用戶、無真實資料的專案走 /mvp。
+
+## worktree
+
+分支與 worktree 生命週期照 /feature-flow（主 checkout 不切分支、改動都在 worktree、公司 repo 流程在該檔）。
+
+## 派工（大改時由大腦判斷要不要派、派幾個）
+
+- 預設 in-process subagent：Agent 呼叫不帶 `name`、不帶 `isolation`，`description` 寫「任務-角色」；T3 下 `run_in_background: false`，多個工人在同一則訊息並行派。
+- 同時最多 5 個實作工人；派前先看該 repo 有沒有未收工的工人（同檔會互踩）。共用元件與它的全部消費者劃給同一個工人。派工前親驗 brief 引用的環境前提（DB、容器、服務位址）。
+- implementer 用 opus（agent 檔已設）；探路自己讀得到就自己讀，跨模組、要判讀或枚舉多處消費者才派 `scout`，其報告是線索，引用前驗它給的 `檔案:行號`。
+- brief 存 `~/.claude/briefs/<slug>.md`，五欄：
+  1. **目標**：要達成什麼、為什麼。
+  2. **範圍與禁止**：可動的檔、不可動的檔與行為；相關既有雷內聯寫進來（工人看不到 ledger）。
+  3. **工作環境**：worktree 絕對路徑、分支；commit 留在該分支，不 merge、不 push、不切分支、不動 worktree 外目錄。
+  4. **驗收標準與要跑的指令**：可執行指令＋預期結果；期望值大腦先實跑或手算，並授權工人實測推翻。
+  5. **回報格式**：改了什麼（commit hash、`git diff --stat`）、可原樣重跑的指令＋實際輸出、最不確定處。
+- 契約寫在派工當下；開工後的補充追加到 brief 檔尾「## 補充」節（工人 commit 前會重讀），中途 SendMessage 工人常讀不到。
+
+## 驗收
+
+- **工人回報的可重跑指令，大腦重跑一次，輸出對得上才算完成。** 另核 `git -C <worktree> rev-parse HEAD` 等於回報的 commit，`git -C <worktree> diff --stat <切自 commit>..HEAD` 沒有越出範圍。驗的是 commit 內容，不是工作區現況。
+- 證據依改動面：
+  - **後端**：測試＋build。repo 有 `~/.claude/checks/<key>/verify.json` → `~/.claude/bin/verify-run --repo <worktree> --base <切自 commit>`，貼結果表與 `RESULT` 行，`NEW_FAIL`／`MISSING_ENV`／SKIP 非零逐項判讀；沒有 → 照 `~/.claude/PROJECTS.md` 該 repo 的驗證指令。PROJECTS.md 裡「碰到 X 才加跑」的條件指令（如帶 DSN 的整合測試）不在 verify-run 內，命中就另跑。
+  - **前端**：typecheck＋lint＋build＋**Mike 地端手測**（/local-stack 起棧；API 指向地端的判準見 /vue-dev）。通知 Mike 時附測試入口與重點路徑清單，畫面問題請他給截圖檔案路徑。
+  - **前後端**：兩者都要。
+- 環境起不來 → 降一階（地端全棧 → 只起後端 → 靜讀＋跨端對照），並在 `wip.md` 記驗證債：為何降、替代證據、未驗項目。
+- **不拿正式線 API 開測**：多個專案 `.env` 預設指正式線，dev server 一律明確覆蓋成地端。
+- **Go**（沒有 verify.json 時；有則以 verify-run 為準，直接 `go test` 會讓 DSN 測試靜默 SKIP）：`go build ./...`、`go test ./...`（回報附 SKIP 數，非 0 先查缺的環境變數）、`go vet ./...`；repo 有 `.golangci.*` 加 `golangci-lint run`。修 bug 一律留回歸測試。
+- **Vue**：照 /vue-dev（不寫測試檔，typecheck＋lint＋瀏覽器實測）。
+- 驗收指令與 merge 分開下：測試印 FAILED 但 exit 0 時 `&&` 擋不住。
+
+## 審查（只有大改）
+
+- 預設 1 個 `code-reviewer`；碰金流、認證、守衛、secrets 加 `security-reviewer`；碰 schema 或 migration 加 `db-reviewer`；改到 nginx 設定，code-reviewer 的 prompt 加 server_name／upstream／TLS／proxy header／重導迴圈檢查。拿不準命中哪類可跑 `~/.claude/bin/diff-surface --repo <worktree> --base <切自 commit>` 參考。
+- 對照物是計畫卡（或 brief）＋實際 diff：prompt 附 worktree 絕對路徑、切自 commit、計畫卡或 brief 原文，並寫明「只跑要驗證的具體測試，不跑 router／DB 整合測試，不對測試庫下 SQL」。工作拆在多個 worktree 時寫明另一半在哪、哪些不要報。
+- PLAUSIBLE 處置：屬金流、認證、DB、資料遺失類 → 派工人寫失敗測試，紅了打回、綠了結案；其餘降為建議。放行不得用「不影響流程」當理由。
+- 改動面含前端：Mike 手測過才派 reviewer。
+- 打回 → 修一輪後 SendMessage 原 reviewer 複審。**修正輪最多 1 輪**；第二次仍有 BLOCKER → 停下回報 Mike，不再重跑。
+- 通過且已 commit 後記 push 閘門證據：db-reviewer 通過 → `~/.claude/bin/gate-evidence record --repo <worktree> --kind db-review --note '<結論>'`；含 nginx 檢查項的 code-reviewer 通過 → 同上 `--kind code-review`。
+
+## 精華陷阱
+
+- 先查證再斷言：鍵名、enum、路徑、行號、型別寫進 brief 或結論前先開檔讀；拿不到證據就標「假設」。
+- 改共用介面（建構子、struct、helper、判斷式）前，用 graft 或 grep 枚舉**全部**呼叫點（含測試檔與同族變體）再定範圍。
+- 指定具體值或語義（0＝未設定、null 語義、欄位形狀）前，沿資料流讀到每個消費端。
+- 驗收用的 grep、計數、`-run` 名稱、基線紅清單，先在目標基準實跑一次再寫進判準。
+- 每條斷言問一次「bug 存在時它會紅嗎」；改動前就成立、拿常數對常數、輸出重合的都是恆真。
+- 數字期望值手算，fixture 加總要自洽。
+- 本機 `grep` 是 ugrep：多檔搜尋行號會錯，行號以 `sed -n` 為準。
+- 前端工具一律專案自身執行檔（`pnpm exec`、`./node_modules/.bin/`），不用裸 `npx`；`vue-tsc` 只出 `TS5xxx`／`TS6504` 時是沒開始檢查。
+- 修正輪是新錯高發區：修完對照原始指派逐項勾，不只看被打回那條。
+- 範圍、驗收、禁止三欄互相矛盾時，派工前先消掉。
+
+## 收尾
+
+- commit 後停下；push 走 /push。
+- 動到 API 且 repo 有 `bruno/` → /bruno-sync。
+- 途中發現的既有問題不擴大範圍：只有高風險（金流、認證、資料外洩、守衛可繞過）記到 `~/.claude/ledgers/<repo>.md` 並告訴 Mike；其餘在回報提一句即可。
+- 驗收不符或 reviewer 打回 → `~/.claude/projects/-Users-mike/memory/rejection-log.md` 記一行（任務、原因、家族）；同家族重複出現，優先補機械層（hook、lint、測試）而不是加文字。
+- 中途暫停或交接 → /wip。
+
+## 回報
+
+結論一句／做了什麼／證據（指令＋輸出，引用 `檔案:行號`）／Mike 要做的事（最多一件）。裁決題附建議答案＋每個選項的後果。

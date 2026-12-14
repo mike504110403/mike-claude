@@ -13,7 +13,7 @@ tools/call 卻不受過濾：name 去掉頭尾空白與可能的 `mcp__<server>_
 
 對手模型：防手滑，以及 T3 系統指示鼓勵 agent 代答子 thread 的待答問題；不防刻意構造。
 壞 payload 一律 deny：JSON 或 UTF-8 解不了、tool_name 不是字串、受管工具的 tool_input／arguments 不是 object、
-action 不是字串、respond 的 answers 不是 object、任何未預期例外。與 reviewer_gate、remote_access_guard 相反：
+action 不是字串、respond 的 answers 不是 object、任何未預期例外。與 remote_access_guard 相反：
 本 hook 只匹配這幾個工具，誤擋的代價只是代答失敗。tool_call 的 tool_input 不是 object 或 name 不是字串時放行：
 matcher 不限 server，其他 server 的同名工具形狀不同；T3 要求 name 為字串，這種呼叫到不了 t3_pending_request。
 

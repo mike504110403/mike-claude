@@ -12,10 +12,15 @@
 
 已封存至 `skills-archive/`（不載入）：`writing-great-skills`、`code-review`、`setup-pre-commit`、`grill-with-docs`，另有 `flutter-tester`、`owasp-mobile-security-checker`、`statusline-switch`。
 
+2026-12-14 工作流 v2 封存（可 `git mv` 還原）：
+- 併入 `/work`：`direct`、`dispatch`、`diagnose`、`brief`（含三份陷阱清單，精華併進 `/work`「精華陷阱」）、`review-chain`、`verify`、`tdd`（Go 規則）；`resolving-merge-conflicts` 併進 `/feature-flow` 一行。
+- 一個月 0 次使用：`diagnosing-bugs`、`codebase-design`、`domain-modeling`、`improve-codebase-architecture`、`prototype`、`research`、`crawl4ai`、`pdf`（`bin/pdf2md` 留著）、`vue-ui-patterns`、`graft`（MCP 自帶說明）。
+- agent：影子 brief 審查、UI 審查、雜活三個 agent 封存到 `skills-archive/_agents/`；取值與判讀兩個探路 agent 合併成 `agents/scout.md`。
+
 **更新方式**：重新 clone repo 對照 diff 手動同步。
 
 ## 借鏡改造記錄
 
 - `/office-hours` 併入 grilling 三原則（一次一題、附建議答案、事實自查）。
 - `code-reviewer` agent 加入 Spec 軸 + Fowler 12 條 smell 基線。
-- 「大工程先探路」（現 /dispatch 的「先解決策與拆波」段）借鏡 wayfinder 概念；回報風格借鏡 i-have-adhd。
+- 回報風格借鏡 i-have-adhd。

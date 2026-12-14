@@ -1,6 +1,6 @@
 ---
 name: vue-dev
-description: Vue 前端專案的開發不變式（強制 script setup + TS、只用 Pinia、走既有 axios 封裝、i18n、typecheck 驗收證據）。任何 Vue 專案的工程任務，brief 紀律欄一律引用本 skill。
+description: Vue 前端專案的開發不變式（強制 script setup + TS、只用 Pinia、走既有 axios 封裝、i18n、typecheck 驗收證據）。任何 Vue 專案的工程任務，載入本 skill，brief 驗收欄引用它。
 ---
 
 # /vue-dev — Vue 專案開發不變式
@@ -16,7 +16,7 @@ description: Vue 前端專案的開發不變式（強制 script setup + TS、只
 5. **有 `locales/` / `lang/` / `languages/` 的專案，禁止硬編碼使用者可見字串**，一律走 i18n。
 6. **UI 框架用該專案既定的那一套**（Element-Plus / Vuetify / Quasar），禁止引入第二套或混用元件庫。
 7. **樣式跟隨所改檔案的既有寫法**（多數專案 SCSS；並存 Tailwind 的專案見其 CLAUDE.md），不跨檔搬風格。
-8. **loading / 錯誤處理 / 資料獲取**遵循全域 `/vue-ui-patterns`；專案級的表單／元件模式 skill（如 `/vue-form-patterns`）在該專案內自動載入，照隨。
+8. 專案級的表單／元件模式 skill（如 `/vue-form-patterns`）在該專案內自動載入，照隨。
 9. **註解政策**：新增或改動的碼預設不寫註解，完整版見 `~/.claude/agents/implementer.md`「寫法」。
 
 ## 驗收最低證據
@@ -29,7 +29,7 @@ Vue 專案不寫測試檔（Mike 裁示），防線 = typecheck ＋ 瀏覽器實
 
 ## 瀏覽器實測（行為驗證層）
 
-取代測試檔的行為驗證層，/direct 與 /dispatch 驗收都適用。**行為驗證主防線＝Mike 地端手測**（review chain 的 Mike 手測站，先於 reviewer，見 /review-chain）；/auto-e2e（Playwright 腳本實測）與 ui-reviewer 僅 on-demand：
+取代測試檔的行為驗證層，/work 小改與大改驗收都適用。**行為驗證主防線＝Mike 地端手測**（先於 reviewer，見 /work「驗收」「審查」）；/auto-e2e（Playwright 腳本實測）僅 on-demand：
 
 0. **環境前提**：需要真後端的頁面（登入、取資料、送出寫入）先用 `/local-stack` 起地端全棧；環境不可得時走該 skill 的降級階梯，並在 wip.md 記一筆驗證債。
 1. 起該專案 dev server（背景跑，用專案既有 script），**明確覆蓋 API 位址指向地端**。指向判準＝**經 proxy 的請求得到只有地端才可能的回應**（seed 帳密登入成功、地端獨有資料），頁面 200 什麼都不證明；Vite env 分層（`.env` → `.env.[mode]` → process env）全部查完才能宣告預設值。

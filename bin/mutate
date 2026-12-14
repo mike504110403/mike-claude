@@ -1,5 +1,5 @@
 #!/bin/bash
-# mutate — /verify 變異抽查的一鍵循環：備份 → 套變異 → 印 diff → 跑測試 → 還原 → 回報
+# mutate — /work 變異抽查的一鍵循環：備份 → 套變異 → 印 diff → 跑測試 → 還原 → 回報
 #
 # 用法：
 #   mutate --file <目標檔> --sed '<sed 替換式>' --test '<測試指令>' [--cwd <目錄>]

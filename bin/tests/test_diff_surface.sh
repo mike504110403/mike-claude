@@ -72,7 +72,7 @@ new_repo; put db/migrations/001_x.sql 'create table t(id int);'; commit_all; run
 assert_contains "migration 命中" "$(section 命中類別)" "migration"
 assert_contains "migration 列出檔案" "$(section 命中類別)" "db/migrations/001_x.sql"
 assert_contains "reviewer 含 db-reviewer" "$(section reviewer)" "db-reviewer"
-assert_contains "lane 下限 /dispatch" "$(section 'lane 下限')" "/dispatch（硬排除：migration）"
+assert_contains "lane 下限 大改" "$(section 'lane 下限')" "大改（硬排除：migration）"
 assert_contains "code-reviewer 一律列" "$(section reviewer)" "code-reviewer"
 new_repo; put tools/q.sql 'select 1;'; commit_all; run
 assert_contains "有 .sql 檔 → db-reviewer" "$(section reviewer)" "db-reviewer"
@@ -104,7 +104,7 @@ assert_contains "nginx → code-reviewer 加 nginx 檢查項" "$(section reviewe
 assert_eq "nginx 單獨不觸發 lane 下限" "無" "$(section 'lane 下限')"
 new_repo; put settings.json '{}'; commit_all; run
 assert_contains "settings.json → 全域配置" "$(section 命中類別)" "全域配置"
-assert_contains "全域配置 → lane 下限" "$(section 'lane 下限')" "/dispatch（硬排除：全域配置）"
+assert_contains "全域配置 → lane 下限" "$(section 'lane 下限')" "大改（硬排除：全域配置）"
 new_repo; put .github/workflows/ci.yml 'on: push'; put .env.local 'A=1'; commit_all; run
 assert_contains "workflows 命中全域配置" "$(section 命中類別)" ".github/workflows/ci.yml"
 assert_contains ".env.local 命中全域配置" "$(section 命中類別)" ".env.local"
@@ -312,7 +312,7 @@ echo "--- 非 .sql 的 migration ---"
 for f in db/migrate/001_x.rb alembic/versions/x.py; do
   hit_case "migration：$f" "$f" 'x = 1' migration
   assert_contains "db-reviewer：$f" "$(section reviewer)" "db-reviewer"
-  assert_contains "lane 下限 /dispatch：$f" "$(section 'lane 下限')" "/dispatch（硬排除：migration）"
+  assert_contains "lane 下限 大改：$f" "$(section 'lane 下限')" "大改（硬排除：migration）"
 done
 
 echo "--- 中文檔名、rename、刪除 ---"
@@ -487,7 +487,7 @@ assert_eq "record.base" "base" "$(json_field "$REC" 'd["base"]')"
 assert_eq "record.head 是 HEAD 的 hash" "$HEAD_HASH" "$(json_field "$REC" 'd["head"]')"
 assert_eq "record.worktree 預設 False" "False" "$(json_field "$REC" 'd["worktree"]')"
 assert_eq "record.reviewers" "code-reviewer,security-reviewer" "$(json_field "$REC" '",".join(d["reviewers"])')"
-assert_eq "record.lane_floor" "/dispatch（硬排除：金流）" "$(json_field "$REC" 'd["lane_floor"]')"
+assert_eq "record.lane_floor" "大改（硬排除：金流）" "$(json_field "$REC" 'd["lane_floor"]')"
 assert_eq "record.categories 是類別名清單" "金流" "$(json_field "$REC" '",".join(d["categories"])')"
 assert_eq "record.time 是 +00:00 形 ISO8601" 1 \
   "$(json_field "$REC" 'int(d["time"].endswith("+00:00") and __import__("datetime").datetime.fromisoformat(d["time"]).utcoffset().total_seconds()==0)')"
@@ -826,17 +826,7 @@ put web/a.spec.ts "const x = 1"; commit_all; run
 assert_contains "JS：獨立的 test( 仍被抓到" "$(section 測試弱化訊號)" "web/a.spec.ts:2 real"
 assert_not_contains "JS：obj.it( 不當成測試名" "$(section 測試弱化訊號)" "hidden"
 
-echo "--- 紀錄大小：最壞情況仍被 reviewer_gate 收下 ---"
-HOOK_GATE="$(cd "$(dirname "$0")/../.." && pwd)/hooks/reviewer_gate.py"
-gate_reads() { # gate_reads <紀錄檔>：reviewer_gate 的 read_record 是否收下
-  python3 -I -B -c '
-import importlib.util, sys
-spec = importlib.util.spec_from_file_location("reviewer_gate", sys.argv[1])
-module = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(module)
-module.read_record(sys.argv[2])
-print("accepted")' "$HOOK_GATE" "$1" 2>&1 | tail -n 1
-}
+echo "--- 紀錄大小：最壞情況仍在上限內 ---"
 new_repo; fresh_state
 python3 -I -B - "$REPO" <<'PY'
 import os, subprocess, sys
@@ -865,7 +855,6 @@ run --record --scope-from "$TMP/worst-brief.md"
 REC="$(rec_file "$REPO")"
 assert_eq "最壞情況 exit 0" 0 "$RC"
 assert_eq "最壞情況紀錄 ≤ 64KB" 1 "$(python3 -I -c 'import sys; print(int(len(open(sys.argv[1], encoding="utf-8").read()) <= 65536))' "$REC")"
-assert_eq "最壞情況紀錄被 reviewer_gate 收下" "accepted" "$(gate_reads "$REC")"
 assert_eq "最壞情況計數是全量（刪除的測試 90 個）" 90 "$(json_field "$REC" 'd["test_weakening"]["deleted_tests"]["count"]')"
 assert_eq "最壞情況字串欄位被截斷（≤120 字）" 1 "$(json_field "$REC" 'int(all(len(i["name"]) <= 120 and len(i["file"]) <= 120 for i in d["test_weakening"]["deleted_tests"]["items"]))')"
 assert_eq "scope_check.patterns 也有上限" 20 "$(json_field "$REC" 'len(d["scope_check"]["patterns"]["items"])')"

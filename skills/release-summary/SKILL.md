@@ -24,7 +24,7 @@ description: 整理「待上線／待更新清單」的固定輸出格式（更�
 
 在要部署的 tag 上驗，不在 online 或功能分支上驗：
 
-1. **build／test**：每個要更新的 repo 開 detached worktree（`git -C <主checkout> worktree add --detach ../<repo>-rel-<日期> <tag>`），照 CLAUDE.md「改動面 × 驗證義務」跑：Go 走 `~/.claude/bin/verify-run --repo <worktree> --key <repo>`，只看 NEW；Vue 跑 typecheck 與 build，對照既有錯誤數。不帶 DSN 會 SKIP 的真 MySQL 測試另外帶 DSN 跑一次。做完移除 worktree。
+1. **build／test**：每個要更新的 repo 開 detached worktree（`git -C <主checkout> worktree add --detach ../<repo>-rel-<日期> <tag>`），照 /work「驗收」的改動面證據跑：Go 走 `~/.claude/bin/verify-run --repo <worktree> --key <repo>`，只看 NEW；Vue 跑 typecheck 與 build，對照既有錯誤數。不帶 DSN 會 SKIP 的真 MySQL 測試另外帶 DSN 跑一次。做完移除 worktree。
 2. **migration 彩排**（有新 migration 或手動 DDL 才做）：
    - 資料來源用地端未動過的 prod 副本 3312（`lottery_mysql_dev_base`，見 /lottery-proddata），不連 RDS、不用已被地端測試改過的 3310。
    - 起與 prod 同版本的 MySQL 臨時容器（目前 8.4.8、sql_mode `NO_ENGINE_SUBSTITUTION`）匯入，大表只帶 schema。

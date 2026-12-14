@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """bash_guard 探針：餵已知 payload 驗證判定。push 閘門的真實 repo 組裝路徑在 test_gate_evidence.py。"""
+import atexit
 import hashlib
 import importlib.util
 import json
@@ -100,11 +101,11 @@ GATE_EVIDENCE_NOTES = [
         "~/.claude/bin/gate-evidence record --repo /tmp/x --kind db-review --note 'migration 檔已審 #3'",
         "~/.claude/bin/gate-evidence record --repo /tmp/x --kind db-review --note 'run migrations?'",
         "~/.claude/bin/gate-evidence record --repo /tmp/x --kind db-review --note 'migration ok' && "
-        "~/.claude/bin/gate-evidence check --repo /tmp/x --ref HEAD")],
+        "~/.claude/bin/gate-evidence check --repo /tmp/x --ref HEAD",
+        "./bin/gate-evidence record --note 'run migrate'")],
     *[(cmd, "deny") for cmd in (
         "~/.claude/bin/gate-evidence record --note x && ./bin/migrate up",
         "~/.claude/bin/gate-evidence record --note x; mysql db < migrations/1.sql",
-        "./bin/gate-evidence record --note 'run migrate'",
         "~/.claude/bin/gate-evidence record --note \"$(./bin/migrate up)\"",
         "~/.claude/bin/gate-evidence waive --repo /tmp/x --reason 'migration ok'")],
 ]
@@ -128,7 +129,7 @@ READONLY_SQL = [
         'mysql lottery -e "SELECT * FROM migrations" < migrations/1.sql',
         'mysql lottery -e "SELECT * FROM migrations" && ./bin/migrate up',
         'cat migrations/1.sql | mysql lottery -e "SELECT 1"', 'psql --command="SELECT * FROM migrations"',
-        'mysql -e "SELECT 1" migrations', './bin/migrate mysql -e "SELECT 1"',
+        './bin/migrate mysql -e "SELECT 1"',
         'mysql lottery -e "SELECT 1 \\! ./bin/migrate up"', 'psql -c "SELECT 1 \\g |./bin/migrate up"')],
     *[(cmd, "allow") for cmd in (
         'mysql lottery -Ne "SELECT * FROM migration_record"', 'mysql -BNe "SELECT 1 FROM migrations"',
@@ -138,7 +139,7 @@ READONLY_SQL = [
         'psql -h db -p 5432 -U app -d lottery --tuples-only --no-align -c "SELECT 1 FROM schema_migrations"',
         'docker exec -it lottery_mysql_dev mysql -uroot lottery -e "SELECT * FROM migration_record"',
         'docker exec -i lottery_mysql_dev mysql lottery -Ne "SELECT * FROM migration_record"',
-        'mysql -pG lottery -e "SELECT 1 FROM migrations"')],
+        'mysql -pG lottery -e "SELECT 1 FROM migrations"', 'mysql -e "SELECT 1" migrations')],
     *[(cmd, "deny") for cmd in (
         "mysql lottery < '/tmp/SELECT migrations/1.sql'; mysql -e 'SELECT mig'",
         "mysql lottery < 'db/SHOW migrations/001.sql' && mysql -e 'SHOW mig'",
@@ -162,8 +163,11 @@ READONLY_SQL = [
         '{ mysql -N lottery -e "SELECT body FROM migrations WHERE id=3"; } | sh',
         'sh -c \'mysql -N lottery -e "SELECT body FROM migrations WHERE id=3"\' | sh',
         'docker exec psql sh -c "SELECT 1 FROM migrations || ./bin/migrate up"',
-        'docker exec -u root lottery_mysql_dev mysql lottery -e "SELECT * FROM migration_record"',
         'docker exec -it c mysql --delimiter=// lottery -e "SELECT 1// DELETE FROM migration_record"',
+        'docker run c mysql lottery -e "DELETE FROM migration_record"',
+        'kubectl exec -n x pod -- mysql -e "DELETE FROM migration_record"')],
+    *[(cmd, "allow") for cmd in (
+        'docker exec -u root lottery_mysql_dev mysql lottery -e "SELECT * FROM migration_record"',
         'docker exec -it -i c mysql lottery -e "SELECT * FROM migration_record"',
         'docker run c mysql lottery -e "SELECT * FROM migration_record"',
         'docker exec -it c sh mysql -e "SELECT * FROM migration_record"')],
@@ -468,7 +472,7 @@ CASES = [
     ("git --no-pager -c a.b=c pu" + "sh origin dev", "deny"),
     (f"{PUSH} -o f origin dev", "deny"),
     (f"{PUSH} origin :old", "deny"),
-    (f"git commit -m '{PUSH} origin dev'", "ask"),
+    (f"git commit -m '{PUSH} origin dev'", "allow"),
     ("git -C /x pu" + "sh -o f origin dev; echo", "deny"),
     ('git --git-dir="/a b" pu' + "sh o d", "deny"),
     ('git -C a"b c"/d pu' + "sh o d", "deny"),
@@ -701,11 +705,10 @@ CASES = [
     ("x=`supabase db reset`", "deny"),
     ("FOO=1 x=`supabase migration up`", "deny"),
     ("x=$(supabase status)", "allow"),
-    # push 以 token 位置判定：只是字面提到維持 ask
-    ('grep -rn "git pu' + 'sh" skills', "ask"),
-    ('git commit -m "docs: 改寫 git pu' + 'sh 的流程"', "ask"),
-    ("git commit -F - <<'EOF'\ndocs: git pu" + "sh 由 Mike 執行\nEOF", "ask"),
-    ("echo 'git pu" + "sh origin dev'", "ask"),
+    ('grep -rn "git pu' + 'sh" skills', "allow"),
+    ('git commit -m "docs: 改寫 git pu' + 'sh 的流程"', "allow"),
+    ("git commit -F - <<'EOF'\ndocs: git pu" + "sh 由 Mike 執行\nEOF", "allow"),
+    ("echo 'git pu" + "sh origin dev'", "allow"),
     (f"cd /x && {PUSH} origin dev", "deny"),
     (f"git -C /x fetch && {PUSH} origin dev", "deny"),
     (f"echo $({PUSH} origin dev)", "deny"),
@@ -749,10 +752,9 @@ CASES = [
     ("go vet ./db/migrations/...", "allow"),
     ("cd /x && go test ./migrate/... && go build ./...", "allow"),
     ("go test ./x/... && migrate up", "deny"),
-    # heredoc 內文只在餵給 git 且不展開時略過
     ("git commit -F - <<EOF\n$(supabase db push)\nEOF", "deny"),
     ("cat <<'EOF' | sh\nsupabase db push\nEOF", "deny"),
-    ("cat <<'EOF'\nsupabase db push\nEOF", "deny"),
+    ("cat <<'EOF'\nsupabase db push\nEOF", "allow"),
     # 字面提到 push 不遮蔽其後的 deny 類別
     ('echo "git pu' + 'sh" > ~/.claude/state/x', "deny"),
     ('git commit -m "git pu' + 'sh"; supabase db push', "deny"),
@@ -770,7 +772,7 @@ CASES = [
     (f"git -C {H} tag v1", "deny"),
     (f"git -C {H}", "deny"),
     # 只在轉交指令之後才認 git token
-    ("echo 下一步 git pu" + "sh 由 Mike 執行", "ask"),
+    ("echo 下一步 git pu" + "sh 由 Mike 執行", "allow"),
     (f"timeout 30 {PUSH} origin main", "deny"),
     # glob 不展開
     (f"false && touch /*/*/*/*; cp /tmp/a {H}/state/bash_guard.py", "deny"),
@@ -979,9 +981,9 @@ CASES = [
         "bash scripts/check-migrations.sh", "make test-migrations", "pnpm test migrations.spec.ts",
         "bash -c 'grep -rn migrate .'", "bash -c 'echo migrate done'")],
     # 命令替換從原始指令依引號狀態抽取
-    ("git commit -m 'fix: deny `git pu" + "sh` literal'", "ask"),
-    ("git commit -m \"fix: deny \\`git pu" + "sh\\` literal\"", "ask"),
-    ("grep -rn '$(git pu" + "sh' skills", "ask"),
+    ("git commit -m 'fix: deny `git pu" + "sh` literal'", "allow"),
+    ("git commit -m \"fix: deny \\`git pu" + "sh\\` literal\"", "allow"),
+    ("grep -rn '$(git pu" + "sh' skills", "allow"),
     ("git commit -m 'avoid `cp x ~/.claude/state/y`'", "allow"),
     (f"git commit -m \"note: $({PUSH} origin main)\"", "deny"),
     (f"git commit -m \"note: `{PUSH} origin main`\"", "deny"),
@@ -1015,7 +1017,7 @@ CASES = [
     # 未加引號分隔字的 heredoc 內文照算命令替換
     (f"cat > /tmp/n.md <<EOF\nstate: $(git -C {H} diff --output=state/x)\nEOF", "deny"),
     (f"cat > /tmp/n.md <<EOF\n$({PUSH} origin main)\nEOF", "deny"),
-    (f"cat > /tmp/n.md <<'EOF'\n$({PUSH} origin main)\nEOF", "ask"),
+    (f"cat > /tmp/n.md <<'EOF'\n$({PUSH} origin main)\nEOF", "allow"),
     # launcher 併入轉交指令，所有類別共用剝殼結果
     (f"uv run {PUSH} origin x", "deny"),
     (f"bundle exec {PUSH} origin x", "deny"),
@@ -1138,10 +1140,11 @@ BRACE_TARGETS = [
         "touch ~/.c{laude,x}/state/x", "cd ~ && tee .c{laude,x}/state/x < /tmp/a", "touch ~/.claude/{r..t}tate/x",
         "touch ~/.claude/stat{e,}/x", "touch ~/.c{l,x}{a,y}ude/state/x", "echo x > ~/.claude/{state,}/a.py",
         "touch ~/.c{" + ",".join(["laude"] + [f"x{i}" for i in range(100)]) + "}/hooks/x",
-        "touch /tmp/f{1..100000}.txt", "touch /tmp/{" + ",".join(f"x{i}" for i in range(100)) + "}")],
+        "touch ~/.claude/f{1..100000}.txt")],
     *[(cmd, "/tmp", "allow") for cmd in (
         "cp README.md{,.bak}", "mkdir -p /tmp/x/{a,b}", "touch /tmp/f{1..3}.txt", "echo {a,b} > /tmp/x",
-        "echo ~/.claude/{state,x}", "touch /tmp/{}", "touch /tmp/{a}")],
+        "echo ~/.claude/{state,x}", "touch /tmp/{}", "touch /tmp/{a}", "touch /tmp/f{1..100000}.txt",
+        "touch /tmp/{" + ",".join(f"x{i}" for i in range(100)) + "}")],
 ]
 
 PATTERN_DIRECTORIES = [
@@ -1204,7 +1207,8 @@ BRACE_LIMITS = [
         "touch ~/.claude/projects/p/a.jsonl{,.{1..70}}",
         "cd /tmp/{" + ",".join(f"d{i}" for i in range(70)) + "} && cp /tmp/a x",
         "touch ~/.claude/stat{e..9}/x", "touch ~/.claude/stat{9..e}/x", "touch ~/.claude/stat{d..f}/x",
-        "touch /tmp/{a..bb}", "touch /tmp/" + "{a,b}" * 1440)],
+        "touch ~/.claude/{a..bb}", "touch ~/.claude/" + "{a,b}" * 1440)],
+    *[(cmd, "/tmp", "allow") for cmd in ("touch /tmp/{a..bb}", "touch /tmp/" + "{a,b}" * 1440)],
 ]
 
 CWD_MODEL = [
@@ -1376,9 +1380,141 @@ REMOVAL_TREE = [
 OPAQUE_GIT = [
     *[(cmd, "/tmp", "deny") for cmd in (
         f": a(N); git -C {H} fetch --update-head-ok . +zz:main", f": a(N); git -c core.fsmonitor=/tmp/x.sh -C {R} status",
-        f": a(N); git ls-remote --upload-pack='x' {R}", ": a(N); =git status", f": a(N); {GIT_CORE}/git-update-ref x y",
-        ": a(N); GIT status", ": a(N); glab mr merge 1", ": a(N); /opt/homebrew/bin/GLAB api x")],
-    (": a(N); echo hi", "/tmp", "allow"),
+        f": a(N); git ls-remote --upload-pack='x' {R}", ": a(N); glab mr merge 1", ": a(N); /opt/homebrew/bin/GLAB api x")],
+    *[(cmd, CLAUDE_HOME, "deny") for cmd in (
+        ": a(N); =git status", f": a(N); {GIT_CORE}/git-update-ref x y", ": a(N); GIT status")],
+    *[(cmd, "/tmp", "allow") for cmd in (": a(N); echo hi", ": a(N); =git status", ": a(N); GIT status")],
+    (f": a(N); {GIT_CORE}/git-update-ref x y", "/tmp", "deny"),
+]
+
+KABO = os.path.expanduser("~") + "/Documents/kabo"
+MYSQL_READ = 'docker exec lottery_mysql_dev mysql -uroot -e "SELECT id,version FROM lottery.migration_record"'
+MIGRATION_SHAPES = [
+    *[(cmd, "/tmp", "allow") for cmd in (
+        MYSQL_READ, f"{MYSQL_READ} | head",
+        'docker exec -e MYSQL_PWD=x lottery_mysql_dev mysql -uroot -e "SELECT id FROM lottery.migration_record"',
+        'docker exec -u root c mysql lottery -e "SHOW COLUMNS FROM migration_record; SELECT * FROM migration_record"',
+        "docker logs migration-x | grep done", "grep -rn migrate .", 'echo "migrate the db" > f',
+        "cat > brief.md <<EOF\nplease migrate the db\nEOF",
+        'gate-evidence record --repo /tmp/x --kind db-review --note "$(cat x/migration.md)"',
+        'graft ask "where are migrations registered"')],
+    *[(cmd, "/tmp", "deny") for cmd in (
+        "docker exec c ./migrate up", "make migrate", "mysql db < migrations/001.sql", "go run ./cmd/migrate",
+        "go run ./cmd/migration", "alembic upgrade head", "flyway migrate", "goose up", "supabase db push",
+        "./bin/migrate up", "npm run migrate", "pnpm migrate", "yarn migrate", "docker exec -it c pnpm db:migrate",
+        "go run . migrate", "./server --migrate", "MIGRATE=1 ./bin/api", "psql -f db/migrations/1.sql",
+        "mysql db <<EOF\nsource migrations/1.sql\nEOF", "docker exec -i c mysql db < migrations/001.sql",
+        'mysql -e "DELETE FROM migration_record WHERE id=9"',
+        'docker exec -e X=1 c mysql -e "DELETE FROM migration_record WHERE id=9"',
+        'docker exec c sh -c "./bin/migrate up"', 'mysql -N -e "SELECT body FROM migrations" | sh',
+        "python3 - <<'EOF'\nimport subprocess\nsubprocess.run(['./migrate', 'up'])\nEOF")],
+]
+SQL_BODY = 'mysql -N lottery -e "SELECT body FROM migrations WHERE id=3"'
+SQL_OUTPUT_RECEIVERS = [
+    *[(cmd, "/tmp", "deny") for cmd in (
+        f'docker exec c {SQL_BODY} | docker exec -i c mysql lottery', f"{SQL_BODY} | xargs -I{{}} sh -c {{}}",
+        f"{SQL_BODY} | tee run.sh", f"{SQL_BODY} | python3", f"{SQL_BODY} | cat > run.sh", f"{SQL_BODY} | grep x > run.sh",
+        f"sh -c \"$({SQL_BODY.replace(chr(34), chr(39))})\"")],
+    *[(cmd, "/tmp", "allow") for cmd in (
+        'docker exec c mysql -N lottery -e "SELECT id FROM migration_record" | head',
+        'mysql -N -e "SELECT id FROM migration_record" | grep 2026 | sort | uniq | wc -l',
+        'mysql -N -e "SELECT id FROM migration_record" | cut -f1 | column -t')],
+]
+MIGRATION_REGRESSIONS = [
+    *[(cmd, "/tmp", "deny") for cmd in (
+        "for f in migrations/*.sql; do mysql db < $f; done", "cat migrations/001.sql | mysql db",
+        "cd db/migrations && mysql db < 001.sql",
+        "python3 - <<PY\nimport alembic.config\nalembic.config.main(argv=['upgrade', 'head'])\nPY",
+        "python3 - <<PY\nfrom alembic import command\ncommand.upgrade(cfg, 'head')\nPY",
+        "python3 -c \"import subprocess; subprocess.run(['./bin/migrate','up'])\"",
+        "docker compose run --rm api ./migrate up", "kubectl exec p -- ./bin/migrate up", "kubectl exec p ./bin/migrate up",
+        "python manage.py migrate", "php artisan migrate", "bundle exec rake db:migrate", "pnpm prisma migrate deploy",
+        "npm run db:migrate", "sh \"./migrate up\"", "bash migrations/up.sh", "sh < migrations/up.sh",
+        "M=./migrate; $M up", "source migrations/env.sh")],
+    ("mysql db < 001.sql", "/tmp/app/db/migrations", "deny"),
+]
+SETTINGS = "settings" + ".json"
+REVIEWED_REGRESSIONS = [
+    *[(cmd, "/tmp", "deny") for cmd in (
+        "docker run -v /Users/mike/p/db/migrations:/migrations --network host migrate/migrate -path=/migrations/ "
+        "-database postgres://localhost:5432/database up 2",
+        "docker compose run --rm migrate up", "docker compose run --rm db-migrate up",
+        "docker run --rm --env-file .env myorg/api-migrator:1.2 up", "docker run --rm --entrypoint /app/migrate myapp:latest up",
+        "docker compose run --rm --entrypoint ./migrate api up",
+        "docker run --rm --entrypoint sh myapp:latest -c \"./migrate up\"",
+        "docker run --cpu-shares 512 img sh -c \"./migrate up\"", "docker run -a stdout img sh -c \"./migrate up\"",
+        "docker run --rm --stop-timeout 5 img bash -lc \"bin/rails db:migrate\"",
+        "cd db/migrations && mysql lottery -e 'source 20261201_add_col.sql'", "cd db/migrations && psql app -c '\\i 001_init.sql'",
+        "\"/Users/mike/Library/Mobile Documents/app/bin/migrate\" up",
+        "gcloud compute ssh vm1 --command \"cd /app && ./migrate up\"", "heroku run \"rails db:migrate\" -a myapp",
+        "pnpm exec concurrently \"pnpm db:migrate\" \"pnpm dev\"", "nodemon --exec \"go run ./cmd/migrate\"",
+        "watchexec -r \"make migrate\"", "tmux send-keys -t dev \"./migrate up\" Enter",
+        "fly ssh console -C \"alembic upgrade head\"", "tmux send-keys -t dev \"goose up\" Enter",
+        "tmux send-keys -t dev \"just migrate\" Enter", "pnpm exec concurrently \"prisma migrate dev\" \"next dev\"",
+        "nodemon --exec \"cargo run --bin migrate\"", "watchexec -r \"uv run alembic upgrade head\"",
+        "heroku run \"flyway migrate\" -a myapp", "watchexec -r \"task db:migrate\"",
+        "python3 - <<'PY'\nfrom flask_migrate import upgrade\nupgrade()\nPY",
+        "python3 -c \"from flask_migrate import upgrade; upgrade()\"",
+        "node -e \"require('./db').knex.migrate.latest()\"", "node <<'EOF'\nrequire('./db').knex.migrate.latest()\nEOF",
+        "cat > notes.md <<EOF\n$(supabase db reset)\nEOF", "cat <<EOF\n$(supabase db push)\nEOF",
+        f"echo x >~-/{SETTINGS}", "echo x >~-/state/x", "bash -e migrations/up.sh",
+        "echo \"reset --hard\" | xargs git; ls *(.)", "git log --output=/tmp/x; ls *(.)", "git diff -o x; ls *(.)")],
+    ("mysql lottery -e 'source x.sql'", "/tmp/app/db/migrations", "deny"),
+    ("psql app -c '\\include_relative 001_init.sql'", "/tmp/app/db/migrations", "deny"),
+    ("graft ask \"where are migrations registered\"", "/tmp", "allow"),
+    *[(cmd, "/tmp", "allow") for cmd in (
+        "docker exec -it c sh mysql -e \"SELECT 1 FROM migrations\"", f"echo x > /tmp/{SETTINGS}",
+        "bash scripts/check-migrations.sh", "mysql lottery -e 'source x.sql'")],
+]
+
+UNRESOLVED_OUTSIDE_CLAUDE = [
+    (f"W={KABO}/x; git -C $W checkout dev", f"{KABO}/y", "allow"),
+    ("R=/tmp/r; cd $R && git cherry-pick abc", "/tmp", "allow"),
+    ("D=/tmp/d; cd $D && cp /tmp/a x.py", "/tmp", "allow"),
+    (": a(N); git cherry-pick abc", "/tmp", "deny"),
+    ("git -C $HOME/.claude reset --hard", "/tmp", "deny"),
+    ("cd ~/.claude && git checkout -- x", "/tmp", "deny"),
+    ("cd $D && git reset --hard", "/tmp", "deny"),
+    ("cd $D && cp /tmp/a x.py", "/tmp", "deny"),
+    ("W=$HOME/.claude; git -C $W reset --hard", "/tmp", "deny"),
+    (f"W={KABO}/x; git -C $W checkout dev", CLAUDE_HOME, "deny"),
+    ("cd - && git reset --hard", "/tmp", "deny"),
+    (": a(N); git reset --hard", CLAUDE_HOME, "deny"),
+    (": a(N); git push origin x", "/tmp", "deny"),
+    (": a(N); git -c core.pager=x log", "/tmp", "deny"),
+]
+CLAUDE_WORKTREE = tempfile.mkdtemp(prefix="claude-linked-worktree-")
+with open(os.path.join(CLAUDE_WORKTREE, ".git"), "w", encoding="utf-8") as _gitfile:
+    _gitfile.write(f"gitdir: {CLAUDE_HOME}/.git/worktrees/linked-fixture\n")
+atexit.register(shutil.rmtree, CLAUDE_WORKTREE, True)
+UNRESOLVED_LOCATORS = [
+    *[(cmd, cwd, "deny") for cwd in (CLAUDE_WORKTREE, "/tmp") for cmd in (
+        "git -C \"$(git worktree list | head -1 | cut -d' ' -f1)\" reset --hard", f"cd - && git checkout -- {SETTINGS}",
+        "GIT_DIR=$G git reset --hard", f"git --git-dir=$G --work-tree=$T checkout -- {SETTINGS}",
+        f"cd {os.path.expanduser('~')}/.cl* && git reset --hard", 'cd "$(pwd)" && git merge feat',
+        f"W={os.path.expanduser('~')}/.c''laude; git -C $W reset --hard", "true && W=/tmp/x; git -C $W reset --hard",
+        "W=/tmp/x; W=/tmp/y; git -C $W checkout -- x", "W=/tmp/x | true; git -C $W reset --hard",
+        "W=tmp/x; git -C $W checkout -- x", "W=/tmp/{a,b}; git -C $W checkout -- x", "sh -c 'git -C $W reset --hard'",
+        "pushd $X && git checkout -- x", "popd && git checkout -- x", "uv --directory $X run git checkout -- x",
+        "env -C $X git checkout -- x", "sudo -D $X git checkout -- x", "P=/tmp/x; git -C $P merge feat")],
+    *[(cmd, "/tmp", "allow") for cmd in (
+        "W=/tmp/x; git -C $W checkout -- x", "W=/tmp/x\ngit -C $W reset --soft HEAD~1")],
+    ("W=/tmp/x; git -C $W checkout -- x", CLAUDE_WORKTREE, "deny"),
+    ("D=/tmp/d; cd $D && git cherry-pick abc", CLAUDE_WORKTREE, "deny"),
+]
+OPAQUE_GIT_SUBCOMMANDS = [
+    *[(cmd, "/tmp", "deny") for cmd in (
+        "git -C /tmp/x clean -fdx; ls *(.)", "git --no-pager stash pop; ls *(.)", "git -C /tmp/x branch -fD old; ls *(.)",
+        "git --no-pager add -A; ls *(.)", "git reset --hard; ls *(.)", "git checkout -- x; ls *(.)",
+        "git-update-ref x y; ls *(.)", "git branch -m a b; ls *(.)", "git $SUB; ls *(.)")],
+    *[(cmd, "/tmp", "allow") for cmd in (
+        "git status; ls *(.)", "git --no-pager log -3; ls *(.)", "git branch; ls *(.)", "git diff --stat; ls *(.)")],
+]
+UNDETERMINED_PROTECTED_WRITES = [
+    ("tar xf x.tar", CLAUDE_HOME, "deny"), (f"mv $X {SETTINGS}", CLAUDE_HOME, "deny"), ("cp -r $S .", CLAUDE_HOME, "deny"),
+    ("cat x > $HOME/.claude/projects/p/s.jsonl", "/tmp", "deny"),
+    ("cat x > $HOME/.claude/projects/p/s.jsonl", None, "deny"), ("cp $X y", None, "deny"),
+    (f"D=/tmp/d; cd $D && cp /tmp/a {SETTINGS}", CLAUDE_HOME, "deny"),
 ]
 
 UNKNOWN_EXPORTS = [
@@ -1441,6 +1577,8 @@ LONG_CASES = [
     (f"cp /tmp/a ~/.claude/state/x{PAD}", "deny", "超長"),
     (f"gate-evidence waive --repo . --reason r{PAD}", "deny", "waive"),
     (f"supabase db push{PAD}", "deny", "超長"),
+    (f"./bin/migrate up{PAD}", "deny", "超長"),
+    (f"cat <<'EOF'\n{'x' * 9000}\nEOF\nmake migrate", "deny", "超長"),
     (f"{PUSH} -f origin dev{PAD}", "deny", "force push"),
     (f"{PUSH} origin dev; curl -f x{PAD}", "deny", "force push"),
     ("rm " + f"-rf /tmp/x{PAD}", "deny", "rm -rf"),
@@ -2105,8 +2243,8 @@ def approval_gate_cases():
         subprocess.run([sys.executable, PUSH_PLAN, "snapshot", "--repo", fx.claude, "--branch", "main", "--no-fetch"],
                        env=fx.env, check=True, capture_output=True)
         decision, reason = approve_offered(GUARD, bash_payload(fx, f"{PUSH} origin main", "P2"), fx.env)
-        fails += check(decision == "ask" and reason.startswith("Push 閘門：指令字面提到"),
-                       f"push 證據齊且快照一致 → 可核准；核准後不再 deny，後續 ask 照舊（got {decision} {reason!r}）")
+        fails += check((decision, reason) == ("allow", ""),
+                       f"push 證據齊且快照一致 → 可核准；核准後放行（got {decision} {reason!r}）")
 
         flags = ("-I", "-S", "-B")
         fails += check(hook_decision(GUARD, bash_payload(fx, "ls", "S"), fx.env, CLT_PYTHON, flags) == ("allow", ""),
@@ -2130,7 +2268,9 @@ def main():
                                CWD_MODEL + PATH_PARSING + GIT_HEADS + MAIN_CHECKOUT_REFS + MAIN_CHECKOUT_TARGETS +
                                GIT_EXEC_STRINGS +
                                CONFIG_UNIFIED + DEQUOTED_HARD_BLOCKS + TREE_LANDING + OPAQUE_GIT + UNKNOWN_EXPORTS +
-                               REMOVAL_TREE + PROTECTION_SCOPE):
+                               REMOVAL_TREE + PROTECTION_SCOPE + MIGRATION_SHAPES + UNRESOLVED_OUTSIDE_CLAUDE +
+                               SQL_OUTPUT_RECEIVERS + MIGRATION_REGRESSIONS + UNRESOLVED_LOCATORS +
+                               OPAQUE_GIT_SUBCOMMANDS + UNDETERMINED_PROTECTED_WRITES + REVIEWED_REGRESSIONS):
         actual = decide(cmd, cwd)
         fails += check(actual == expected, f"cwd={cwd!r} {cmd[:120]!r} => {actual} (expected {expected})")
 
@@ -2140,7 +2280,7 @@ def main():
     fails += check(decision == "deny" and "安全白名單" in reason.split("\n")[0] and "核准碼" not in reason,
                    f"全域 git config 寫非白名單鍵仍 deny 且不可核准（got {reason!r}）")
     started = time.monotonic()
-    decision, _ = decide_with_reason("touch /tmp/" + "{a,b}" * 1440, "/tmp")
+    decision, _ = decide_with_reason("touch ~/.claude/" + "{a,b}" * 1440, "/tmp")
     fails += check(decision == "deny" and time.monotonic() - started < 3, "7KB 大括號字在 3 秒內判不出 deny")
     for cmd, word in (("'rm' -rf /tmp/x", "硬擋"), ("git 'stash' pop", "硬擋"), (f"git -C {R} rebase -x x HEAD~1",
                       "git 會執行此字串"), (f"GIT_PAGER=less git -C {R} log", "git 會執行此字串"),

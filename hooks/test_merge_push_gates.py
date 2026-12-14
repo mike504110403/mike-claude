@@ -657,15 +657,6 @@ class MainCheckoutGate(FeatureBranchCase):
         self.assertIn("verify-run --repo <wt> --record", reason)
 
 
-class PushClearedCase(unittest.TestCase):
-    def test_only_an_approvable_skipped_verdict_clears_the_push(self):
-        guard = load_guard(GUARD)
-        self.assertTrue(guard.push_cleared(None))
-        self.assertTrue(guard.push_cleared(guard.refused_push("h", "n", approvable=True)))
-        self.assertFalse(guard.push_cleared(guard.refused_push("h", "n")))
-        self.assertFalse(guard.push_cleared(guard.PushVerdict(guard.Evidence.UNDECIDED, "n", [], True)))
-
-
 class MergeGate(FeatureBranchCase):
 
     def test_main_without_record_is_denied(self):

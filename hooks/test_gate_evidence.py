@@ -22,7 +22,6 @@ GUARD_DIR = os.path.dirname(GUARD)
 COMPLETE = "Push 閘門：正式分支或判不出目的端的 push 由 Mike 執行或問卷核准（證據齊）"
 MISSING = "Push 閘門：正式分支或判不出目的端的 push 由 Mike 執行或問卷核准（證據缺）"
 UNDECIDED = "Push 閘門：正式分支或判不出目的端的 push 由 Mike 執行或問卷核准（無法判定）"
-MENTION = "push 閘門無法判定，請人工確認證據"
 MVP_NOTE = "push 閘門已略過：stage: mvp"
 
 
@@ -763,10 +762,9 @@ class HookCase(Base):
     def assertUndecided(self, cmd, cwd=None):
         return self.assertPushDenied(cmd, UNDECIDED, cwd)
 
-    def assertMentionAsks(self, cmd):
+    def assertMentionAllowed(self, cmd):
         decision, reason = self.hook(cmd)
-        self.assertEqual(decision, "ask", (cmd, reason))
-        self.assertIn(MENTION, reason, cmd)
+        self.assertEqual(decision, "allow", (cmd, reason))
 
 
 class PushGate(HookCase):
@@ -1041,12 +1039,15 @@ class PushArguments(HookCase):
                     f"(cd x && {PUSH} origin dev)", f"echo dev | xargs {PUSH} origin",
                     f"ssh host {PUSH} origin dev", f"{PUSH} --recurse-submodules=on-demand origin dev"):
             self.assertUndecided(cmd)
-        self.assertMentionAsks(f"docker exec api {PUSH} origin dev")
+
+    def test_push_inside_container_is_a_known_gap(self):
+        decision, reason = self.hook(f"docker exec api {PUSH} origin dev")
+        self.assertEqual(decision, "allow", reason)
 
     def test_text_form_with_global_options_is_undecided(self):
         self.assertUndecided(PUSH.replace("git ", "/usr/bin/env git -C r ") + " origin dev")
         self.assertUndecided(PUSH.replace("git ", "echo 'git -C r ") + " o d' | sh")
-        self.assertMentionAsks("git commit -m '" + PUSH.replace("git ", "git -C r ") + " o d'")
+        self.assertMentionAllowed("git commit -m '" + PUSH.replace("git ", "git -C r ") + " o d'")
 
     def test_head_moving_command_before_push_is_undecided(self):
         for pre in ("git commit -m x", "git switch dev", "git checkout dev", "git merge side", "git rebase dev",
@@ -1061,10 +1062,10 @@ class PushArguments(HookCase):
         self.assertDenied(f"{PUSH} origin dev && git checkout clean")
         self.assertDenied(f"git status && git log -1 && {PUSH} origin dev")
 
-    def test_text_only_mention_asks_never_deny(self):
+    def test_text_only_mention_is_allowed(self):
         for cmd in (f"git commit -m 'docs: {PUSH} origin dev'", f"echo '{PUSH} origin dev'",
                     f"cat <<'EOF'\n{PUSH} origin dev\nEOF", f'grep -rn "{PUSH}" skills'):
-            self.assertMentionAsks(cmd)
+            self.assertMentionAllowed(cmd)
 
     def test_position_force_variants_are_denied(self):
         git_c = PUSH.replace("git ", "git -C . ")

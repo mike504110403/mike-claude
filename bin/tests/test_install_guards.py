@@ -24,7 +24,7 @@ from typing import NamedTuple
 HERE = os.path.dirname(os.path.abspath(__file__))
 WORKTREE = os.path.dirname(os.path.dirname(HERE))
 INSTALLER = os.path.join(WORKTREE, "bin", "install-guards")
-GUARD_FILES = ("hooks/bash_guard.py", "hooks/file_guard.py", "hooks/remote_access_guard.py", "hooks/reviewer_gate.py",
+GUARD_FILES = ("hooks/bash_guard.py", "hooks/file_guard.py", "hooks/remote_access_guard.py",
                "hooks/answer_guard.py", "hooks/approval.py", "hooks/push_command.py", "hooks/prod_targets.json", "hooks/branch_policy.json", "bin/gate-evidence", "bin/push-plan",
                "bin/verify-run")
 HOOK_PYTHON = "/Library/Developer/CommandLineTools/usr/bin/python3"
@@ -36,7 +36,7 @@ SELF_COMMAND = f"{HOOK_PYTHON} -I -S -B ~/.claude/bin/install-guards"
 DROP_IN_NAME = "50-mike-guards.json"
 DROP_IN = f"managed-settings.d/{DROP_IN_NAME}"
 EXPECTED_HOOKS = [("Bash|Monitor", "bash_guard.py", 10), ("Bash|Monitor", "remote_access_guard.py", 5),
-                  ("Edit|Write|MultiEdit|NotebookEdit", "file_guard.py", 10), ("Agent|Task", "reviewer_gate.py", 10),
+                  ("Edit|Write|MultiEdit|NotebookEdit", "file_guard.py", 10),
                   ("mcp__.*__(t3_pending_request(_respond)?|tool_call)", "answer_guard.py", 5)]
 INSTALL_BINARIES = {"/bin/mkdir", "/bin/rm", "/bin/cp", "/bin/ln"}
 ROLLBACK_BINARIES = {"/bin/rm", "/bin/cp", "/bin/ln"}
@@ -401,12 +401,12 @@ def restage_upgrade_rollback(box):
     check(run_as_user(command).returncode == 0 and box.status(box.first) == (f"UP-TO-DATE {box.first}", 0),
           "二次安裝後仍 UP-TO-DATE")
 
-    with open(os.path.join(box.repo, "hooks", "reviewer_gate.py"), "a") as f:
+    with open(os.path.join(box.repo, "hooks", "answer_guard.py"), "a") as f:
         f.write(HOSTILE_LINE + "\n")
-    git(box.repo, "commit", "-q", "-m", HOSTILE_SUBJECT, "--", "hooks/reviewer_gate.py")
+    git(box.repo, "commit", "-q", "-m", HOSTILE_SUBJECT, "--", "hooks/answer_guard.py")
     second = git(box.repo, "rev-parse", "HEAD")
     p = box.stage(second)
-    installed = box.path("guards", "hooks", "reviewer_gate.py")
+    installed = box.path("guards", "hooks", "answer_guard.py")
     check(p.returncode == 0 and f"--- {installed}" in p.stdout and "+# second version \\x1b[2K" in p.stdout,
           "新 commit 的 stage 印對已安裝版的 unified diff（控制字元轉義）")
     check(not any(c in p.stdout for c in "\x1b\u202e") and "guards v2 \\x1b[31m\\u202e" in p.stdout,
@@ -481,7 +481,7 @@ def repair_from(box, label):
 def broken_version(root):
     box = Sandbox(root)
     check(box.install(box.first), "壞版本目錄測資：先裝好")
-    target = os.path.join(box.version(box.first), "hooks", "reviewer_gate.py")
+    target = os.path.join(box.version(box.first), "hooks", "answer_guard.py")
     with open(target, "ab") as f:
         f.write(b"#")
     os.symlink("/etc/hosts", os.path.join(box.version(box.first), "bin", "evil"))
@@ -595,7 +595,7 @@ def loose_object_path(repo, oid):
 def forged_object(root):
     box = Sandbox(root)
     check(box.install(box.first), "偽造 object 測資：先裝好")
-    oid = git(box.repo, "rev-parse", f"{box.first}:hooks/reviewer_gate.py")
+    oid = git(box.repo, "rev-parse", f"{box.first}:hooks/answer_guard.py")
     path = loose_object_path(box.repo, oid)
     original = read(path)
     forged = b"print('forged')\n"
@@ -666,14 +666,14 @@ def repaste_from_empty(root):
 def unreadable_file(root):
     box = Sandbox(root)
     check(box.install(box.first), "不可讀測資：先裝好")
-    target = os.path.join(box.version(box.first), "hooks", "reviewer_gate.py")
+    target = os.path.join(box.version(box.first), "hooks", "answer_guard.py")
     os.chmod(target, 0)
     line, code = box.status(box.first)
-    check(code == 1 and "hooks/reviewer_gate.py:不可讀" in line.split(), f"版本樹檔 chmod 000 → status STALE 不可讀（got {line[:160]!r}）")
+    check(code == 1 and "hooks/answer_guard.py:不可讀" in line.split(), f"版本樹檔 chmod 000 → status STALE 不可讀（got {line[:160]!r}）")
     p = box.stage(box.first)
     command = root_command(p.stdout)
     check(p.returncode == 0 and f'/bin/rm -Rf "{box.version(box.first)}"' in command
-          and "UNREADABLE hooks/reviewer_gate.py" in p.stdout,
+          and "UNREADABLE hooks/answer_guard.py" in p.stdout,
           f"版本樹有不可讀檔：stage exit 0、diff 註明不可讀、指令含 rm -Rf（got {p.returncode} {p.stderr[-160:]!r}）")
     proc = run_as_user(command)
     check(proc.returncode == 0 and box.status(box.first) == (f"UP-TO-DATE {box.first}", 0),
@@ -681,7 +681,7 @@ def unreadable_file(root):
 
 
 def guard_slot(version):
-    target = os.path.join(version, "hooks", "reviewer_gate.py")
+    target = os.path.join(version, "hooks", "answer_guard.py")
     os.remove(target)
     return target
 
@@ -717,14 +717,14 @@ def restore_search(version):
 
 
 NONREGULAR_CASES = (
-    ("守衛檔換成 FIFO", fifo_at_guard, "hooks/reviewer_gate.py:不是一般檔", "NOT-REGULAR hooks/reviewer_gate.py", None),
-    ("守衛檔換成目錄", directory_at_guard, "hooks/reviewer_gate.py:不是一般檔", "NOT-REGULAR hooks/reviewer_gate.py", None),
-    ("守衛檔換成自我迴圈 symlink（ELOOP）", self_loop_at_guard, "hooks/reviewer_gate.py:symlink",
-     "NOT-REGULAR hooks/reviewer_gate.py", None),
-    ("守衛檔換成指向 UNIX socket 的 symlink（EOPNOTSUPP）", socket_link_at_guard, "hooks/reviewer_gate.py:symlink",
-     "NOT-REGULAR hooks/reviewer_gate.py", None),
-    ("hooks 子目錄 0644（可列不可進）", unsearchable_subdir, "hooks/reviewer_gate.py:不可讀",
-     "UNREADABLE hooks/reviewer_gate.py", restore_search),
+    ("守衛檔換成 FIFO", fifo_at_guard, "hooks/answer_guard.py:不是一般檔", "NOT-REGULAR hooks/answer_guard.py", None),
+    ("守衛檔換成目錄", directory_at_guard, "hooks/answer_guard.py:不是一般檔", "NOT-REGULAR hooks/answer_guard.py", None),
+    ("守衛檔換成自我迴圈 symlink（ELOOP）", self_loop_at_guard, "hooks/answer_guard.py:symlink",
+     "NOT-REGULAR hooks/answer_guard.py", None),
+    ("守衛檔換成指向 UNIX socket 的 symlink（EOPNOTSUPP）", socket_link_at_guard, "hooks/answer_guard.py:symlink",
+     "NOT-REGULAR hooks/answer_guard.py", None),
+    ("hooks 子目錄 0644（可列不可進）", unsearchable_subdir, "hooks/answer_guard.py:不可讀",
+     "UNREADABLE hooks/answer_guard.py", restore_search),
 )
 
 
@@ -763,10 +763,10 @@ def malformed_tree(root):
 
 def symlink_in_commit(root):
     box = Sandbox(root)
-    gate = os.path.join(box.repo, "hooks", "reviewer_gate.py")
-    os.remove(gate)
-    os.symlink("bash_guard.py", gate)
-    git(box.repo, "add", "hooks/reviewer_gate.py")
+    guard = os.path.join(box.repo, "hooks", "answer_guard.py")
+    os.remove(guard)
+    os.symlink("bash_guard.py", guard)
+    git(box.repo, "add", "hooks/answer_guard.py")
     git(box.repo, "commit", "-q", "-m", "symlinked guard")
     linked = git(box.repo, "rev-parse", "HEAD")
     p = box.stage(linked)

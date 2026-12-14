@@ -41,9 +41,18 @@ deny 類別（排在既有 ask 之前；寫入與 migration 兩類在單純唯�
 1. 超過 MAX_CMD 字元：不解析；同時含 `git`、`push`，或含 TOO_LONG_KEYWORDS，或 payload cwd 在 ~/.claude 之下（含本身）且含
    `git` 或相對的受保護名稱 → deny。
 2. `gate-evidence waive`：剝殼後指令頭（直譯器則取第一個引數）basename 符合 `gate-evid*` 且接 `waive`。
-3. 切不開的字面含 git（OPAQUE_GIT）→ deny、不可核准（判不出目標 repo 與選項，也是切不開文字裡設定注入的後盾）。
-3a. ~/.claude 主 checkout（rev-parse --show-toplevel 是 ~/.claude；在 ~/.claude 之下但判不出、repo 判不出也算；linked
-   worktree 不算）的 git：子命令不在 MAIN_CHECKOUT_ALLOWED（push 交給 push 閘門）或 branch 帶 BRANCH_MOVES／
+「可能碰到主 checkout」（may_reach_main_checkout）：payload cwd 未知、在 ~/.claude 之下或是它的 linked worktree（往上找到的
+.git 目錄或 gitfile 指向 ~/.claude/.git 之下，gitfile 讀不到也算）、字面含 MAIN_CHECKOUT_TEXT（`.claude` 但不是 `.claude-`
+開頭的 sibling、`$HOME`、`${HOME}`、字首的 `~`、ClaudeCode）、提到 CDPATH、切不開的內層含 cd 或 `-C`、cd 目標判不出
+（cd_target 為 None：`cd -`、popd、glob 等），或位置類參數（LOCATOR_OPTIONS：`-C`、`--git-dir`、`--work-tree`、GIT_DIR 類
+賦值、轉交指令換目錄選項如 `env -C`、`sudo -D`、`uv --directory`）與 cd 運算元展開後不是 LITERAL_PATH（含命令替換、反引號、
+glob、大括號、`~`、未展開的變數）、或解析出的目錄可能碰到主 checkout。變數只展開「同一條指令頂層、只出現一次、在使用段之前、
+前面只隔 `;`／換行、自身不接管線或背景的只有賦值段」給的字面絕對路徑，巢狀段的變數一律不展開。
+3. 切不開的字面含 git（OPAQUE_GIT）→ deny、不可核准，除非不會碰到主 checkout、字面不含 push 與 OPAQUE_GIT_HAZARD（設定
+   注入、exec 類字樣），且每個 git 之後（略過全域選項）的子命令都在 OPAQUE_GIT_READONLY 或是無參數／`--list` 的 branch；
+   git 後接 `-`、`/` 等其他字元（dashed 形式、路徑）、git 之後沒有子命令、唯讀子命令帶 `-o`／`--output` 也擋。
+3a. ~/.claude 主 checkout（rev-parse --show-toplevel 是 ~/.claude；在 ~/.claude 之下但判不出也算；repo 判不出且可能碰到
+   主 checkout 也算，merge 不論是否可能碰到主 checkout 都算；linked worktree 不算）的 git：子命令不在 MAIN_CHECKOUT_ALLOWED（push 交給 push 閘門）或 branch 帶 BRANCH_MOVES／
    BRANCH_MOVE_SHORT → deny。可核准的形狀（overwrite_scope）：`reset --hard [<rev>]`、`revert [--no-edit] <rev>`、
    `restore [--staged|-S|--worktree|-W|--source=<rev>]… [--] <paths>`、`checkout [<rev>] -- <paths>`（<rev> 不以 `-` 開頭、
    不是範圍；<paths> 非空、不含 glob 字元、不以 `:` 開頭；git 不帶 `-C` 以外的全域選項），且對該 repo 跑唯讀
@@ -105,8 +114,7 @@ deny 類別（排在既有 ask 之前；寫入與 migration 兩類在單純唯�
    branch_patterns 命中就判正式、不呼叫 git。remote.<remote>.url／pushurl 的值含控制字元、push.recurseSubmodules 或
    submodule.recurse 有設且值不是 no／false（不分大小寫）、push.pushOption 有設（任何值）→ 正式（與 remote.* 同一次
    `git config --get-regexp` 讀出）。
-   prod_targets.json 只從本檔所在目錄讀，缺檔、讀不到或格式錯、任何 git 呼叫失敗、URL 不合文法 → 正式。非正式路徑只跑 gate-evidence：證據齊 → 不擋（也不發
-   字面提到 push 的 ask），證據缺或無法判定 → deny、不可核准（gate-evidence 逾時或預算用完時下一步是稍後重跑）。其餘一律走正式路徑：證據齊且快照一致附快照的 hash 指令
+   prod_targets.json 只從本檔所在目錄讀，缺檔、讀不到或格式錯、任何 git 呼叫失敗、URL 不合文法 → 正式。非正式路徑只跑 gate-evidence：證據齊 → 不擋，證據缺或無法判定 → deny、不可核准（gate-evidence 逾時或預算用完時下一步是稍後重跑）。其餘一律走正式路徑：證據齊且快照一致附快照的 hash 指令
    給 Mike 並可核准（指令不帶 push option）；快照後分支前進請大腦先回報差異；沒快照或無法判定請大腦先盤點；其餘請大腦先補證據。
    push option（without_push_options，push_target 與 nonprod_shape 共用）：只按位置剝 `-o <v>`（v 是緊接其後的那一個字）
    與 `--push-option=<v>` 這一個字，v 須 fullmatch MERGE_REQUEST_OPTION（`merge_request.create`、
@@ -122,7 +130,7 @@ deny 類別（排在既有 ask 之前；寫入與 migration 兩類在單純唯�
    下一步交 Mike `!` 原指令或問卷核准（12-10 起發版由負責人統一做）；核准後直接放行。`--delete <名>` 另以非正式路徑的
    目標判定（nonprod_target：prod_targets.json、push config、push URL、同名 tag）核對 remote＋名：是正式分支、名不是單純
    分支名或判不出 → deny、不可核准、交 Mike `!`。tag 形狀不呼叫 git、不讀 prod_targets.json。其他 tag／刪除形狀照上段判定。
-   只是字面提到（commit 訊息、grep 引數、heredoc 內文）→ 其他 deny 類別都沒中時 ask。
+   只是字面提到（commit 訊息、grep 引數、heredoc 內文）不算。
 5. 寫入受保護路徑（file_guard.protected_kind：~/.claude 的 PROTECTED_NAMES）：
    重導向目標（含 `>&` 檔名）、
    WRITERS 表各指令的目的端（cp／install／mv／ln 另算「目的端是目錄時每個來源落下的位置」，來源結尾帶 `/` 時落在目的端
@@ -131,30 +139,41 @@ deny 類別（排在既有 ask 之前；寫入與 migration 兩類在單純唯�
    GIT_CONFIG_FILES；GIT_COMMON_DIR → `<值>/config`；預設／`--local`／`--worktree` → repo 的 git common dir 下的 config
    （linked worktree 回到主 repo）；`--system` 或判不出 → deny（CONFIG_UNDETERMINED）。整棵目錄的寫入（遞迴複製、mv、
    解壓、patch、ln）目標是受保護根的上層也算。相對路徑對該段每個可能的工作目錄解析；大括號照 shell 展開後逐一判。
-   判不出 → deny（UNDETERMINED_WRITE，下一步請大腦改用字面路徑重寫）：大括號展不開（超過 BRACE_LIMIT 個、字太長、認不得
+   判不出且可能碰到主 checkout，或字面命中受保護名稱（PROTECTED_COMPONENT、`.jsonl`）→ deny（UNDETERMINED_WRITE，下一步請大腦改用字面路徑重寫）：大括號展不開（超過 BRACE_LIMIT 個、字太長、認不得
    的範圍）、`~` 的特殊形式、工作目錄判不出的相對路徑。含變數或反引號的目標：路徑含受保護名稱，或變數前的固定前綴可能落在受保護根下
    才算。glob 不展開，逐層 fnmatch 受保護根（`*` 不配 `.` 開頭）。python／perl／ruby／node 的 `-c`／`-e`
    與餵給它們的 heredoc、awk 程式：提到受保護路徑（或同時含 `.claude` 與受保護名稱）且有寫入字樣即算。切不開 →
-   有寫入字樣即算（提到受保護路徑時用受保護路徑的標題，否則判不出）。讀檔與執行受保護路徑下的程式不算寫入。
-6. migration（R16）：帶命令替換的段一律看；賦值是執行類環境變數（EXEC_ENVIRONMENT），或名稱／值提到 migration
-   且帶套用動詞（MIGRATION_VERBS）或 migrate 動作字的段一律看；其餘豁免只有三類（另見本段末引數是資料的兩種）——唯讀、編輯、檔案操作、cd、diff、不帶覆寫設定的
-   git、不帶 `-exec` 類旗標的 `go test|build|vet`；測試或檢查的執行（pytest、`python -m pytest|unittest`、`node --test`、
-   `npm|pnpm|yarn|bun test`、`make|just test*` 等）；`sh -c` 的程式字串（交給巢狀展開）。不豁免的段內任何字（含賦值的值、
-   `--` 之後）取 basename、以英數以外的字元拆字命中 MIGRATION_TOKENS 即算，測試檔形狀（TEST_FILE）不算；`test-`／`check-`／
-   `lint-` 前綴去掉後每個英數片段都是 migration 名詞、且同段不帶任何旗標、沒有字（含 `KEY=VAL`）拆出套用動詞才不算，其餘照算。make／just 要每個 target 都是測試形狀才豁免，
-   測試 runner 的先執行模組選項（PRELOAD_OPTIONS）的值與要執行的檔案（路徑或帶副檔名、不是測試檔形狀）照判。
-   echo／printf 只在寫檔時看字面；psql／mysql／mariadb 段（指令頭取 command_name）在整條指令各段的字（含賦值、重導向目標）、切不開的內層、
-   會判定的 heredoc 內文或該段工作目錄含 migrat 時算（shell 註解不看）；supabase 以管線為
-   單位（`;`、`&&`、`||`、換行切句）看 `db push|reset|pull`、`migration up|down|repair|squash`（`db pull --declarative`
-   除外）；切不開與超過深度的內層看整段字面。豁免判錯的代價是誤擋（Mike `!`），不是放行。
-   引數是資料、不算命中的兩種：段的指令頭（剝殼後、不取 basename）在 GATE_CLIS 且子命令是 record／check → 整段豁免
-   （waive 照第 2 類）；SQL 客戶端（段的指令頭，或恰為 `docker exec [-i|-t|-it|-ti] <容器> <客戶端>` 時容器後那個字）
-   之後的選項全在白名單（SQL_CLIENT_OPTIONS、SQL_LONG_*：連線、輸出格式，短選項群照 getopt 拆）時，承載 SQL 的
-   `-e`／`--execute`／`--execute=`（mysql、mariadb）或 `-c`／`--command`（psql）的值，去頭尾空白後以
-   SELECT／SHOW／DESCRIBE／DESC／EXPLAIN 開頭（不分大小寫）、EXPLAIN 類之後不接 `(` 也不帶整字 ANALYZE／ANALYSE，且不含
-   反斜線、整字 source／INTO、`$`、反引號、`;` 後還有內容（mysql、mariadb 另加換行與整字 delimiter：client 逐行解析
-   `-e` 的值）→ 該值（按字的位置）不進該段的拆字與 SQL 客戶端字面掃描；
-   別段照判。整條指令任一層有管線（`|`、`|&`）→ 一律不豁免。
+   有寫入字樣且提到受保護路徑即算；沒提到時可能碰到主 checkout 才算判不出。讀檔與執行受保護路徑下的程式不算寫入。
+6. migration（R16）：只擋真正執行 migration 的形狀。容器包一層（docker／podman `exec|run`、`compose exec|run`、
+   `kubectl exec`（`--` 之後，或不帶 `--` 時 pod 之後），選項照 CONTAINER_VALUED 等表剝）以容器內的指令（有 `--entrypoint`
+   時是 entrypoint 加其後的字）當段再判，容器內的程式字串另起 parse 再判；run 的映像名／服務名與 `--entrypoint` 的值照拆字判
+   （exec 的容器名不看）；容器內指令頭不是 shell、SQL 客戶端、直譯器或含 `/` 的路徑時（含選項表未列的帶值選項讓位置錯開），
+   整段每個字（含有空白的字）照拆字判。重導向
+   寫進同條指令之後會執行的 script，且該段或餵入的 heredoc 帶 migration 字樣 → 算。
+   豁免（migration_exempt）：唯讀、檢視（含容器 CLI 的 CONTAINER_VIEWS 等子命令）、輸出文字、編輯、檔案操作、cd、diff、
+   不帶覆寫設定的 git、不帶 `-exec` 類旗標的 go 工具鏈、測試或檢查的執行（make／just 要每個 target 都是測試形狀；
+   PRELOAD_OPTIONS 的值與要執行的檔案照判）、GATE_CLIS 的 record／check（waive 照第 2 類）。只有賦值的段，或賦值是執行類
+   環境變數（EXEC_ENVIRONMENT）、帶 migration 套用語意時不豁免。
+   不豁免的段：指令頭以外含空白的字是文字資料、不拆字（指令頭含 `$`／反引號時全看）；但它切開後第一個字是 PROSE_RUNNERS、
+   含 `/`，或字裡有 `&&`、`||`、`;`、`|` 時，當成指令另起 parse 再判。巢狀展開（命令替換等）裡的段字面含 supabase 變更子命令
+   也算；其餘字與賦值的名稱／值取 basename、
+   以英數以外的字元拆字命中 MIGRATION_TOKENS 即算，測試檔形狀（TEST_FILE）不算，`test-`／`check-`／`lint-` 前綴去掉後
+   只剩 migration 名詞且同段沒有套用動詞也不算。
+   指令頭含變數時，該變數在整條指令裡的賦值也照拆字判。shell／eval／source／直譯器跑的腳本（第一個運算元；shell 帶
+   `-c` 類旗標、直譯器帶 `-c`／`-e` 時不看）與 stdin 重導向來源：檔名照拆字判，目錄含 migrat 也算（測試檔形狀除外）。inline code（`python -c`
+   等）、awk 程式與餵進直譯器的 heredoc：含 MIGRATION_TOOL_IN_CODE（alembic、flyway、goose、`db:migrate`、
+   `call_command('migrate'`、`migrate(`、`.migrate.<名>(` 等）、supabase 變更字樣，或同時提到 migrat 且有執行程式字樣（CODE_RUNS_PROGRAMS）才算。
+   SQL 客戶端（psql／mysql／mariadb）：沒有 inline SQL、inline SQL 有以 source、`\.`、`\i`、`\ir`、`\include` 開頭的句子、
+   有 `<` 重導向、任一管線收件者不豁免（輸出會被執行）、該段在巢狀
+   展開裡（輸出可能被命令替換接走），或它的管線下游有任一段不是 TEXT_CONSUMERS（head、tail、grep、sort、uniq、wc、cut、
+   column、jq、less、cat；不得帶賦值、轉交、寫檔重導向，cat 不得有任何重導向，sort 不得帶 `-o`）→ 整條指令
+   各段的字、工作目錄、切不開的內層、會判定的 heredoc 內文含 migrat 即算；否則只看非唯讀的 `-e`／`-c` 值：含 migrat，或
+   含 `$`／反引號且整條字面含 migrat 才算。唯讀＝以 `;` 切開的每句都以 SELECT／SHOW／DESCRIBE／DESC／EXPLAIN／WITH 開頭、
+   EXPLAIN 類不接 `(` 也不帶 ANALYZE／ANALYSE、WITH 不帶寫入動詞（CTE_MODIFIES），且整個值不含反斜線、整字 source／INTO、
+   `$`、反引號（mysql、mariadb 另加換行與整字 delimiter）；選項不在白名單（SQL_CLIENT_OPTIONS、SQL_LONG_*）→ 視同沒有
+   inline SQL。supabase 以管線為單位看 `db push|reset|pull`、`migration up|down|repair|squash`（`db pull --declarative`
+   除外），整條管線都豁免且不帶命令替換才不看。餵進豁免指令且輸出不被執行的 heredoc 不看，其他 heredoc 照字樣判；切不開與
+   超過深度的內層看整段字面。豁免判錯的代價是誤擋（Mike `!`），不是放行。
 heredoc：分隔字加引號、或內文沒有 `$(`／反引號，且內文只流進 git（`git commit -F - <<EOF`、`git commit -m "$(cat <<'EOF'`）
 時內文不進判定；其他 heredoc 內文照算。收件者取剝殼後的指令頭；`cat <<E` 的結果被 shell、eval、source、`.` 執行時
 內文當巢狀指令。`$(` 內另起引號上下文。
@@ -182,7 +201,8 @@ push 閘門判定順序（正式路徑）：gate-evidence 先、push-plan 後，
 已知漏抓：git alias 以外的包一層（script、alias、函式）、xargs 餵入的目標、直譯器或 script 檔案內的寫入與 push、
 symlink 以外的間接（hard link、bind mount）、同一條指令先建 symlink 再經它寫入或操作 git、
 heredoc 解析變體（註解內的 `<<`、半引號分隔字）、`supabase db $CMD` 與 `s$(echo upa)base db push`、
-`echo push | xargs supabase db`、`docker exec`／`kubectl exec` 轉交、`python3 -m py_compile` 寫 `__pycache__`、
+`echo push | xargs supabase db`、docker／kubectl exec 轉交（migration 以外的判定看不進容器）、含空白且不像指令的字當資料
+不拆字、不經 subprocess 的 inline migration（`db.upgrade()`）、`python3 -m py_compile` 寫 `__pycache__`、
 shell 啟動檔或 snapshot 裡 export 的 CDPATH（指令字面看不到）、zsh `setopt autocd` 後以目錄名換目錄、inline 程式在工作
 目錄判不出時只看字面、大小寫內建命令（`git STATUS`）在不裝 dashed 內建的 git 上可能走到 alias、同一條指令先寫 git 設定
 （alias、include、remote）或改變 includeIf 條件再執行、`git --bare <子命令>` 讀 cwd 的 config 而 hook 讀 `<cwd>/.git/config`、
@@ -277,7 +297,6 @@ NETWORK_URL = re.compile(r"(?i:https?|ssh|git)://(?:[A-Za-z0-9._-]+@)?[A-Za-z0-9
 SCP_URL = re.compile(r"(?:[A-Za-z0-9._-]+@)?[A-Za-z0-9.-]+:" + URL_PATH)
 LOCAL_URL = re.compile(r"(?:file://)?(?P<path>/.*)", re.DOTALL)
 GIT_REPO_SUFFIXES = ("/.git", "", ".git/.git", ".git")
-PUSH_MENTION_ASK = "Push 閘門：指令字面提到 git push，但不是在執行它。\npush 閘門無法判定，請人工確認證據"
 NON_SIMPLE_PUSH = "非單純形式的 push，閘門未驗證據"
 GLAB_DENIAL = "glab 白名單外的子命令（合併／核准 MR、寫入 API、觸發 CI、發版等）或切不開的 glab，一律不由大腦執行"
 GLAB_NEXT_STEP = "合 MR／發版由負責人在 GitLab 操作"
@@ -416,6 +435,10 @@ UNDETERMINED_WRITE = "寫入目標判不出（大括號展不開、工作目錄�
 GLOB_PAREN_BEFORE = re.compile(r"[\w/.~*?\]@!+-]")
 DYNAMIC_EXPORT = re.compile(r"\b(?:export|declare|typeset|readonly|local)\b[^;&|\n]*?\s[^\s=]*\$[^\s=]*=")
 CD_WORD = re.compile(r"\b(?:cd|pushd|popd|chdir)\b")
+MAIN_CHECKOUT_TEXT = re.compile(r"\.claude(?![\w-])|\$\{?HOME\b|(?:^|[\s=:'\"(])~|ClaudeCode", re.IGNORECASE)
+VARIABLE_REFERENCE = re.compile(r"\$(?:\{(\w+)\}|(\w+))")
+LITERAL_PATH = re.compile(r"[^$`{}*?\[\]()~]+")
+VARIABLE_BINDERS = "for|select|read|getopts|mapfile|readarray|local|declare|typeset|export|readonly|unset"
 CWD_CANDIDATE_LIMIT = 16
 RM_RF_BLOCK = "硬擋：rm -rf 被全域規則禁止。請改用精確路徑逐一刪除，或請 Mike 手動執行。"
 FORCE_PUSH_BLOCK = "硬擋：force push 被全域規則禁止。"
@@ -426,6 +449,9 @@ CLEAN_BLOCK = "硬擋：git clean -f/-d/-x 會洗掉未 commit 與 untracked 改
 STASH_BLOCK = ("硬擋：git stash 變更操作被禁止（堆疊跨 worktree 共用，pop 會彈出別人的 WIP）。暫存改動用 cp 備份；取舊版用 "
                "git show <ref>:<path>；baseline 比對用 git diff <ref>。")
 OPAQUE_GIT = re.compile(r"(?<![\w-])git(?!\w)", re.IGNORECASE)
+OPAQUE_GIT_READONLY = frozenset({"status", "log", "diff", "show", "rev-parse", "ls-files", "blame", "describe"})
+OPAQUE_GIT_VALUED_GLOBALS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix",
+                                       "--config-env", "--list-cmds", "--exec-path"})
 OPAQUE_GIT_DENIAL = "切不開的指令含 git（判不出目標 repo 與選項），一律由 Mike 執行"
 CDPATH_EXEMPT = re.compile(r"[/~]|\$(?:HOME|\{HOME\})(?:/|$)|\.\.?(?:/|$)")
 BRACE_LIMIT = 64
@@ -528,14 +554,45 @@ SQL_CLIENT_OPTIONS = {
     "mariadb": MYSQL_OPTIONS,
     "psql": SqlClientOptions("c", "--command", "", valued="hpUdP", attached_only="", flags="tAsqXS"),
 }
-SQL_LONG_VALUED = frozenset({"--host", "--port", "--user", "--database", "--dbname", "--socket"})
+SQL_LONG_VALUED = frozenset({"--host", "--port", "--user", "--database", "--dbname", "--socket",
+                             "--default-character-set"})
 SQL_LONG_FLAGS = frozenset({"--batch", "--skip-column-names", "--tuples-only", "--no-align", "--silent", "--password"})
 SQL_PASSWORD_ATTACHED = "--password="
-DOCKER_EXEC_FLAGS = frozenset({"-i", "-t", "-it", "-ti"})
+CONTAINER_CLIS = frozenset({"docker", "podman"})
+CONTAINER_VALUED = frozenset({"-e", "--env", "--env-file", "-u", "--user", "-w", "--workdir", "--detach-keys", "--index",
+                              "-v", "--volume", "-p", "--publish", "--name", "--network", "--net", "--entrypoint", "-l",
+                              "--label", "--mount", "--platform", "--add-host", "-m", "--memory", "--cpus", "-h",
+                              "--hostname", "--pull", "--restart", "--log-driver", "--log-opt", "--cap-add", "--cap-drop",
+                              "--device", "--dns", "--ulimit", "--tmpfs", "--link", "--expose", "--pid", "--ipc",
+                              "--shm-size", "--runtime", "--gpus", "--group-add", "--security-opt", "--stop-signal",
+                              "--cidfile"})
+KUBECTL_VALUED = frozenset({"-c", "--container", "-n", "--namespace", "--context", "--kubeconfig"})
+COMPOSE_VALUED = frozenset({"-f", "--file", "-p", "--project-name", "--project-directory", "--env-file", "--profile",
+                            "--ansi", "--progress"})
+CONTAINER_VIEWS = frozenset({"logs", "ps", "inspect", "images", "stats", "top", "port", "version", "info", "events",
+                             "history"})
+COMPOSE_VIEWS = frozenset({"logs", "ps", "config", "images", "top", "port", "version", "ls"})
+KUBECTL_VIEWS = frozenset({"logs", "get", "describe", "top", "explain", "version", "api-resources", "cluster-info"})
 PIPE_OPERATOR = re.compile(r"(?<!\|)\|(?!\|)")
-READONLY_SQL_START = re.compile(r"(?:SELECT|SHOW|DESCRIBE|DESC|EXPLAIN)\b", re.IGNORECASE)
+READONLY_SQL_START = re.compile(r"(?:SELECT|SHOW|DESCRIBE|DESC|EXPLAIN|WITH)\b", re.IGNORECASE)
+CTE_MODIFIES = re.compile(r"\b(?:INSERT|UPDATE|DELETE|MERGE|REPLACE|ALTER|CREATE|DROP|TRUNCATE|RENAME|GRANT|REVOKE|"
+                          r"CALL|COPY|LOCK|SET)\b", re.IGNORECASE)
 EXPLAIN_EXECUTES = re.compile(r"(?:DESCRIBE|DESC|EXPLAIN)\b(?:\s*\(|.*\bANALY[SZ]E\b)", re.IGNORECASE | re.DOTALL)
-SQL_ESCAPES_READONLY = re.compile(r"\\|\bsource\b|\bINTO\b|[$`]|;\s*\S", re.IGNORECASE)
+SQL_ESCAPES_READONLY = re.compile(r"\\|\bsource\b|\bINTO\b|[$`]", re.IGNORECASE)
+CODE_RUNS_PROGRAMS = re.compile(r"subprocess|\bos\.(?:system|exec\w*|spawn\w*|popen)|\bpopen\b|\bpty\.spawn|"
+                                r"child_process|\bexec(?:Sync|File\w*)?\s*\(|\bspawn(?:Sync)?\s*\(|\bsystem\s*\(|"
+                                r"\.execute\w*\s*\(|\bcursor\b|\bconnect\s*\(|\bimport\b[^\n]*migrat|\bfrom\s+[\w.]*migrat|"
+                                r"\brequire\s*\([^)]*migrat", re.IGNORECASE)
+MIGRATION_TOOL_IN_CODE = re.compile(r"\b(?:alembic|flyway|goose|liquibase|dbmate|sqitch)\b|\bdb:migrate\b|"
+                                    r"\bcall_command\s*\(\s*['\"]migrate|\bmigrate\s*\(|\.migrate\.\w+\s*\(",
+                                    re.IGNORECASE)
+SQL_FILE_INCLUDE = re.compile(r"(?:source\b|\\(?:\.|ir?\b|include(?:_relative)?\b))", re.IGNORECASE)
+PROSE_RUNNERS = frozenset({"make", "npm", "pnpm", "yarn", "npx", "go", "php", "rails", "rake", "bundle", "python",
+                           "python3", "node", "sh", "bash", "cd", "just", "task", "cargo", "uv", "poetry", "bun",
+                           "deno", "prisma", "knex", "sequelize", "typeorm", "atlas", "sqlx", "diesel", "docker",
+                           "kubectl", "psql", "mysql", "mariadb", "liquibase", "dbmate", "sqitch", "migrate"})
+TEXT_CONSUMERS = frozenset({"head", "tail", "grep", "egrep", "fgrep", "sort", "uniq", "wc", "cut", "column", "jq",
+                            "less", "cat"})
 MIGRATION_TOKENS = frozenset({"migrate", "migrates", "migration", "migrations", "migrator", "alembic", "flyway", "goose"})
 TEST_FILE = re.compile(r"test_[^/]*\.py|[^/]*_test\.go|[^/]*\.(?:test|spec)\.[^/]*|(?:\w+\.)*test_\w+", re.IGNORECASE)
 CHECK_PREFIX = re.compile(r"(?:test|check|lint)-(.+)", re.IGNORECASE)
@@ -557,7 +614,9 @@ SUPABASE_MUTATING = {("db", "push"), ("db", "reset"), ("db", "pull"),
 READONLY_CMDS = {"grep", "rg", "ls", "cat", "head", "tail", "wc", "pwd", "which", "stat"}
 MIGRATION_EXEMPT_COMMANDS = {
     "讀檔": READONLY_CMDS | {"less", "more", "bat", "file", "du", "basename", "dirname", "realpath", "readlink", "jq",
-                           "yq", "sort", "uniq", "cut", "tr"},
+                           "yq", "sort", "uniq", "cut", "tr", "column", "nl", "tac", "rev", "egrep", "fgrep", "zcat",
+                           "zgrep", "journalctl"},
+    "輸出文字": TEXT_COMMANDS,
     "編輯": frozenset({"vim", "vi", "nvim", "nano", "emacs", "code", "subl", "open", "sed", "gsed"}),
     "檔案操作": frozenset({"cp", "mv", "ln", "mkdir", "rmdir", "touch", "rm", "chmod", "chown", "find", "tree", "tee"}),
     "比對": frozenset({"diff", "cmp"}),
@@ -655,6 +714,13 @@ FORWARDERS = {
     "arch": Forwarder(frozenset({"-arch", "-e", "-d"})),
     "script": Forwarder(frozenset({"-t"}), positionals=1),
 }
+LOCATOR_OPTIONS = frozenset({"-C", "--git-dir", "--work-tree", *GIT_LOCATION_ENV}).union(
+    *(spec.chdir_options for spec in FORWARDERS.values()))
+LOCATOR_TEXT = re.compile("|".join(map(re.escape, sorted(LOCATOR_OPTIONS))))
+OPAQUE_GIT_HAZARD = re.compile("|".join([
+    r"(?<![\w-])-[A-Za-z]*[cxuO]", r"--config-env", r"--exec-path", r"--template", r"\b(?:submodule|bisect|config|alias)\b",
+    EXEC_ENVIRONMENT.pattern, CONFIG_INJECTION_ENV.pattern, GIT_EXEC_ENV.pattern, EXEC_FILTER.pattern,
+    *map(re.escape, EXEC_STRING_OPTIONS)]))
 
 
 class Evidence(enum.Enum):
@@ -1418,10 +1484,6 @@ def push_gate(parsed, budget=None, forms=None):
 
 def refused_push(headline, next_step, *details, approvable=False):
     return PushVerdict(Evidence.SKIPPED, next_step, list(details), approvable, headline)
-
-
-def push_cleared(push):
-    return push is None or (push.approvable and push.status is Evidence.SKIPPED)
 
 
 def refspec_push_gate(parsed, budget):
@@ -2233,6 +2295,7 @@ class Parsed(NamedTuple):
     single: bool
     opaque: list
     exported: dict
+    reaches_main_checkout: bool = True
 
 
 def parse(cmd, cwd):
@@ -2240,13 +2303,92 @@ def parse(cmd, cwd):
     cdpath = mentions_cdpath(cmd)
     expansion = None if glob_paren(parts.bare) else segments_of(parts, cwd, NESTING_DEPTH, cdpath)
     if expansion is None:
-        return Parsed(cmd, cwd, parts, False, [], [], [], [], False, [parts.bare], {})
+        parsed = Parsed(cmd, cwd, parts, False, [], [], [], [], False, [parts.bare], {})
+        return parsed._replace(reaches_main_checkout=may_reach_main_checkout(parsed))
     exported = exported_variables(expansion.segments)
     settled = settle_segments(expansion, cwd, cdpath, exported)
     top, segments = [settled[id(s)] for s in expansion.top], [settled[id(s)] for s in expansion.segments]
     single = "\n" not in cmd and len(top) == 1
-    return Parsed(cmd, cwd, parts, True, top, expansion.separators, segments, pipelines(parts.bare) or [], single,
-                  expansion.opaque, exported)
+    parsed = Parsed(cmd, cwd, parts, True, top, expansion.separators, segments, pipelines(parts.bare) or [], single,
+                    expansion.opaque, exported)
+    return parsed._replace(reaches_main_checkout=may_reach_main_checkout(parsed))
+
+
+def may_reach_main_checkout(parsed):
+    cwd = parsed.cwd
+    if not cwd or inside_claude_checkout(cwd) or MAIN_CHECKOUT_TEXT.search(parsed.cmd) or mentions_cdpath(parsed.cmd):
+        return True
+    if any(CD_WORD.search(text) or "-C" in text for text in parsed.opaque):
+        return True
+    return not all(stays_in_known_directories(segment, parsed) for segment in parsed.segments)
+
+
+def inside_claude_checkout(path):
+    common = os.path.join(CLAUDE_HOME, ".git")
+    if under_root(path, CLAUDE_HOME):
+        return True
+    here = os.path.realpath(path)
+    while True:
+        marker = os.path.join(here, ".git")
+        if os.path.isdir(marker):
+            return under_root(marker, common)
+        if os.path.lexists(marker):
+            return gitfile_points_into(marker, common)
+        parent = os.path.dirname(here)
+        if parent == here:
+            return False
+        here = parent
+
+
+def gitfile_points_into(marker, common):
+    try:
+        with open(marker, encoding="utf-8") as handle:
+            line = handle.readline().strip()
+    except (OSError, UnicodeDecodeError):
+        return True
+    if not line.startswith("gitdir:"):
+        return True
+    return under_root(os.path.join(os.path.dirname(marker), line[len("gitdir:"):].strip()), common)
+
+
+def stays_in_known_directories(segment, parsed):
+    if not changes_directory(segment) and not LOCATOR_TEXT.search(segment.source):
+        return True
+    tokens = shell_tokens(segment.source)
+    if tokens is None or (changes_directory(segment) and cd_target(segment, False) is None):
+        return False
+    locators = [token for previous, token in zip([""] + tokens, tokens) if previous in LOCATOR_OPTIONS] + \
+        [value for name, has_value, value in (token.partition("=") for token in tokens)
+         if has_value and name in LOCATOR_OPTIONS] + (cd_operands(segment) if changes_directory(segment) else [])
+    return all(known_outside_directory(word, segment, parsed) for word in locators)
+
+
+def known_outside_directory(word, segment, parsed):
+    def literal(match):
+        value = literal_value(match.group(1) or match.group(2), segment, parsed)
+        return "$" if value is None else value
+    expanded = VARIABLE_REFERENCE.sub(literal, word)
+    if not LITERAL_PATH.fullmatch(expanded):
+        return False
+    directories = [resolve_directory(expanded, base) for base in segment.cwds or (segment.cwd,)]
+    return all(directory is not None and not inside_claude_checkout(directory) for directory in directories)
+
+
+def literal_value(name, segment, parsed):
+    if re.search(rf"\b(?:{VARIABLE_BINDERS})\b[^;&|\n]*\b{re.escape(name)}\b", parsed.cmd):
+        return None
+    assigned = [other for other in parsed.segments if name in other.assigns]
+    if len(assigned) != 1 or assigned[0].words:
+        return None
+    binder = next((i for i, other in enumerate(parsed.top) if other is assigned[0]), None)
+    user = next((i for i, other in enumerate(parsed.top) if other is segment), None)
+    if binder is None or user is None or binder >= user:
+        return None
+    before, after = parsed.separators[:binder], parsed.separators[binder]
+    if any(set(separator) - {";", "\n"} for separator in before) or re.search(r"[|&]", re.sub(r"&&|\|\|", "", after)):
+        return None
+    value = assigned[0].assigns[name]
+    return value if value.startswith("/") and LITERAL_PATH.fullmatch(value) else None
 
 
 def mentions_cdpath(text):
@@ -2729,7 +2871,8 @@ def main_checkout_calls(parsed, budget):
     breaches = [(segment, call, main_checkout_breach(call)) for segment, call in calls
                 if call and not PUSH_SUBCOMMAND.fullmatch(call.subcommand)]
     return [MainCheckoutCall(segment, call, breach) for segment, call, breach in breaches
-            if breach and (call.unresolved or any(in_main_checkout(repo, budget) for repo in call.repos))]
+            if breach and ((call.unresolved and (parsed.reaches_main_checkout or call.subcommand == "merge")) or
+                           any(in_main_checkout(repo, budget) for repo in call.repos))]
 
 
 def moves_branch(call):
@@ -3275,14 +3418,17 @@ def pattern_kind(pattern, tree, roots):
 
 
 def target_kind(target, segment, parsed):
+    risky = parsed.reaches_main_checkout or names_protected_file(target.word)
     if target.undetermined:
-        return target.undetermined
+        return target.undetermined if risky else None
     roots = protected_roots()
     named = PROTECTED_COMPONENT.search(target.word)
     for base in target_bases(target, segment):
         path = resolve_word(target.word, base)
         if path is None and unresolvable(target.word, base):
-            return UNDETERMINED_WRITE
+            if risky:
+                return UNDETERMINED_WRITE
+            continue
         if path is None:
             kind = PROTECTED_DENIAL if dynamic_reaches(target.word, base, named, [r.path for r in roots]) else None
         else:
@@ -3290,6 +3436,10 @@ def target_kind(target, segment, parsed):
         if kind:
             return kind
     return None
+
+
+def names_protected_file(word):
+    return bool(PROTECTED_COMPONENT.search(word)) or word.casefold().endswith(TRANSCRIPT_SUFFIX)
 
 
 def transcript_kind(target, segment, parsed):
@@ -3338,6 +3488,7 @@ def refers_transcripts(code, cwd):
         (in_transcripts(cwd) and TRANSCRIPT_SUFFIX in folded)
 
 
+@functools.lru_cache(maxsize=4096)
 def interpreter_name(word):
     base = command_name(word)
     return next((name for name in INLINE_CODE_FLAGS if re.fullmatch(rf"{name}[\d.]*", base)), None)
@@ -3382,7 +3533,7 @@ def write_hit(parsed, rule):
     shaped = [text for text in parsed.opaque if WRITE_SHAPE.search(text)]
     if any(rule.opaque(text, parsed.cwd) for text in shaped):
         return Hit(rule.headline, None)
-    if shaped and rule.opaque_unknown:
+    if shaped and rule.opaque_unknown and parsed.reaches_main_checkout:
         return Hit(rule.opaque_unknown, None)
     for segment in parsed.segments:
         kind = next((k for k in (rule.target(t, segment, parsed) for t in write_targets(segment)) if k), None)
@@ -3402,19 +3553,33 @@ def segment_text(segment):
 
 
 def migration_exempt(segment):
-    """R16 豁免（a）唯讀、編輯、檔案操作、cd、diff、不帶覆寫設定的 git、不帶 `-exec` 類旗標的 go 工具鏈；（b）測試或
-    檢查的執行。帶命令替換的段、只有賦值的段一律不豁免；賦值是執行類環境變數或帶 migration 套用語意時也不豁免。"""
-    if SUBSTITUTION.search(segment_text(segment)):
-        return False
+    """R16 豁免（a）唯讀、檢視、輸出文字、編輯、檔案操作、cd、diff、不帶覆寫設定的 git、不帶 `-exec` 類旗標的 go
+    工具鏈；（b）測試或檢查的執行。命令替換的內文另成巢狀段自己判。只有賦值的段一律不豁免；賦值是執行類環境變數或帶
+    migration 套用語意時也不豁免。"""
     if not segment.words:
         return not segment.assigns
     exempt = command_exempt(segment)
     return exempt and not any(assignment_runs_migration(name, value) for name, value in segment.assigns.items())
 
 
+def container_cli(words):
+    name, args = command_name(words[0]), words[1:]
+    if name in CONTAINER_CLIS and args[:1] == ["compose"]:
+        return "docker-compose", args[1:]
+    return name, args
+
+
+def views_containers(words):
+    name, args = container_cli(words)
+    if name == "docker-compose":
+        return operands(args, COMPOSE_VALUED)[:1] in [[view] for view in COMPOSE_VIEWS]
+    views = CONTAINER_VIEWS if name in CONTAINER_CLIS else KUBECTL_VIEWS if name == "kubectl" else frozenset()
+    return args[:1] in [[view] for view in views]
+
+
 def command_exempt(segment):
     head, args = head_of(segment), segment.words[1:]
-    if head in MIGRATION_EXEMPT_HEADS or records_gate_evidence(segment.words):
+    if head in MIGRATION_EXEMPT_HEADS or records_gate_evidence(segment.words) or views_containers(segment.words):
         return True
     if head in AWKS:
         program = awk_program(segment)
@@ -3505,28 +3670,218 @@ def names_migration(word, applying=False):
     return bool(pieces & MIGRATION_TOKENS) and (applying or not pieces <= MIGRATION_NOUNS)
 
 
-def runs_migration_tool(segment, readonly):
-    if head_of(segment) in TEXT_COMMANDS:
-        return any(writes_file(r) for r in segment.redirects) and migration_text(" ".join(segment.words[1:]))
-    scripts = {script.text for script in nested_scripts(segment)}
-    words = [w for index, w in enumerate(segment.words) if w not in scripts and index not in readonly] + \
-        [part for item in segment.assigns.items() for part in item]
-    applying = acts_beyond_checking(segment.words + [f"{name}={value}" for name, value in segment.assigns.items()])
-    return any(names_migration(word, applying) for word in words)
+def is_prose(word):
+    return bool(re.search(r"\s", word))
 
 
-def runs_sql_migration(segment, parsed, readonly):
-    if not is_sql_client(segment.words[0]):
+def reads_as_command(word):
+    tokens = shell_tokens(word)
+    if not tokens:
         return False
-    own = segment._replace(words=[w for index, w in enumerate(segment.words) if index not in readonly])
-    texts = [segment_text(other) for other in parsed.segments if other is not segment] + \
-        [segment_text(own), segment.cwd or ""] + parsed.opaque + [doc.body for doc in parsed.heredocs.fed if doc.scanned]
+    return (tokens[0] in PROSE_RUNNERS or "/" in tokens[0] or names_migration(tokens[0])
+            or bool(re.search(r"&&|\|\||[;|]", word)))
+
+
+def runs_migration_tool(segment, parsed):
+    scripts = {script.text for script in nested_scripts(segment)}
+    head, rest = segment.words[0], segment.words[1:]
+    every_word = bool(re.search(r"[$`]", head))
+    prose = [w for w in rest if w not in scripts and is_prose(w)]
+    words = [head] + [w for w in rest if w not in scripts and (every_word or not is_prose(w))] + \
+        [part for item in segment.assigns.items() for part in item if not is_prose(part)] + \
+        head_variable_values(segment, parsed)
+    applying = acts_beyond_checking(segment.words + [f"{name}={value}" for name, value in segment.assigns.items()])
+    programs = inline_code(segment) + [program for program in [awk_program(segment)] if program is not None]
+    return any(names_migration(word, applying) for word in words) or any(map(code_runs_migration, programs)) or \
+        any(script_names_migration(source, applying) for source in script_sources(segment)) or \
+        any(migration_hit(parse(word, segment.cwd)) for word in prose if reads_as_command(word)) or \
+        (segment.nested and "supabase" in segment.source.casefold() and supabase_text(segment_text(segment)))
+
+
+def script_names_migration(source, applying):
+    if TEST_FILE.fullmatch(os.path.basename(source)):
+        return False
+    return names_migration(source, applying) or bool(MIGRATION_PATH.search(os.path.dirname(source)))
+
+
+def head_variable_values(segment, parsed):
+    names = {a or b for a, b in VARIABLE_REFERENCE.findall(segment.words[0])}
+    if not names:
+        return []
+    return [value for other in parsed.segments for name, value in other.assigns.items() if name in names]
+
+
+def script_sources(segment):
+    head, args = head_of(segment), segment.words[1:]
+    if head not in SCRIPT_EVALUATORS and not interpreter_name(head):
+        return []
+    flags = r"-[A-Za-z]*c[A-Za-z]*" if head in SHELLS else r"-[A-Za-z]*[ce][A-Za-z]*"
+    inline = any(re.fullmatch(flags, arg) for arg in args)
+    return ([] if inline else operands(args)[:1]) + \
+        [redirect.target for redirect in segment.redirects if redirect.op in ("<", "<<<", "<>")]
+
+
+def code_runs_migration(code):
+    return bool(MIGRATION_TOOL_IN_CODE.search(code)) or supabase_text(code) or \
+        (bool(MIGRATION_PATH.search(code)) and bool(CODE_RUNS_PROGRAMS.search(code)))
+
+
+def runs_sql_migration(segment, origin, scope):
+    options = SQL_CLIENT_OPTIONS[command_name(segment.words[0])]
+    statements = inline_sql_values(options, segment.words, 1)
+    reads_input = any("<" in redirect.op for redirect in segment.redirects)
+    if not statements or reads_input or scope.output_executed or not output_stays_text(origin, scope.parsed) or \
+            any(SQL_FILE_INCLUDE.match(part.strip()) for sql in statements for part in sql.split(";")):
+        return sql_context_mentions_migration(segment, scope.parsed)
+    writes = [sql for sql in statements if not readonly_sql(sql, options)]
+    return any(MIGRATION_PATH.search(sql) for sql in writes) or \
+        (any(re.search(r"[$`]", sql) for sql in writes) and sql_context_mentions_migration(segment, scope.parsed))
+
+
+def output_stays_text(origin, parsed):
+    index = next((i for i, segment in enumerate(parsed.segments) if segment is origin), None)
+    if origin.nested or index is None:
+        return False
+    receivers = []
+    while parsed.segments[index].piped:
+        index += 1
+        if index == len(parsed.segments):
+            return False
+        receivers.append(parsed.segments[index])
+    return all(map(text_consumer, receivers))
+
+
+def text_consumer(segment):
+    name = command_name(segment.words[0]) if segment.words else ""
+    if name not in TEXT_CONSUMERS or segment.assigns or segment.wrapped or segment.forwarded:
+        return False
+    if name == "cat" and segment.redirects or any(writes_file(redirect) for redirect in segment.redirects):
+        return False
+    return not (name == "sort" and any(word.startswith(("-o", "--output")) for word in segment.words[1:]))
+
+
+def sql_context_mentions_migration(segment, parsed):
+    texts = [segment_text(other) for other in parsed.segments] + [segment_text(segment)] + \
+        [cwd or "" for cwd in segment.cwds or (segment.cwd,)] + parsed.opaque + \
+        [doc.body for doc in parsed.heredocs.fed if doc.scanned]
     return any(MIGRATION_PATH.search(text) for text in texts)
 
 
-class SqlValue(NamedTuple):
-    index: int
-    value: str
+def skip_options(args, valued):
+    index = 0
+    while index < len(args) and args[index].startswith("-") and args[index] != "-":
+        index += 2 if args[index] in valued else 1
+    return args[index:]
+
+
+class ContainerCall(NamedTuple):
+    command: list
+    labels: list
+    container: Optional[str]
+
+
+def container_call(words):
+    name, args = container_cli(words)
+    if name == "kubectl":
+        args = skip_options(args, KUBECTL_VALUED)
+        if args[:1] != ["exec"]:
+            return None
+        rest = skip_options(args[1:], KUBECTL_VALUED)
+        command = args[args.index("--") + 1:] if "--" in args else rest[1:]
+        return ContainerCall(command, [], rest[0] if rest else None)
+    if name == "docker-compose":
+        args = skip_options(args, COMPOSE_VALUED)
+    elif name not in CONTAINER_CLIS:
+        return None
+    if args[:1] not in (["exec"], ["run"]):
+        return None
+    rest = skip_options(args[1:], CONTAINER_VALUED)
+    entrypoint = option_values(args[1:len(args) - len(rest)], "--entrypoint")
+    if args[0] == "run":
+        return ContainerCall(entrypoint[-1:] + rest[1:], rest[:1] + entrypoint, None)
+    return ContainerCall(entrypoint[-1:] + rest[1:], [], rest[0] if rest else None)
+
+
+def option_values(options, name):
+    values = [options[i + 1] for i, option in enumerate(options[:-1]) if option == name]
+    return values + [option.split("=", 1)[1] for option in options if option.startswith(name + "=")]
+
+
+def known_executable(word):
+    return "/" in word or command_name(word) in SHELLS or is_sql_client(word) or bool(interpreter_name(word))
+
+
+def container_migrates(segment, call, scope, origin):
+    if any(names_migration(label) for label in call.labels):
+        return True
+    if not call.command or not known_executable(call.command[0]):
+        words = [word for word in segment.words if word != call.container]
+        return any(migration_words(word) for word in words)
+    inner = make_segment(segment.cwd, call.command)._replace(
+        redirects=segment.redirects, cwds=segment.cwds, piped=segment.piped, nested=segment.nested)
+    return segment_migrates(inner, scope, origin) or \
+        any(migration_hit(parse(script.text, None)) for script in nested_scripts(inner))
+
+
+class MigrationScope(NamedTuple):
+    parsed: Parsed
+    output_executed: bool
+    scripts_run: frozenset
+
+
+def scripts_run(parsed):
+    found = set()
+    for segment in parsed.segments:
+        head = head_of(segment)
+        runs_operand = head in SCRIPT_EVALUATORS or interpreter_name(head)
+        found |= {os.path.normpath(word) for word in (operands(segment.words[1:])[:1] if runs_operand
+                                                       else segment.words[:1])}
+    return frozenset(found)
+
+
+def writes_script_with_migration(segment, scope):
+    written = {os.path.normpath(r.target) for r in segment.redirects if writes_file(r)}
+    texts = [segment_text(segment)] + [doc.body for doc in scope.parsed.heredocs.fed]
+    return bool(written & scope.scripts_run) and any(map(migration_text, texts))
+
+
+def segment_migrates(segment, scope, origin=None):
+    if not segment.words:
+        return False
+    origin = origin or segment
+    call = container_call(segment.words)
+    if call is not None:
+        return container_migrates(segment, call, scope, origin)
+    if writes_script_with_migration(segment, scope):
+        return True
+    if migration_exempt(segment):
+        return False
+    if is_sql_client(segment.words[0]):
+        return runs_sql_migration(segment, origin, scope)
+    return runs_migration_tool(segment, scope.parsed)
+
+
+def pipe_receivers(segments):
+    for index, segment in enumerate(segments):
+        if segment.piped:
+            receiver = index + 1 + (len(exec_clauses(segment.words)) if head_of(segment) == "find" else 0)
+            yield from segments[receiver:receiver + 1]
+
+
+def executes_piped_output(parsed):
+    return any(not migration_exempt(receiver) for receiver in pipe_receivers(parsed.segments))
+
+
+def fed_body_migrates(doc, output_executed):
+    if interpreter_name(doc.receiver):
+        return code_runs_migration(doc.body)
+    if doc.receiver in MIGRATION_EXEMPT_HEADS and not output_executed:
+        return False
+    return migration_text(doc.body)
+
+
+def supabase_exempt(segment):
+    return migration_exempt(segment) and not SUBSTITUTION.search(segment_text(segment))
 
 
 class SqlOption(NamedTuple):
@@ -3535,29 +3890,8 @@ class SqlOption(NamedTuple):
     attached: str = ""
 
 
-def readonly_sql_indexes(words):
-    client = sql_client_index(words)
-    if client is None:
-        return frozenset()
-    options = SQL_CLIENT_OPTIONS[command_name(words[client])]
-    values = inline_sql_values(options, words, client + 1)
-    return frozenset(sql.index for sql in values or [] if readonly_sql(sql.value, options))
-
-
 def is_sql_client(word):
     return command_name(word) in SQL_CLIENTS
-
-
-def sql_client_index(words):
-    if is_sql_client(words[0]):
-        return 0
-    if command_name(words[0]) != "docker" or words[1:2] != ["exec"]:
-        return None
-    container = 3 if words[2:3] and words[2] in DOCKER_EXEC_FLAGS else 2
-    client = container + 1
-    if client < len(words) and not words[container].startswith("-") and is_sql_client(words[client]):
-        return client
-    return None
 
 
 def inline_sql_values(options, words, start):
@@ -3573,7 +3907,7 @@ def inline_sql_values(options, words, start):
         if option is None or (option.takes_next and index == len(words)):
             return None
         if option.carries_sql:
-            found.append(SqlValue(index, words[index]) if option.takes_next else SqlValue(index - 1, option.attached))
+            found.append(words[index] if option.takes_next else option.attached)
         index += option.takes_next
     return found
 
@@ -3606,28 +3940,31 @@ def short_sql_options(options, letters):
     return SqlOption(False, False) if letters else None
 
 
-def readonly_sql(value, options):
-    statement = value.strip()
+def readonly_statement(statement):
     return bool(READONLY_SQL_START.match(statement)) and not EXPLAIN_EXECUTES.match(statement) and \
-        not SQL_ESCAPES_READONLY.search(value) and not (options.client_syntax and options.client_syntax.search(value))
+        not (re.match(r"WITH\b", statement, re.IGNORECASE) and CTE_MODIFIES.search(statement))
+
+
+def readonly_sql(value, options):
+    statements = [statement.strip() for statement in value.split(";") if statement.strip()]
+    return bool(statements) and all(map(readonly_statement, statements)) and not SQL_ESCAPES_READONLY.search(value) \
+        and not (options.client_syntax and options.client_syntax.search(value))
 
 
 def migration_hit(parsed):
     if any(migration_text(text) for text in parsed.opaque):
         return Hit(MIGRATION_DENIAL, None)
-    pipes_output = any(segment.piped for segment in parsed.segments)
-    for segment in parsed.segments:
-        if not segment.words or migration_exempt(segment):
-            continue
-        readonly = frozenset() if pipes_output else readonly_sql_indexes(segment.words)
-        if runs_migration_tool(segment, readonly) or runs_sql_migration(segment, parsed, readonly):
-            return Hit(MIGRATION_DENIAL, segment)
+    output_executed = executes_piped_output(parsed)
+    scope = MigrationScope(parsed, output_executed, scripts_run(parsed))
+    found = next((segment for segment in parsed.segments if segment_migrates(segment, scope)), None)
+    if found:
+        return Hit(MIGRATION_DENIAL, found)
     for pipeline in parsed.pipelines:
-        if not all(migration_exempt(part) for part in pipeline) and \
+        if not all(map(supabase_exempt, pipeline)) and \
                 supabase_text(" | ".join(segment_text(part) for part in pipeline)):
             return Hit(MIGRATION_DENIAL, None)
-    bodies = [doc.body for doc in parsed.heredocs.fed if doc.scanned]
-    return Hit(MIGRATION_DENIAL, None) if any(migration_text(body) for body in bodies) else None
+    fed = [doc for doc in parsed.heredocs.fed if doc.scanned]
+    return Hit(MIGRATION_DENIAL, None) if any(fed_body_migrates(doc, output_executed) for doc in fed) else None
 
 
 def waives(segment):
@@ -3806,6 +4143,33 @@ def hit_denial(parsed, hit, approvable):
     return Denial(deny_reason(hit.headline, *handoff(parsed, hit.segment)), approvable)
 
 
+def opaque_git_may_harm(text, parsed):
+    return parsed.reaches_main_checkout or bool(re.search(r"push", text, re.IGNORECASE)) or \
+        bool(OPAQUE_GIT_HAZARD.search(text)) or not opaque_git_readonly(text)
+
+
+def opaque_git_readonly(text):
+    for match in OPAQUE_GIT.finditer(text):
+        rest = text[match.end():]
+        if rest[:1] and not re.match(r"[\s;|&)]", rest):
+            return False
+        args = re.split(r"[;|&()\n]", rest, maxsplit=1)[0].split()
+        while args and args[0].startswith("-"):
+            args = args[2:] if args[0] in OPAQUE_GIT_VALUED_GLOBALS else args[1:]
+        if not args or not readonly_git_words(args):
+            return False
+    return True
+
+
+def readonly_git_words(args):
+    subcommand, rest = args[0], args[1:]
+    if any(arg == "-o" or arg.startswith("--output") for arg in rest):
+        return False
+    if subcommand == "branch":
+        return not rest or (rest[0] in ("--list", "-l") and not any(arg.startswith("-") for arg in rest[1:]))
+    return subcommand in OPAQUE_GIT_READONLY
+
+
 def gate_denials(parsed, readonly, push, main_denials):
     hit = waive_hit(parsed)
     denials = ([hit_denial(parsed, hit, True)] if hit else []) + main_denials
@@ -3816,7 +4180,7 @@ def gate_denials(parsed, readonly, push, main_denials):
     if push:
         reason = deny_reason(push.headline.format(push.status.value), push.next_step, *push.lines)
         denials.append(Denial(reason, push.approvable))
-    if any(OPAQUE_GIT.search(text) for text in parsed.opaque):
+    if any(OPAQUE_GIT.search(text) and opaque_git_may_harm(text, parsed) for text in parsed.opaque):
         denials.append(Denial(deny_reason(OPAQUE_GIT_DENIAL, MIKE_REVIEW), False))
     hazard = git_hazard_hit(parsed)
     denials += [hit_denial(parsed, hazard, False)] if hazard else []
@@ -3922,8 +4286,7 @@ def main():
         decide("deny", blocked)
     readonly = simple_readonly(cmd)
     forms = push_forms(parsed, budget) if parsed else set()
-    pushing = bool(forms)
-    push = push_gate(parsed, budget, forms) if pushing else None
+    push = push_gate(parsed, budget, forms) if forms else None
     merge_decision = merge_gate(parsed, budget) if parsed else None
     main_denials = main_checkout_denials(parsed, merge_decision, budget) if parsed else []
     denials = gate_denials(parsed, readonly, push, main_denials) if parsed else []
@@ -3940,9 +4303,6 @@ def main():
 
     if merge_decision:
         decide(*merge_decision)
-    cleared = pushing and push_cleared(push)
-    if not too_long and not cleared and (re.search(GIT_WORD + r"\s+push\b", cmd) or re.search(PUSH_RE, cmd)):
-        decide("ask", PUSH_MENTION_ASK)
 
     # 強制詢問：git reset --hard（丟棄工作區與 index）
     if re.search(GIT_WORD + r"\s+reset\s+(-\w+\s+)*--hard\b", cmd):

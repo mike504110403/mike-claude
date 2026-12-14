@@ -1,6 +1,6 @@
 ---
 name: browser-tools
-description: 瀏覽器與桌面自動化工具選擇的唯一 source（playwright-cli／Playwright MCP／chrome-devtools MCP／T3 內嵌瀏覽器（preview）／Computer Use 原生 app 代操）。ui-reviewer、/auto-e2e、/diagnose、/verify、/local-stack、/crawl4ai 涉及瀏覽器時引用；大腦要開瀏覽器給 Mike 看、或選自動化工具時載入。
+description: 瀏覽器與桌面自動化工具選擇的唯一 source（playwright-cli／Playwright MCP／chrome-devtools MCP／T3 內嵌瀏覽器（preview）／Computer Use 原生 app 代操）。/auto-e2e、/work、/local-stack 涉及瀏覽器時引用；大腦要開瀏覽器給 Mike 看、或選自動化工具時載入。
 ---
 
 # /browser-tools — 瀏覽器工具鏈
@@ -12,7 +12,7 @@ description: 瀏覽器與桌面自動化工具選擇的唯一 source（playwrigh
 - **預設 playwright-cli**：流程已知、要寫成可重跑的 test、CI 會執行、單純跑一次表單／頁面驗證。
 - **改用 Playwright MCP**：不確定頁面結構、要來回試探元素、需要完整 accessibility tree 做 self-healing 或跨步驟 diff。探索完把步驟收斂回 playwright-cli script 或 Playwright Test，探索 session 不長期跑。
 - 判斷不出 → 先 `playwright-cli snapshot` 看一次結構，真的需要即時推理再切 MCP。
-- **截圖一律存檔、不進大腦 context**（唯一依據全域「Context 預算紀律」截圖列）：存檔後交 subagent 判讀。
+- **截圖一律存檔、不進大腦 context**（全域 CLAUDE.md「判斷原則」）：存檔後交 subagent 判讀。
 - **大腦不呼叫 `playwright-cli show --annotate`**——標註截圖會直接回傳呼叫者，繞過上一條。要 UI 回饋：**請 Mike 給截圖檔案路徑**。不改派 subagent 跑它（互動式，要 Mike 在瀏覽器上畫框，subagent 背景跑 Mike 不會知道）。
 - 測試帳號／登入 session：一律用獨立測試帳號的 storage state（`state-save`／`state-load`），不用 persistent profile 殘留登入態。
 - 多 agent 並行各用具名 session（`playwright-cli -s=<agent名>`），不共用預設 session。

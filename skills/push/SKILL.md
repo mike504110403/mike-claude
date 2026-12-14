@@ -5,7 +5,7 @@ description: 把本地累積成果推上 remote 的收尾流程：盤點 → 授
 
 # /push — push 前批次收尾
 
-推到正式分支（`~/.claude/hooks/prod_targets.json` 列的分支）是全域規則裡唯一必經 Mike 明確授權的動作；其他分支證據齊由大腦直接推。
+何時推由 Mike 決定（說「推」；公司 repo 說「推上」）。推的時候：非正式分支證據齊由大腦直接推；正式分支（`~/.claude/hooks/prod_targets.json` 列的分支）另要 Mike 明確授權。
 
 ## 公司 repo（`~/.claude/hooks/branch_policy.json` 內為雙站；單站見 /feature-flow「公司 repo（單站）」）
 
@@ -18,14 +18,14 @@ description: 把本地累積成果推上 remote 的收尾流程：盤點 → 授
 
 ## 流程
 
-1. **盤點**：`~/.claude/bin/push-plan snapshot --repo <主checkout> --branch <分支>` 列出即將推上去的 commit 並存快照（最後一行是建議的 push 指令，以 hash 為 src），逐條附一句改動摘要，回報 Mike；含前端需求 ≥2 個時附一句組合態加測提醒。快照＝Mike 看過的凍結內容：步驟 4 由大腦親跑 `push-plan check` 比對，快照後分支又前進 → **把差異回報 Mike、經同意才重跑 snapshot**，不得自行重拍快照繞過。
-2. **發現問題** → 依分流開 /diagnose 或 /direct 修復，修完回到步驟 1 重新盤點。
+1. **盤點**：`~/.claude/bin/push-plan snapshot --repo <主checkout> --branch <分支>` 列出即將推上去的 commit 並存快照（最後一行是建議的 push 指令，以 hash 為 src），逐條附一句改動摘要，回報 Mike；含前端需求 ≥2 個時附一句組合態加測提醒。正式分支的快照＝Mike 看過的凍結內容：步驟 4 由大腦親跑 `push-plan check` 比對，快照後分支又前進 → **把差異回報 Mike、經同意才重跑 snapshot**，不得自行重拍快照繞過。
+2. **發現問題** → 走 /work 修復，修完回到步驟 1 重新盤點。
 3. **push 前置 gate**：
    - **每個要推的分支，推前在本地 build＋test 過**（`go build ./...`＋全套測試綠）——合併/解衝突後沒 build 就推是 CI 掛掉與壞版本上遠端的直接根因。
-   - **/dispatch（含 /diagnose 轉派工）、或含 migration 的改動**：push 前必起 **/local-stack** 完整測過——宣告檔含 `prod_data` 的專案（如彩票）即以 prod 副本起棧，等同上線彩排；彩排不過不推。
+   - **大改、或含 migration 的改動**：push 前必起 **/local-stack** 完整測過——宣告檔含 `prod_data` 的專案（如彩票）即以 prod 副本起棧，等同上線彩排；彩排不過不推。
    - **push 證據**：非正式分支由大腦直接跑（hook 驗證據齊才放行）；正式分支由大腦跑後走問卷核准（經 hook），或由 Mike 以 `!` 執行（不經 hook）；都由大腦在推之前親跑 `gate-evidence check` 驗（步驟 4）。/local-stack 通過後 `~/.claude/bin/gate-evidence record --repo <主checkout> --kind local-stack --note '<結論>'`；`nginx -t` 通過後同上 `--kind nginx-test`。migration 檔要 `db-review`（專案有 `.claude/localstack.json` 才另要 `local-stack`），nginx 檔要 `code-review`＋`nginx-test`；`stage: mvp` 專案不驗。
    - **缺證據 → 補證據，不得繞過**（改 ref、拆批推都算繞過）。`~/.claude/bin/gate-evidence waive --repo <主checkout> --reason '<理由>'` 只有 Mike 裁示才用，由 Mike `!` 執行或問卷核准（hook 一律 deny，reason 附核准題目）。`check` exit 2（無法判定）→ 把輸出回報 Mike 決定，不推。
    - **大腦只跑快照的 push 指令**：hook 只放行單段 `[cd X && ]git -C <主checkout> push <remote> <hash>:<分支>` 推到非正式分支且證據齊（證據缺 deny、不可核准）；正式分支與其他形狀（裸 push、無冒號、多 refspec、帶選項、前後有其他段）一律 deny，只有證據齊且快照一致時 reason 才附核准題目，其餘不可核准；reason 附的閘門判定只是參考（hook 有 6 秒預算，逾時標「無法判定」），以大腦親跑的 `check` 為準。
    - push 指令判定的漏抓見 `hooks/bash_guard.py` 檔頭（通用「已知漏抓」段）；證據比對的已知限制見 `bin/gate-evidence` 檔頭；push 一律單純形式、單獨一次呼叫。
-4. **Mike 說「推」**→ 非正式分支：大腦只跑 `~/.claude/bin/gate-evidence check --repo <主checkout> --ref <hash> --remote <remote>`，exit 0 就跑 `git -C <主checkout> push <remote> <hash>:<分支>`，hook 證據齊直接放行。正式分支：大腦跑 `gate-evidence check` 加 `~/.claude/bin/push-plan check --repo <主checkout> --branch <分支> --remote <remote> --src <hash>`，兩者 exit 0 才跑步驟 1 snapshot 印出的快照 hash 指令 `git -C <主checkout> push <remote> <hash>:<分支>`；被 deny，取 reason 最後附的核准題目 → 原封不動用 AskUserQuestion 問（一題、單選、header `核准`，選項「放行」「不放行」）→ Mike 選放行後 10 分鐘內原樣重跑同一個 Bash 呼叫（`description`、`timeout` 一字不差）；Mike 也可自己以 `!` 執行同一指令。任一不過不推，回報原因。推完大腦跑 `git ls-remote` 比對 hash 驗證落地。feature 分支只有公司 repo 推（形狀見上），個人 repo 與 `~/.claude` 永不推。
-5. **收尾**：改動涉及 API 且有 `bruno/` → /bruno-sync；順手檢查 wip.md「待 Mike 裁示」區與 `~/.claude/ledgers/` 相關 repo 的標紅既有雷、`~/.claude/proposals/` 未裁的 rules-ttl 提案——人都到場了，把攢的裁決題一次裁掉；順帶核一次**模型重測門檻**（判定與門檻唯一依據全域「模型選配」大腦列，不在此重抄）；`~/.claude/maps/` 有該 repo map 的順帶過一眼「最後核對」戳，明顯過期（落後本批改動）就補 delta。
+4. **推**：非正式分支由大腦直接推（公司 repo 等「推上」）——只跑 `~/.claude/bin/gate-evidence check --repo <主checkout> --ref <hash> --remote <remote>`，exit 0 就跑 `git -C <主checkout> push <remote> <hash>:<分支>`，hook 證據齊直接放行。正式分支（Mike 授權後）：大腦跑 `gate-evidence check` 加 `~/.claude/bin/push-plan check --repo <主checkout> --branch <分支> --remote <remote> --src <hash>`，兩者 exit 0 才跑步驟 1 snapshot 印出的快照 hash 指令 `git -C <主checkout> push <remote> <hash>:<分支>`；被 deny，取 reason 最後附的核准題目 → 原封不動用 AskUserQuestion 問（一題、單選、header `核准`，選項「放行」「不放行」）→ Mike 選放行後 10 分鐘內原樣重跑同一個 Bash 呼叫（`description`、`timeout` 一字不差）；Mike 也可自己以 `!` 執行同一指令。任一不過不推，回報原因。推完大腦跑 `git ls-remote` 比對 hash 驗證落地。feature 分支只有公司 repo 推（形狀見上），個人 repo 與 `~/.claude` 永不推。
+5. **收尾**：改動涉及 API 且有 `bruno/` → /bruno-sync；順手檢查 wip.md「等 Mike 決定」與 `~/.claude/ledgers/` 相關 repo 的高風險既有雷——人都到場了，把攢的裁決題一次裁掉；`~/.claude/proposals/` 的 rules-ttl 提案只在 Mike 問「還有什麼可以優化」時才看；`~/.claude/maps/` 有該 repo map 的順帶過一眼「最後核對」戳，明顯過期（落後本批改動）就補 delta。

@@ -27,9 +27,7 @@ description: 整理「待上線／待更新清單」的固定輸出格式（更�
 1. **build／test**：每個要更新的 repo 開 detached worktree（`git -C <主checkout> worktree add --detach ../<repo>-rel-<日期> <tag>`），照 /work「驗收」的改動面證據跑：Go 走 `~/.claude/bin/verify-run --repo <worktree> --key <repo>`，只看 NEW；Vue 跑 typecheck 與 build，對照既有錯誤數。不帶 DSN 會 SKIP 的真 MySQL 測試另外帶 DSN 跑一次。做完移除 worktree。
 2. **migration 彩排**（有新 migration 或手動 DDL 才做）：
    - 資料來源用地端未動過的 prod 副本 3312（`lottery_mysql_dev_base`，見 /lottery-proddata），不連 RDS、不用已被地端測試改過的 3310。
-   - 起與 prod 同版本的 MySQL 臨時容器（目前 8.4.8、sql_mode `NO_ENGINE_SUBSTITUTION`）匯入，大表只帶 schema。
-   - 先補 base 副本之後 prod 已手動跑過的 DDL，再跑這次的手動 DDL，然後從 tag worktree 起 platform 跑 migration，等 log 出現「资料库迁移完成」，逐條核對這批 migration 的結果。
-   - 範本：`/Users/mike/Documents/kabo/lottery/.rehearsal-20261213/`（`dump.sh`、`rehearse.sh`、`platform-rehearsal.yml`），複製後改 `SRC`、容器名與補跑的 DDL。做完刪容器、dump、binary；副本內含真實會員資料，只留地端。
+   - 用 `~/.claude/bin/release-rehearse`（用法見檔頭）：新開 `/Users/mike/Documents/kabo/lottery/.rehearsal-<日期>/`，從上次的彩排目錄複製 `platform-rehearsal.yml`；`dump` 後 `run --src <tag worktree> --ddl <base 之後 prod 已手動跑過的 DDL> --ddl <這批的手動 DDL> --checks <這批 migration 的核對 SQL>`，`--image` 對齊 prod 的 MySQL 版本（目前 8.4.8，即預設值）。`run` 會跑 migration，交 Mike `!` 執行；大腦判讀 `result.txt`、`migrate-log.txt`，再 `clean`。副本內含真實會員資料，只留地端。
 3. 驗完才補打的 tag，跟已驗的 commit 比 tree（`git diff <已驗commit> <tag>` 為空）且沒有新 migration，可沿用前次結果，回報時寫明依據。
 
 ## 輸出格式（固定）

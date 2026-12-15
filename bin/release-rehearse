@@ -1,0 +1,408 @@
+#!/usr/bin/env python3
+"""release-rehearse — 彩票發版前的 migration 彩排（/release-summary「發版前驗證」第 2 步）。
+
+用法：
+  release-rehearse dump  <工作目錄>
+  release-rehearse run   <工作目錄> --src <tag worktree> [--ddl <檔>]... [--checks <檔>] [--port 3320]
+                         [--name lottery-rehearsal] [--image mysql:8.4.8] [--timeout 600]
+  release-rehearse clean <工作目錄> [--name lottery-rehearsal]
+
+dump：從 127.0.0.1:3312 的 base 副本拉小表結構＋資料、大表只拉結構，寫進工作目錄（先刪舊 dump，兩份都寫成 .partial，全部成功才換名）。
+run：起臨時 MySQL 容器匯入 dump → 關三方商、清系統 GA → 依序套 --ddl（先補 base 之後 prod 已手動跑過的，再放這批的手動 DDL）
+     → 在 tag worktree build platform，用工作目錄的 platform-rehearsal.yml 起 platform 跑 migration → 寫 result.txt 與 migrate-log.txt。
+     yml 的 Mysql 區塊只接受 Master／Slave 兩層純量寫法，每個子區塊的 Host 都必須是 127.0.0.1:<--port>，否則不起容器；
+     傳給 platform 的環境會剔除 MYSQL__*，再把每個子區塊的 Host 用 MYSQL__<子區塊>__HOST 強制指到臨時容器。
+     --checks 檔以「--- 標題」行分段，每段是一句唯讀 SQL。migration 完成 exit 0，失敗、逾時或 platform 先退出 exit 1，前置錯誤 exit 2。
+     --image 要對齊 prod 的 MySQL 版本。
+clean：刪臨時容器、dump 與 platform binary（含真實會員資料），留 result.txt、migrate-log.txt、platform.log。
+"""
+import argparse
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+
+DB = "lottery"
+BASE_PORT = 3312
+LOCAL_PWD = "0000"
+DEFAULT_NAME = "lottery-rehearsal"
+BIG_TABLES = [
+    "bet_record", "rebate_record", "game_issue", "user_logs", "provider_bet_record",
+    "_bak_m6_provider_backfill_20261017", "user_daily_balance", "user_wallet_record",
+    "provider_rebate_record", "turnover_bets", "user_login_records",
+]
+DUMP_FILES = ("small.sql", "big-schema.sql")
+DUMP_TRAILER = b"-- Dump completed"
+CONFIG_NAME = "platform-rehearsal.yml"
+DONE_MARK = "资料库迁移完成"
+FAIL_MARK = "资料库迁移失败"
+MYSQLDUMP_FALLBACKS = ("/opt/homebrew/opt/mysql-client/bin/mysqldump", "/usr/local/opt/mysql-client/bin/mysqldump")
+TOP_KEY = re.compile(r"^[A-Za-z][A-Za-z0-9_]*:(\s|$)")
+SUB_BLOCK = re.compile(r"^  (Master|Slave):\s*(#.*)?$")
+FIELD = re.compile(r"^    (Host|Username|Password|Database|Port):\s*(.*?)\s*(\s#.*)?$")
+UNSAFE_VALUE = re.compile(r"^[\[{&*!|>]|^<<|^$")
+
+
+def die(message):
+    print("release-rehearse: " + message, file=sys.stderr)
+    sys.exit(2)
+
+
+def rehearsal_name(value):
+    if "rehearsal" not in value or not re.fullmatch(r"[A-Za-z0-9_-]+", value):
+        raise argparse.ArgumentTypeError("--name 必須含 rehearsal 且只用英數、底線、連字號，避免刪到其他容器")
+    return value
+
+
+def workdir_path(raw):
+    path = os.path.realpath(raw)
+    if not os.path.isdir(path):
+        die("工作目錄不存在：%s" % path)
+    return path
+
+
+def find_mysqldump():
+    found = shutil.which("mysqldump")
+    if found:
+        return found
+    for candidate in MYSQLDUMP_FALLBACKS:
+        if os.access(candidate, os.X_OK):
+            return candidate
+    die("找不到 mysqldump（brew install mysql-client）")
+
+
+def cmd_dump(args):
+    work = workdir_path(args.workdir)
+    dump = find_mysqldump()
+    env = dict(os.environ, MYSQL_PWD=LOCAL_PWD)
+    common = [
+        dump, "-h", "127.0.0.1", "-P", str(BASE_PORT), "-u", "root", "--single-transaction",
+        "--skip-lock-tables", "--set-gtid-purged=OFF", "--no-tablespaces", "--default-character-set=utf8mb4",
+    ]
+    ignore = ["--ignore-table=%s.%s" % (DB, table) for table in BIG_TABLES]
+    steps = [
+        ("小表：結構＋資料", common + ignore + [DB], "small.sql"),
+        ("大表：只拉結構", common + ["--no-data", DB] + BIG_TABLES, "big-schema.sql"),
+    ]
+    targets = [os.path.join(work, name) for name in DUMP_FILES]
+    for path in targets + [path + ".partial" for path in targets]:
+        if os.path.exists(path):
+            os.remove(path)
+    for label, argv, name in steps:
+        print("== " + label)
+        partial = os.path.join(work, name) + ".partial"
+        with open(partial, "wb") as out:
+            done = subprocess.run(argv, stdout=out, stdin=subprocess.DEVNULL, env=env)
+        if done.returncode != 0:
+            for path in targets:
+                if os.path.exists(path + ".partial"):
+                    os.remove(path + ".partial")
+            die("mysqldump 失敗（exit %d），這次沒有產出任何 dump" % done.returncode)
+    for path in targets:
+        os.replace(path + ".partial", path)
+        print("   %s  %.1f MB" % (path, os.path.getsize(path) / 1e6))
+    return 0
+
+
+def dump_complete(path):
+    with open(path, "rb") as handle:
+        handle.seek(max(0, os.path.getsize(path) - 4096))
+        return DUMP_TRAILER in handle.read()
+
+
+def mysql_sub_blocks(text, port):
+    blocks, current, inside, seen_top = {}, None, False, 0
+    for number, line in enumerate(text.splitlines(), 1):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if not line[0].isspace():
+            if not TOP_KEY.match(line):
+                raise ValueError("第 %d 行：頂層只接受英數底線的 key（不可有點號、引號、<<、---）" % number)
+            inside = line.split(":", 1)[0].lower() == "mysql"
+            if inside:
+                seen_top += 1
+                if not re.match(r"^Mysql:\s*(#.*)?$", line):
+                    raise ValueError("第 %d 行：Mysql 區塊開頭只接受 `Mysql:`" % number)
+            current = None
+            continue
+        if not inside:
+            continue
+        match = SUB_BLOCK.match(line)
+        if match:
+            current = match.group(1)
+            if current in blocks:
+                raise ValueError("第 %d 行：%s 重複" % (number, current))
+            blocks[current] = []
+            continue
+        match = FIELD.match(line)
+        if not match or current is None:
+            raise ValueError("第 %d 行：Mysql 區塊只接受 Master／Slave 底下的 Host、Username、Password、Database、Port" % number)
+        if UNSAFE_VALUE.search(match.group(2)):
+            raise ValueError("第 %d 行：只接受純量值" % number)
+        if match.group(1) == "Host":
+            blocks[current].append(match.group(2).strip("\"'"))
+    if seen_top != 1:
+        raise ValueError("Mysql 區塊要剛好一個（現在 %d 個）" % seen_top)
+    if not blocks:
+        raise ValueError("Mysql 區塊沒有 Master／Slave")
+    expected = "127.0.0.1:%d" % port
+    for name, hosts in blocks.items():
+        if hosts != [expected]:
+            raise ValueError("%s 的 Host 必須剛好一個 %s，現在是 %s" % (name, expected, hosts or "（沒寫）"))
+    return sorted(blocks)
+
+
+def check_config(path, port):
+    if not os.path.isfile(path):
+        die("缺 %s（從上次的彩排目錄複製）" % path)
+    with open(path, encoding="utf-8") as handle:
+        text = handle.read()
+    try:
+        return mysql_sub_blocks(text, port)
+    except ValueError as error:
+        die("%s：%s" % (path, error))
+
+
+def platform_env(config, blocks, port):
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("MYSQL__")}
+    env["CONFIG_FILE"] = config
+    for name in blocks:
+        env["MYSQL__%s__HOST" % name.upper()] = "127.0.0.1:%d" % port
+    return env
+
+
+def port_in_use(port):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(1)
+        return sock.connect_ex(("127.0.0.1", port)) == 0
+
+
+class Container:
+    def __init__(self, name):
+        self.name = name
+
+    def sql(self, statement=None, stdin_path=None, database=DB, check=True, options=()):
+        argv = ["docker", "exec", "-i", "-e", "MYSQL_PWD=" + LOCAL_PWD, self.name,
+                "mysql", "-uroot", "--default-character-set=utf8mb4", *options]
+        if database:
+            argv.append(database)
+        if statement is not None:
+            argv += ["-e", statement]
+        if stdin_path:
+            with open(stdin_path, "rb") as source:
+                done = subprocess.run(argv, stdin=source, capture_output=True)
+        else:
+            done = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True)
+        output = done.stdout.decode("utf-8", "replace")
+        errors = done.stderr.decode("utf-8", "replace").strip()
+        if done.returncode != 0:
+            if check:
+                die("SQL 失敗（%s）：%s" % (stdin_path or statement, errors))
+            return output + errors
+        return output
+
+    def ready(self):
+        done = subprocess.run(
+            ["docker", "exec", "-e", "MYSQL_PWD=" + LOCAL_PWD, self.name,
+             "mysql", "-h127.0.0.1", "-P3306", "-uroot", "-e", "SELECT 1"],
+            stdin=subprocess.DEVNULL, capture_output=True,
+        )
+        return done.returncode == 0
+
+
+def parse_checks(path):
+    sections, title, lines = [], None, []
+    with open(path, encoding="utf-8") as handle:
+        for line in handle:
+            if line.startswith("--- "):
+                if title is not None:
+                    sections.append((title, "".join(lines).strip()))
+                title, lines = line[4:].strip(), []
+            elif title is not None:
+                lines.append(line)
+    if title is not None:
+        sections.append((title, "".join(lines).strip()))
+    if not sections or any(not statement for _, statement in sections):
+        die("%s 要以「--- 標題」分段且每段有 SQL" % path)
+    return sections
+
+
+def git_head(src):
+    done = subprocess.run(["git", "-C", src, "describe", "--tags", "--always", "--dirty"],
+                          capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    return done.stdout.strip() or "?"
+
+
+def read_marks(log_path):
+    if not os.path.exists(log_path):
+        return None
+    with open(log_path, encoding="utf-8", errors="replace") as handle:
+        text = handle.read()
+    if FAIL_MARK in text:
+        return "失敗"
+    if DONE_MARK in text:
+        return "完成"
+    return None
+
+
+def wait_migration(log_path, process, timeout, clock=time.monotonic, sleep=time.sleep):
+    deadline = clock() + timeout
+    while True:
+        outcome = read_marks(log_path)
+        if outcome:
+            return outcome
+        if process.poll() is not None:
+            return read_marks(log_path) or "platform 先退出（exit %d）" % process.returncode
+        if clock() >= deadline:
+            return "逾時（%d 秒）" % timeout
+        sleep(2)
+
+
+def rehearse(args, work, src, config, blocks, ddl_files, checks, box):
+    deadline = time.monotonic() + 180
+    while not box.ready():
+        if time.monotonic() > deadline:
+            die("容器 180 秒內沒起來")
+        time.sleep(2)
+    box.sql("SET GLOBAL sql_mode='NO_ENGINE_SUBSTITUTION'; CREATE DATABASE %s DEFAULT CHARACTER SET utf8mb4 "
+            "COLLATE utf8mb4_unicode_ci;" % DB, database=None)
+
+    print("== 2. 匯入 dump")
+    for name in DUMP_FILES:
+        box.sql(stdin_path=os.path.join(work, name))
+
+    print("== 3. 關三方商、清系統 GA")
+    box.sql("UPDATE providers SET status=0 WHERE status=1;")
+    box.sql("TRUNCATE TABLE system_ga;", check=False)
+    pre_max = box.sql("SELECT COALESCE(MAX(id),0) FROM migration_record;", options=("-N",)).strip()
+    if not pre_max.isdigit():
+        die("讀不到 migration_record 的最大 id：%s" % pre_max)
+    pre_versions = box.sql("SELECT id, version FROM migration_record ORDER BY id DESC LIMIT 15;").rstrip()
+
+    for index, path in enumerate(ddl_files, 1):
+        print("== 4.%d 套 DDL：%s" % (index, path))
+        box.sql(stdin_path=path)
+
+    print("== 5. 在 %s build platform 並跑 migration" % src)
+    binary = os.path.join(work, "platform")
+    built = subprocess.run(["go", "build", "-o", binary, "."], cwd=src, stdin=subprocess.DEVNULL)
+    if built.returncode != 0:
+        die("go build 失敗")
+    log_path = os.path.join(work, "platform.log")
+    with open(log_path, "wb") as log:
+        process = subprocess.Popen([binary], cwd=src, stdout=log, stderr=subprocess.STDOUT,
+                                   stdin=subprocess.DEVNULL, env=platform_env(config, blocks, args.port))
+    try:
+        outcome = wait_migration(log_path, process, args.timeout)
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+    with open(log_path, encoding="utf-8", errors="replace") as handle:
+        lines = [line for line in handle if re.search(r"资料库迁移|[Mm]igration", line)]
+    with open(os.path.join(work, "migrate-log.txt"), "w", encoding="utf-8") as out:
+        out.writelines(lines[-40:])
+
+    print("== 6. 彩排後核對")
+    report = ["--- 來源：%s @ %s" % (src, git_head(src)), "--- migration：" + outcome,
+              "--- 彩排前最後 15 筆（max id %s）" % pre_max, pre_versions,
+              "--- 本次新跑的 migration",
+              box.sql("SELECT id, version FROM migration_record WHERE id > %s ORDER BY id;" % pre_max).rstrip()]
+    for title, statement in checks:
+        report += ["--- " + title, box.sql(statement, check=False).rstrip()]
+    result_path = os.path.join(work, "result.txt")
+    with open(result_path, "w", encoding="utf-8") as out:
+        out.write("\n".join(report) + "\n")
+    print("migration %s。結果：%s、%s" % (outcome, result_path, os.path.join(work, "migrate-log.txt")))
+    return 0 if outcome == "完成" else 1
+
+
+def cmd_run(args):
+    work = workdir_path(args.workdir)
+    src = os.path.realpath(args.src)
+    if not os.path.isfile(os.path.join(src, "main.go")):
+        die("--src 不是 lottery-platform worktree：%s" % src)
+    config = os.path.join(work, CONFIG_NAME)
+    blocks = check_config(config, args.port)
+    for name in DUMP_FILES:
+        path = os.path.join(work, name)
+        if not os.path.isfile(path):
+            die("缺 %s，先跑 release-rehearse dump" % path)
+        if not dump_complete(path):
+            die("%s 結尾沒有「%s」，dump 不完整，重跑 release-rehearse dump" % (path, DUMP_TRAILER.decode()))
+    ddl_files = [os.path.realpath(path) for path in args.ddl]
+    for path in ddl_files:
+        if not os.path.isfile(path):
+            die("DDL 檔不存在：%s" % path)
+    checks = parse_checks(os.path.realpath(args.checks)) if args.checks else []
+
+    subprocess.run(["docker", "rm", "-f", args.name], stdin=subprocess.DEVNULL, capture_output=True)
+    if port_in_use(args.port):
+        die("port %d 已被占用，換 --port 並同步改 %s" % (args.port, config))
+
+    print("== 1. 起 %s 臨時容器 %s（port %d）" % (args.image, args.name, args.port))
+    started = subprocess.run(
+        ["docker", "run", "-d", "--name", args.name, "-p", "127.0.0.1:%d:3306" % args.port,
+         "-e", "MYSQL_ROOT_PASSWORD=" + LOCAL_PWD, args.image],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True,
+    )
+    if started.returncode != 0:
+        die("docker run 失敗：%s" % started.stderr.strip())
+    try:
+        return rehearse(args, work, src, config, blocks, ddl_files, checks, Container(args.name))
+    finally:
+        print("收尾：release-rehearse clean %s --name %s" % (work, args.name))
+
+
+def container_exists(name):
+    done = subprocess.run(["docker", "ps", "-a", "-q", "--filter", "name=^%s$" % name],
+                          stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    if done.returncode != 0:
+        die("docker ps 失敗，無法確認容器 %s 已刪：%s" % (name, done.stderr.strip()))
+    return bool(done.stdout.strip())
+
+
+def cmd_clean(args):
+    work = workdir_path(args.workdir)
+    removed = subprocess.run(["docker", "rm", "-f", args.name], stdin=subprocess.DEVNULL,
+                             capture_output=True, text=True)
+    if container_exists(args.name):
+        die("容器 %s 還在：%s" % (args.name, removed.stderr.strip()))
+    for name in DUMP_FILES + tuple(name + ".partial" for name in DUMP_FILES) + ("platform",):
+        path = os.path.join(work, name)
+        if os.path.isfile(path):
+            os.remove(path)
+            print("已刪 " + path)
+    print("容器 %s 已不在；留下 result.txt、migrate-log.txt、platform.log" % args.name)
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="release-rehearse", description=__doc__.split("\n")[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+    dump = sub.add_parser("dump")
+    dump.add_argument("workdir")
+    run = sub.add_parser("run")
+    run.add_argument("workdir")
+    run.add_argument("--src", required=True)
+    run.add_argument("--ddl", action="append", default=[])
+    run.add_argument("--checks")
+    run.add_argument("--port", type=int, default=3320)
+    run.add_argument("--name", type=rehearsal_name, default=DEFAULT_NAME)
+    run.add_argument("--image", default="mysql:8.4.8")
+    run.add_argument("--timeout", type=int, default=600)
+    clean = sub.add_parser("clean")
+    clean.add_argument("workdir")
+    clean.add_argument("--name", type=rehearsal_name, default=DEFAULT_NAME)
+    args = parser.parse_args(argv)
+    return {"dump": cmd_dump, "run": cmd_run, "clean": cmd_clean}[args.command](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

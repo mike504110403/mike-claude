@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+"""repos — 多 repo 分支狀態與 worktree 清理清單（只讀）。
+
+用法：
+  repos status <群組或 repo 路徑…> [--no-fetch]
+  repos sweep  <群組或 repo 路徑…> [--no-fetch]
+
+群組取自 bin/release-flow.json（lottery、gold）；也可直接給 repo 路徑（linked worktree 會換成它的主 checkout）。
+T／P 取自 hooks/branch_policy.json，remote 解析與守衛共用同一份；查不到的 repo 視為個人 repo，整合分支取 dev，沒有 dev 取 main。
+唯一的寫入是 `git fetch --prune origin`（只更新本機 remote-tracking ref），--no-fetch 可關掉。
+sweep 只印建議指令，不執行任何刪除；公司 repo（含 host 相同但未登記、remote 判不出的）只建議移除 worktree，本地分支照 /feature-flow 保留。
+"""
+import argparse
+import json
+import os
+import shlex
+import subprocess
+import sys
+import unicodedata
+from datetime import datetime, timezone
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(ROOT, "hooks"))
+from branch_policy_guard import Undetermined, load_policies, parse_remote
+
+GROUPS_PATH = os.path.join(ROOT, "bin", "release-flow.json")
+GIT_TIMEOUT = 60
+GIT_ENV = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_SSH_COMMAND="ssh -o BatchMode=yes")
+
+
+def git(repo, *args):
+    try:
+        done = subprocess.run(
+            ["git", "-C", repo, *args],
+            capture_output=True, text=True, stdin=subprocess.DEVNULL, env=GIT_ENV, timeout=GIT_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        return 124, ""
+    return done.returncode, done.stdout.strip()
+
+
+def ref_exists(repo, ref):
+    return git(repo, "rev-parse", "--verify", "--quiet", ref)[0] == 0
+
+
+def classify(repo, policies):
+    code, url = git(repo, "remote", "get-url", "origin")
+    if code != 0:
+        return personal_branches(repo) + (False,)
+    try:
+        host, path = parse_remote(url)
+    except Undetermined:
+        return personal_branches(repo) + (True,)
+    policy = policies.get("%s/%s" % (host, path))
+    if policy:
+        return policy.test, policy.prod, True
+    company_hosts = {key.split("/", 1)[0] for key in policies}
+    return personal_branches(repo) + (host in company_hosts,)
+
+
+def personal_branches(repo):
+    for name in ("dev", "main"):
+        if ref_exists(repo, "refs/heads/" + name) or ref_exists(repo, "refs/remotes/origin/" + name):
+            return name, None
+    return None, None
+
+
+def main_checkout(path):
+    code, common = git(path, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if code != 0:
+        return None
+    return os.path.dirname(common) if os.path.basename(common) == ".git" else common
+
+
+def resolve_repos(targets, groups):
+    repos = []
+    for target in targets:
+        paths = groups[target]["repos"] if target in groups else [os.path.abspath(os.path.expanduser(target))]
+        for path in paths:
+            if not os.path.isdir(path):
+                if target not in groups:
+                    sys.exit("repos: 不認得的群組或路徑不存在：%s（群組：%s）" % (target, "、".join(sorted(groups))))
+                repos.append((path, False))
+                continue
+            root = main_checkout(path)
+            if root is None:
+                sys.exit("repos: 不是 git repo：%s" % path)
+            repos.append((root, True))
+    return repos
+
+
+def ahead_behind(repo, branch):
+    local, remote = "refs/heads/" + branch, "refs/remotes/origin/" + branch
+    if not (ref_exists(repo, local) and ref_exists(repo, remote)):
+        return "-"
+    code, out = git(repo, "rev-list", "--left-right", "--count", "%s...%s" % (local, remote))
+    if code != 0:
+        return "?"
+    ahead, behind = out.split()
+    return "=" if ahead == behind == "0" else "+%s/-%s" % (ahead, behind)
+
+
+def pending_count(repo, test, prod):
+    base, head = "refs/remotes/origin/%s" % prod, "refs/remotes/origin/%s" % test
+    if not (test and prod and ref_exists(repo, base) and ref_exists(repo, head)):
+        return "-"
+    code, out = git(repo, "rev-list", "--count", "--no-merges", "%s..%s" % (base, head))
+    return out if code == 0 else "?"
+
+
+def worktrees(repo):
+    _, out = git(repo, "worktree", "list", "--porcelain")
+    items, current = [], {}
+    for line in out.splitlines() + [""]:
+        if not line:
+            if current:
+                items.append(current)
+            current = {}
+            continue
+        key, _, value = line.partition(" ")
+        current[key] = value or True
+    return items
+
+
+def is_merged(repo, ref, target):
+    return ref_exists(repo, target) and git(repo, "merge-base", "--is-ancestor", ref, target)[0] == 0
+
+
+def never_committed(repo, branch, targets):
+    _, log = git(repo, "reflog", "show", "--format=%gs", "refs/heads/" + branch)
+    entries = log.splitlines()
+    prefix = "branch: Created from "
+    sources = {"HEAD"} | {t.replace("refs/remotes/", "") for t in targets} | {t.replace("refs/remotes/origin/", "") for t in targets}
+    return len(entries) == 1 and entries[0].startswith(prefix) and entries[0][len(prefix):] in sources
+
+
+def tip_of(repo, ref, targets):
+    return next((t for t in targets if git(repo, "rev-parse", t)[1] == ref), "")
+
+
+def dirty_count(path):
+    code, out = git(path, "status", "--porcelain")
+    return len(out.splitlines()) if code == 0 else None
+
+
+def head_age_days(repo, ref):
+    code, out = git(repo, "log", "-1", "--format=%ct", ref)
+    if code != 0 or not out:
+        return "?"
+    return str((datetime.now(timezone.utc) - datetime.fromtimestamp(int(out), timezone.utc)).days)
+
+
+def display_width(text):
+    return sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in str(text))
+
+
+def print_table(headers, rows):
+    widths = [max(display_width(row[i]) for row in [headers] + rows) for i in range(len(headers))]
+    for row in [headers] + rows:
+        cells = [str(cell) + " " * (widths[i] - display_width(cell)) for i, cell in enumerate(row)]
+        print("  ".join(cells).rstrip())
+
+
+def cmd_status(repos, policies):
+    rows = []
+    for repo, exists in repos:
+        name = os.path.basename(repo)
+        if not exists:
+            rows.append([name, "路徑不存在", "-", "-", "-", "-", "-"])
+            continue
+        test, prod, _ = classify(repo, policies)
+        _, current = git(repo, "branch", "--show-current")
+        dirty = dirty_count(repo)
+        rows.append([
+            name,
+            current or "(detached)",
+            "?" if dirty is None else dirty,
+            "%s %s" % (test, ahead_behind(repo, test)) if test else "-",
+            "%s %s" % (prod, ahead_behind(repo, prod)) if prod else "-",
+            pending_count(repo, test, prod),
+            len(worktrees(repo)) - 1,
+        ])
+    print_table(["repo", "主checkout", "未提交", "T 本機/遠端", "P 本機/遠端", "T 領先 P", "worktree"], rows)
+    print("\n+N/-M＝本機比 origin 多 N 顆、少 M 顆；T 領先 P＝origin/P..origin/T 的非 merge commit 數。")
+
+
+def sweep_verdict(repo, tree, targets):
+    path = tree.get("worktree", "?")
+    branch = str(tree.get("branch", "")).replace("refs/heads/", "")
+    ref = tree.get("HEAD", "")
+    if "prunable" in tree or not os.path.isdir(path):
+        return "路徑不存在：prune", "", "prune"
+    if "locked" in tree:
+        return "locked：留", "", None
+    dirty = dirty_count(path)
+    if dirty is None:
+        return "狀態判不出：留", "", None
+    if dirty > 0:
+        return "有未提交改動：留", "", None
+    if branch and never_committed(repo, branch, targets):
+        return "未開工：留", "", None
+    at_tip = "" if branch else tip_of(repo, ref, targets)
+    if at_tip:
+        return "在 %s tip：留" % at_tip.replace("refs/remotes/", ""), "", None
+    merged_into = next((t for t in targets if is_merged(repo, ref, t)), "")
+    if merged_into:
+        return "可清", merged_into, "remove"
+    return "未合：留", "", None
+
+
+def cmd_sweep(repos, policies):
+    rows, commands = [], []
+    for repo, exists in repos:
+        if not exists:
+            rows.append([os.path.basename(repo), "-", "-", "-", "路徑不存在", repo])
+            continue
+        test, prod, company = classify(repo, policies)
+        targets = ["refs/remotes/origin/" + b for b in (prod, test) if b]
+        for tree in worktrees(repo)[1:]:
+            path = tree.get("worktree", "?")
+            branch = str(tree.get("branch", "")).replace("refs/heads/", "")
+            verdict, merged_into, action = sweep_verdict(repo, tree, targets)
+            if action == "prune":
+                commands.append("git -C %s worktree prune" % shlex.quote(repo))
+            elif action == "remove":
+                commands.append("git -C %s worktree remove %s" % (shlex.quote(repo), shlex.quote(path)))
+                if branch and not company:
+                    commands.append("git -C %s branch -d %s" % (shlex.quote(repo), shlex.quote(branch)))
+            rows.append([
+                os.path.basename(repo), branch or "(detached)", head_age_days(repo, tree.get("HEAD", "")),
+                merged_into.replace("refs/remotes/", "") or "-", verdict, path,
+            ])
+    if rows:
+        print_table(["repo", "分支", "HEAD 天數", "已合進", "判定", "路徑"], rows)
+    else:
+        print("沒有額外的 worktree。")
+    unique = list(dict.fromkeys(commands))
+    if unique:
+        note = "；刪分支失敗代表本機分支未完全合併，先查明再處理" if any(" branch -d " in line for line in unique) else ""
+        print("\n建議指令（未執行%s）：" % note)
+        for line in unique:
+            print(line)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="repos", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("command", choices=["status", "sweep"])
+    parser.add_argument("targets", nargs="+")
+    parser.add_argument("--no-fetch", action="store_true")
+    args = parser.parse_args(argv)
+    with open(GROUPS_PATH, encoding="utf-8") as handle:
+        groups = json.load(handle)
+    policies = load_policies()
+    repos = resolve_repos(args.targets, groups)
+    if not args.no_fetch:
+        for repo, exists in repos:
+            if exists and git(repo, "fetch", "--prune", "--quiet", "origin")[0] != 0:
+                print("警告：%s fetch 失敗或逾時，以本機現有 remote ref 計算" % repo, file=sys.stderr)
+    if args.command == "status":
+        cmd_status(repos, policies)
+    else:
+        cmd_sweep(repos, policies)
+
+
+if __name__ == "__main__":
+    main()

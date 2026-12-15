@@ -37,6 +37,7 @@ managed 守衛連同 `hooks/approval.py`、`hooks/push_command.py`、`hooks/prod
 ## 可核准（問卷或 Mike `!`）
 
 - 正式路徑的 push（證據齊且快照一致）；上線 tag 與刪非正式遠端分支（恰為 `git -C <絕對路徑> push <remote> refs/tags/<名>:refs/tags/<名>` 或 `… push <remote> --delete <名>`）。
+- 合併 MR：恰為 `[cd <tok> && ]glab mr merge <MR 編號或分支> --auto-merge=false --yes`（`-y` 亦可、旗標順序不拘；缺任一旗標、其他旗標、`-R`、賦值、轉交、巢狀不可核准）。
 - DB migration 執行（核准不綁檔案內容，問之前先貼檔名與摘要）、`gate-evidence waive`、`release-flow` 的執行（`-h`、`status`、`--dry-run` 除外）。
 - Edit／Write／NotebookEdit 寫入 `~/.claude` 受保護路徑（`state/`、`bin/install-guards`、`settings.json`、`settings.local.json`）。
 - 主 checkout：`merge --ff-only` 改到受保護檔、不覆蓋受保護檔的 `reset --hard`／`revert`／`restore`／`checkout -- <paths>`、有紀錄的單段 `merge --no-ff`。

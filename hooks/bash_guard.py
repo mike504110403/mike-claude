@@ -13,7 +13,7 @@ hook 例外、壞 payload、逾 TIME_LIMIT 秒 → deny 附 file_guard.RESCUE。
 第一個 deny 原文、不附題目。整條指令不合 approval.simple_command 的文法（可選 `cd <tok> && ` 加一段只由安全字元組成、
 不以賦值或 env 開頭的簡單指令），或解析後任何段帶賦值、任何 token 的 basename 是 FORWARDERS 的包裝指令，一律不可核准。可核准：
 gate-evidence waive、release-flow 執行、正式路徑的 push 證據齊且組得出快照 push 指令、migration（核准不綁定 migration 檔內容）、主 checkout 的
-merge --ff-only 改到受保護檔、主 checkout 的可核准形狀（見 3a）、上線 tag／刪非正式遠端分支。不可核准：硬擋、超長、Bash 寫入受保護
+merge --ff-only 改到受保護檔、主 checkout 的可核准形狀（見 3a）、上線 tag／刪非正式遠端分支、glab mr merge 精確形狀（見 3c）。不可核准：硬擋、超長、Bash 寫入受保護
 路徑（題目看不到寫入內容）、寫入對話紀錄、主 checkout 白名單外的其他 git、glab 白名單外、合併閘門缺紀錄、非正式分支的 push
 證據缺或無法判定、src 是 tag 的非正式 push、帶 merge_request.remove_source_branch 的 push、寫入目標判不出
 （變數、glob、inline 程式）、例外與逾時。
@@ -83,7 +83,10 @@ glob、大括號、`~`、未展開的變數）、或解析出的目錄可能碰�
    GLAB_MR_UPDATE_TARGET（MR 編號或分支名，不以 `-` 開頭；省略時 glab 取目前分支，主 checkout 會作用到錯的 MR），
    旗標至少一個、只能是 `--draft`、`--ready`、`--reviewer=Ray`／`--reviewer Ray`，不重複、`--draft` 與 `--ready` 不並存。
    mr create 與 mr update 的段賦值（含 `+=`）與 export 只能是 GLAB_MR_ASSIGNS。
-   其餘（mr merge／accept／approve、其他 mr update、任何 api、release、
+   `mr merge <目標> --auto-merge=false --yes|-y`（段非巢狀且 runs_here，<目標> 同 mr update 規則、緊接 merge，
+   之後恰為這兩個旗標、順序不拘；不帶 --auto-merge=false 時 pipeline 未完成只會排程自動合併）→ GLAB_MERGE_HEADLINE、
+   可核准（多段、export 由 approval 文法、段賦值與轉交由 conclude 降為不可核准）。
+   其餘（其他形狀的 mr merge、mr accept／approve、其他 mr update、任何 api、release、
    ci run／trigger／retry、job play、子命令前帶選項、mr create 的 --auto-merge／--push／--recover／--remove-source-branch
    等）與切不開的字面含 glab（OPAQUE_GLAB）→ GLAB_DENIAL、不可核准。
    只是字面提到（commit 訊息、grep 引數、echo）不算。
@@ -298,8 +301,8 @@ SCP_URL = re.compile(r"(?:[A-Za-z0-9._-]+@)?[A-Za-z0-9.-]+:" + URL_PATH)
 LOCAL_URL = re.compile(r"(?:file://)?(?P<path>/.*)", re.DOTALL)
 GIT_REPO_SUFFIXES = ("/.git", "", ".git/.git", ".git")
 NON_SIMPLE_PUSH = "非單純形式的 push，閘門未驗證據"
-GLAB_DENIAL = "glab 白名單外的子命令（合併／核准 MR、寫入 API、觸發 CI、發版等）或切不開的 glab，一律不由大腦執行"
-GLAB_NEXT_STEP = "合 MR／發版由負責人在 GitLab 操作"
+GLAB_DENIAL = "glab 白名單外的子命令（核准 MR、寫入 API、觸發 CI、發版、非精確形狀的 mr merge 等）或切不開的 glab，一律不由大腦執行"
+GLAB_NEXT_STEP = "合 MR 改用 `cd <repo> && glab mr merge <MR> --auto-merge=false --yes` 走問卷核准；其餘由負責人在 GitLab 操作"
 GLAB_READS = frozenset({("mr", "view"), ("mr", "list"), ("mr", "diff"), ("ci", "status"), ("ci", "view"), ("ci", "list"),
                         ("repo", "view")})
 GLAB_AUTH_STATUS = ("auth", "status")
@@ -316,6 +319,10 @@ GLAB_REVIEWER = "--reviewer"
 GLAB_DRAFT_TOGGLES = frozenset({"--draft", "--ready"})
 GLAB_MR_UPDATE_FLAGS = GLAB_DRAFT_TOGGLES | {f"{GLAB_REVIEWER}=Ray"}
 GLAB_MR_ASSIGNS = frozenset({"GITLAB_HOST"})
+GLAB_MR_MERGE = ("mr", "merge")
+GLAB_NO_AUTO_MERGE = "--auto-merge=false"
+GLAB_YES = frozenset({"--yes", "-y"})
+GLAB_MERGE_HEADLINE = "合併 MR（glab mr merge）會把 MR 合進目標分支，大腦執行前須 Mike 問卷核准或 Mike `!`"
 OPAQUE_GLAB = re.compile(r"(?<![\w-])glab(?!\w)", re.IGNORECASE)
 INDIRECT_PUSH = "send-pack、http-push、remote-*、subtree push、git alias 或 help.autocorrect 可能執行的 push，閘門判不出目的端"
 REWRITE_AS_PUSH = "請改用 `git -C <主checkout> push <remote> <hash>:<分支>` 形狀，或 Mike `!`"
@@ -4134,9 +4141,24 @@ def glab_permitted(segment, exported):
     return command in GLAB_READS
 
 
+def glab_mr_merge_approvable(segment):
+    words = segment.words
+    if head_of(segment) != "glab" or tuple(words[1:3]) != GLAB_MR_MERGE or segment.nested or not segment.runs_here:
+        return False
+    target, flags = words[3:4], words[4:]
+    return bool(target) and bool(GLAB_MR_UPDATE_TARGET.fullmatch(target[0])) and len(flags) == 2 and \
+        GLAB_NO_AUTO_MERGE in flags and bool(set(flags) & GLAB_YES)
+
+
+def glab_merge_hit(parsed):
+    segment = next((s for s in parsed.segments if glab_mr_merge_approvable(s)), None)
+    return Hit(GLAB_MERGE_HEADLINE, segment) if segment else None
+
+
 def glab_outside_whitelist(parsed):
     return any(OPAQUE_GLAB.search(text) for text in parsed.opaque) or \
-        any(head_of(segment) == "glab" and not glab_permitted(segment, parsed.exported) for segment in parsed.segments)
+        any(head_of(segment) == "glab" and not glab_mr_merge_approvable(segment) and not glab_permitted(segment, parsed.exported)
+            for segment in parsed.segments)
 
 
 def hit_denial(parsed, hit, approvable):
@@ -4186,6 +4208,8 @@ def gate_denials(parsed, readonly, push, main_denials):
     denials += [hit_denial(parsed, hazard, False)] if hazard else []
     if glab_outside_whitelist(parsed):
         denials.append(Denial(deny_reason(GLAB_DENIAL, GLAB_NEXT_STEP), False))
+    merge = glab_merge_hit(parsed)
+    denials += [hit_denial(parsed, merge, True)] if merge else []
     if readonly:
         return denials
     protected, transcript, migration = (write_hit(parsed, PROTECTED_WRITES), write_hit(parsed, TRANSCRIPT_WRITES),

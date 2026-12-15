@@ -2038,6 +2038,64 @@ RELEASE_FLOW_ALLOWED = (
     ": a(N); echo 'release-flow lottery release'", ": a(N); echo \"release-flow\" && true", ": a(N); echo hi")
 
 
+GLAB_DENIAL_HEADLINE = "glab 白名單外的子命令（核准 MR、寫入 API、觸發 CI、發版、非精確形狀的 mr merge 等）或切不開的 glab，一律不由大腦執行"
+GLAB_MERGE_HEADLINE = "合併 MR（glab mr merge）會把 MR 合進目標分支，大腦執行前須 Mike 問卷核准或 Mike `!`"
+GLAB_NEXT_STEP = "合 MR 改用 `cd <repo> && glab mr merge <MR> --auto-merge=false --yes` 走問卷核准；其餘由負責人在 GitLab 操作"
+GLAB_MERGE_APPROVABLE = ("glab mr merge 12 --auto-merge=false --yes", "glab mr merge feature/x -y --auto-merge=false",
+                         "cd /tmp && glab mr merge 3 --auto-merge=false --yes")
+GLAB_MERGE_BLOCKED = ("glab mr merge", "glab mr merge 12", "glab mr merge 12 --yes", "glab mr merge 12 --auto-merge=false",
+                      "glab mr merge --auto-merge=false --yes 12", "glab mr merge 12 --auto-merge=false --yes --yes",
+                      "glab mr merge 12 --auto-merge=false -y --yes", "glab mr merge 12 --auto-merge --yes",
+                      "glab mr merge 12 --auto-merge=false --yes --squash",
+                      "glab mr merge 12 --auto-merge=false --yes --remove-source-branch",
+                      "glab mr merge 12 --auto-merge=false --yes -R a/b", "glab mr merge 12 13 --auto-merge=false --yes",
+                      "glab mr merge -12 --auto-merge=false --yes", "glab -R a/b mr merge 12 --auto-merge=false --yes",
+                      "env glab mr merge 12 --auto-merge=false --yes",
+                      "GITLAB_HOST=x glab mr merge 12 --auto-merge=false --yes",
+                      "export GITLAB_HOST=x && glab mr merge 12 --auto-merge=false --yes",
+                      "echo y | glab mr merge 12 --auto-merge=false --yes",
+                      "glab mr merge 12 --auto-merge=false --yes && glab mr merge 13 --auto-merge=false --yes",
+                      "glab mr merge 12 --auto-merge=false --yes && glab api x", "glab mr accept 12")
+GLAB_MERGE_NESTED = ("sh -c 'glab mr merge 12 --auto-merge=false --yes'",
+                     "bash -c 'glab mr merge 12 --auto-merge=false --yes'",
+                     "xargs glab mr merge 12 --auto-merge=false --yes",
+                     "find . -exec glab mr merge 12 --auto-merge=false --yes \\;",
+                     "echo $(glab mr merge 12 --auto-merge=false --yes)")
+
+
+def glab_merge_cases():
+    fails = 0
+    with tempfile.TemporaryDirectory() as tmp:
+        fx = approval_home(os.path.realpath(tmp))
+
+        def guard(command, label):
+            return hook_decision(GUARD, bash_payload(fx, command, label, "/tmp"), fx.env)
+
+        for index, command in enumerate(GLAB_MERGE_APPROVABLE):
+            decision, reason = guard(command, f"GA{index}")
+            question = offered_question(reason)
+            fails += check(decision == "deny" and reason.split("\n")[0] == GLAB_MERGE_HEADLINE and question is not None and
+                           f"擋下原因：{GLAB_MERGE_HEADLINE}" in question,
+                           f"glab mr merge 精確形狀 → deny 且附核准題目：{command!r}（got {reason!r}）")
+        for index, command in enumerate(GLAB_MERGE_BLOCKED):
+            decision, reason = guard(command, f"GB{index}")
+            fails += check(decision == "deny" and offered_question(reason) is None,
+                           f"glab mr merge 其他形狀、賦值、轉交、多段 → deny 不可核准：{command!r}（got {reason!r}）")
+        for index, command in enumerate(GLAB_MERGE_NESTED):
+            decision, reason = guard(command, f"GN{index}")
+            fails += check(decision == "deny" and reason.split("\n")[0] == GLAB_DENIAL_HEADLINE and offered_question(reason) is None,
+                           f"glab mr merge 巢狀／轉交 → GLAB_DENIAL 不可核准：{command!r}（got {reason!r}）")
+
+        payload = bash_payload(fx, "glab mr merge 12 --auto-merge=false --yes", "GE", "/tmp")
+        decision, reason = hook_decision(GUARD, payload, fx.env)
+        question = offered_question(reason)
+        append_approval(fx.transcript, question)
+        fails += check(hook_decision(GUARD, payload, fx.env) == ("allow", ""), "glab mr merge：有效核准後原樣重跑 → allow")
+        decision, reason = hook_decision(GUARD, payload, fx.env)
+        fails += check(decision == "deny" and offered_question(reason) is not None, "glab mr merge：同一份核准第二次 → deny")
+    return fails
+
+
 def release_flow_cases():
     fails = 0
     with tempfile.TemporaryDirectory() as tmp:
@@ -2289,9 +2347,9 @@ def main():
         decision, reason = decide_with_reason(cmd, "/tmp")
         fails += check(decision == "deny" and word in reason.split("\n")[0] and "核准碼" not in reason,
                        f"deny 標題含「{word}」且不可核准：{cmd!r}（got {reason!r}）")
-    for cmd in ("glab mr merge 12", "glab api projects/1", "glab mr update 12 --reviewer Bob"):
+    for cmd in ("glab mr merge 12 --squash", "glab mr merge 12 --yes", "glab api projects/1", "glab mr update 12 --reviewer Bob"):
         decision, reason = decide_with_reason(cmd, "/tmp")
-        fails += check(decision == "deny" and reason.split("\n")[1] == "合 MR／發版由負責人在 GitLab 操作" and
+        fails += check(decision == "deny" and reason.split("\n")[1] == GLAB_NEXT_STEP and
                        "核准碼" not in reason, f"glab 白名單外不可核准、第二行指向負責人在 GitLab 操作：{cmd!r}（got {reason!r}）")
     decision, reason = decide_with_reason(f": a(N); git -C {H} fetch --update-head-ok . +zz:main", "/tmp")
     fails += check(decision == "deny" and "核准碼" not in reason, f"字面模式含 git 不可核准（got {reason!r}）")
@@ -2445,7 +2503,7 @@ def main():
         fails += check(len(cmd) <= LIMIT and elapsed < 2, f"病態 {cmd[:24]!r} len={len(cmd)} {elapsed:.2f}s < 2s")
 
     fails += (approval_question_cases() + approval_record_cases() + approval_transcript_cases() + approval_gate_cases() +
-              release_flow_cases())
+              release_flow_cases() + glab_merge_cases())
 
     print(f"\n{'ALL PASS' if fails == 0 else str(fails) + ' FAILURES'}")
     sys.exit(1 if fails else 0)

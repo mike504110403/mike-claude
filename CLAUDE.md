@@ -18,7 +18,7 @@
 ## 守衛核准
 - 問卷主要給不可逆或守衛完整性動作（推正式分支、tag／刪遠端分支、migration、發版、`~/.claude` 主 checkout 覆蓋、改受保護檔）；能不能核准以 reason 是否附題目為準，沒附的交 Mike `!`。
 - 題目原封不動用 AskUserQuestion 問：一題、單選、header `核准`，選項 `放行`（description `執行上列動作`）與 `不放行`（description `不執行`）。Mike 選放行後 10 分鐘內原樣重跑同一個工具呼叫（含 `description`、`timeout`）。只認 Mike 親手作答，不經 subagent、`t3_pending_request` 或其他方式代答。
-- root 指令只請 Mike 在 Terminal.app 貼。
+- 交 Mike 執行的指令（含 hook reason 的「在輸入框執行：! …」）放 code block、去掉 `!` 前綴、路徑一律絕對（`git -C <路徑>`／`cd <路徑> && …`）：root 指令貼 Terminal.app，其餘貼 T3 內建終端機或 Terminal.app。T3 不支援 `!`：Mike 傳來 `!` 開頭的訊息＝沒執行過，大腦去前綴重給 code block、不自己跑；Mike 另說「你跑」才照一般指令經 hook 跑。要輸出的請 Mike 貼回或導到檔案；改狀態的由大腦驗。
 - 沒有守衛的狀態（`install-guards status --commit <guards 目前指向的 hash，無指向用 HEAD>` 報 NOT-INSTALLED、`managed-settings.d/50-mike-guards.json` 缺少或不可讀、總開關已移除、部署中途失敗）→ 守衛會 deny 的動作一律視同被擋、交 Mike `!`，記進 wip.md，照 /guards 修復。Mike 懷疑守衛沒生效 → 先跑 status（呼叫形狀見 /guards「部署」）。
 
 ## 回報

@@ -30,16 +30,18 @@ skip blocks the command (printed SKIP_FAIL). timeout is the per-command limit in
 (positive integer, default 900): on expiry the whole process group is killed and the command
 counts as UNPARSED (killed) and blocks.
 
---jobs <n> (positive integer, default %d) runs up to n commands at the same time. A command with
+--jobs <n> (positive integer, default 5) runs up to n commands at the same time. A command with
 "serial": true never runs alongside another one: the serial commands run first, one at a time in
 config order, then the rest run together. --jobs 1 runs every command alone in config order. A
 command that fails or times out does not stop the others, and all output below stays in config
-order. --baseline-ref base runs are not parallel.
+order; a command verify-run cannot run at all (e.g. a missing cwd) kills the running ones and
+exits 2 at once. --baseline-ref base runs are not parallel.
 
 Each command runs as bash -o pipefail -c with stdin closed; stdout+stderr go to
 <out>/<name>.log (--out default: a fresh tempfile.mkdtemp dir named verify-run-<key>-*) and in its
 own process group, which is killed when the command ends. SIGTERM and SIGHUP end verify-run
-(exit 128+signal) after the same cleanup as SIGINT.
+(exit 128+signal) after the same cleanup as SIGINT; once one of the three arrives, further ones
+are ignored so the cleanup always completes.
 --only selecting no command is an error.
 
 Failed items: go = "--- FAIL: <Test>" names (subtests included, as Test/sub) and
@@ -144,7 +146,7 @@ import sys
 import tempfile
 import threading
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_EXCEPTION, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -155,6 +157,7 @@ KINDS = ("go", "vue-tsc", "generic")
 DEFAULT_PROTECTED_BRANCHES = ("main", "master", "dev")
 DEFAULT_TIMEOUT_SECONDS = 900
 DEFAULT_JOBS = 5
+EXIT_SIGNALS = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
 CATCH_ALL = re.compile(r".*")
 NODE_MODULES_DOT_ALLOW = (".bin", ".pnpm", ".modules.yaml", ".package-lock.json")
 PROBE_TEST_NAMES = ("TestVerifyRunProbe7f3a9c", "TestZqProbe/sub_42", "ExampleProbe9b1")
@@ -479,9 +482,9 @@ def load_config(path: Path) -> Config:
     commands = [parse_command(raw) for raw in data["commands"]]
     if not commands:
         raise UsageError("%s has no commands" % path)
-    names = [c.name for c in commands]
+    names = [c.name.casefold() for c in commands]
     if len(set(names)) != len(names):
-        raise UsageError("duplicate command names in %s" % path)
+        raise UsageError("duplicate command names in %s (names differing only in case share a log file)" % path)
     return Config(commands, parse_protected_branches(data, path))
 
 
@@ -727,6 +730,14 @@ def batches(commands: List[Command], jobs: int) -> List[List[Command]]:
     return [[command] for command in commands if command.serial] + ([together] if together else [])
 
 
+def collect(futures: Dict[str, Future]) -> Dict[str, Outcome]:
+    wait(futures.values(), return_when=FIRST_EXCEPTION)
+    for future in futures.values():
+        if future.done():
+            future.result()
+    return {name: future.result() for name, future in futures.items()}
+
+
 def run_commands(commands: List[Command], repo: Path, out_dir: Path, baselines: Dict[str, Baseline],
                  jobs: int) -> List[Outcome]:
     launcher = Launcher()
@@ -734,9 +745,9 @@ def run_commands(commands: List[Command], repo: Path, out_dir: Path, baselines: 
     outcomes = {}
     try:
         for batch in batches(commands, jobs):
-            futures = [(command.name, pool.submit(run_command, command, repo, out_dir, launcher,
-                                                  baselines.get(command.name))) for command in batch]
-            outcomes.update((name, future.result()) for name, future in futures)
+            outcomes.update(collect({command.name: pool.submit(run_command, command, repo, out_dir, launcher,
+                                                               baselines.get(command.name))
+                                     for command in batch}))
     finally:
         launcher.stop()
         pool.shutdown(cancel_futures=True)
@@ -883,7 +894,7 @@ def positive_int(text: str) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="verify-run", description=__doc__ % DEFAULT_JOBS, formatter_class=argparse.RawDescriptionHelpFormatter)
+        prog="verify-run", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--repo", required=True)
     parser.add_argument("--key")
     parser.add_argument("--config")
@@ -914,12 +925,20 @@ def validate_mode(args: argparse.Namespace) -> None:
         raise UsageError("--record runs the full default config: it cannot be combined with --only, --config or --key")
 
 
+def ignore_signal(signum: int, frame: object) -> None:
+    pass
+
+
 def exit_on_signal(signum: int, frame: object) -> None:
+    for each in EXIT_SIGNALS:
+        signal.signal(each, ignore_signal)
+    if signum == signal.SIGINT:
+        raise KeyboardInterrupt
     raise SystemExit(128 + signum)
 
 
 def run(args: argparse.Namespace) -> int:
-    for signum in (signal.SIGTERM, signal.SIGHUP):
+    for signum in EXIT_SIGNALS:
         signal.signal(signum, exit_on_signal)
     repo = Path(args.repo).resolve()
     key = args.key or default_key(repo)

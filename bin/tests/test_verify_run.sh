@@ -606,6 +606,11 @@ done
 printf '{"commands":[{"name":"unit.v2-x_1","cmd":"true"}]}' > "$TMP/cfg_goodname.json"
 vr --repo "$REPO" --config "$TMP/cfg_goodname.json" --out "$TMP/out7i"
 assert_eq "config: 指令名 unit.v2-x_1 合法" 0 "$RC"
+for dup in '"lint","lint"' '"Lint","lint"'; do
+  printf '{"commands":[{"name":%s,"cmd":"true"},{"name":%s,"cmd":"true"}]}' "${dup%%,*}" "${dup#*,}" > "$TMP/cfg_dupname.json"
+  vr --repo "$REPO" --config "$TMP/cfg_dupname.json" --out "$TMP/out7j"
+  assert_eq "config: 指令名 $dup 重複（不分大小寫，log 檔同名）→ 2" 2 "$RC"
+done
 
 # ---------- 7b. 預設 --out ----------
 vr --repo "$REPO" --config "$TMP/cfg_pass.json"
@@ -1431,6 +1436,57 @@ PY
   assert_eq "interrupt: $SIGNAME 後排隊中的指令沒有啟動" no "$(exists "$TMP/par_c.pid")"
 done
 
+script drive.py <<'PY'
+import os, signal, subprocess, sys, time
+vr, budget, count, gap, pidfiles, args = sys.argv[1], float(sys.argv[2]), int(sys.argv[3]), float(sys.argv[4]), sys.argv[5].split(), sys.argv[6:]
+def reset():
+    for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s, signal.SIG_DFL)
+start = time.time()
+proc = subprocess.Popen([vr] + args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, preexec_fn=reset)
+while time.time() - start < 20 and not all(os.path.exists(p) and os.path.getsize(p) for p in pidfiles):
+    time.sleep(0.05)
+for _ in range(count):
+    proc.send_signal(signal.SIGTERM)
+    time.sleep(gap)
+try:
+    rc = proc.wait(timeout=max(budget - (time.time() - start), 0.1))
+    print("terminated" if rc in (143, -signal.SIGTERM) else "rc=%d" % rc)
+except subprocess.TimeoutExpired:
+    proc.kill()
+    print("hung")
+PY
+alive_count() {
+  local n=0 pid
+  for f in "$@"; do pid="$(cat "$f" 2>/dev/null)"; if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then n=$((n + 1)); kill -9 "$pid"; fi; done
+  echo "$n"
+}
+
+cfg storm <<EOF
+{"commands":[{"name":"a","cmd":"bash $FX/slow.sh $TMP/storm_a.pid"},
+             {"name":"b","cmd":"bash $FX/slow.sh $TMP/storm_b.pid"},
+             {"name":"c","cmd":"bash $FX/slow.sh $TMP/storm_c.pid"},
+             {"name":"d","cmd":"bash $FX/slow.sh $TMP/storm_d.pid"}]}
+EOF
+for gap in 0 0.001 0.005; do
+  rm -f "$TMP"/storm_?.pid
+  STORM="$(python3 "$FX/drive.py" "$VR" 15 20 "$gap" "$(echo "$TMP"/storm_{a,b,c,d}.pid)" --repo "$REPO" --config "$TMP/cfg_storm.json" --out "$TMP/out16j" --jobs 4)"
+  assert_eq "storm: 連送 20 個 SIGTERM（間隔 ${gap}s）→ 15 秒內因 SIGTERM 結束" terminated "$STORM"
+  sleep 0.5
+  assert_eq "storm: 間隔 ${gap}s 後沒有孤兒行程" 0 "$(alive_count "$TMP"/storm_?.pid)"
+done
+
+rm -f "$TMP/abort.pid"
+cfg abort <<EOF
+{"commands":[{"name":"a","cmd":"bash $FX/slow.sh $TMP/abort.pid"},
+             {"name":"b","cmd":"true","cwd":"no-such-dir"}]}
+EOF
+ABORT="$(python3 "$FX/drive.py" "$VR" 15 0 0 "" --repo "$REPO" --config "$TMP/cfg_abort.json" --out "$TMP/out16k")"
+assert_eq "abort: 一個指令拋例外 → 立即以 exit 2 結束、不等其他指令" rc=2 "$ABORT"
+sleep 0.5
+assert_eq "abort: 其他執行中的指令已被殺" 0 "$(alive_count "$TMP/abort.pid")"
+
+
 # ---------- 15. --help 涵蓋新設定 ----------
 vr --help
 assert_contains "help: 說明 skip_allow" "$OUT" "skip_allow"
@@ -1440,7 +1496,7 @@ assert_contains "help: 說明 head 新增測試檔使基線 UNPARSED" "$OUT" "ad
 assert_contains "help: 說明 generic 要設 done_pattern" "$OUT" "generic command needs done_pattern"
 assert_contains "help: 說明 BASELINE 行" "$OUT" "BASELINE <commit> <ref>"
 assert_contains "help: dot entry 偵測的精確範圍" "$OUT" "first-level dot entry names and mtimes"
-assert_contains "help: 說明 --jobs 預設值" "$OUT" "--jobs <n> (positive integer, default "
+assert_contains "help: --jobs 預設值與 DEFAULT_JOBS 一致" "$OUT" "--jobs <n> (positive integer, default $(sed -n 's/^DEFAULT_JOBS = \([0-9]*\)$/\1/p' "$VR")) runs"
 assert_contains "help: 說明 serial" "$OUT" '"serial": true never runs alongside another one'
 
 # ---------- --help ----------

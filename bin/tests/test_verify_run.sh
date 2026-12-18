@@ -1275,6 +1275,162 @@ vr --repo "$BU" --config "$TMP/cfg_nmunsafe.json" --out "$TMP/out14e" --baseline
 assert_eq "node_modules: 連結位置跑出 base 樹外 → exit 1" 1 "$RC"
 assert_contains "node_modules: 連結位置不安全 → baseline node_modules fault" "$OUT" "UNPARSED_FAIL web baseline node_modules"
 
+# ---------- 16. 平行執行（--jobs、serial） ----------
+script ev.sh <<'SH'
+echo "start $2" >> "$1"
+sleep "$3"
+echo "end $2" >> "$1"
+case "$2" in f*) echo "[FAIL] $2"; exit 1 ;; esac
+SH
+script chain.sh <<'SH'
+echo "start $2" >> "$1"
+if [ -n "$3" ]; then
+  for _ in $(seq 1 100); do grep -qx "end $3" "$1" && break; sleep 0.1; done
+fi
+echo "end $2" >> "$1"
+case "$2" in f*) echo "[FAIL] $2"; exit 1 ;; esac
+SH
+script rendezvous.sh <<'SH'
+touch "$1/$2"
+for _ in $(seq 1 100); do [ -e "$1/$3" ] && exit 0; sleep 0.1; done
+echo "[FAIL] $2 never met $3"
+exit 1
+SH
+script table.sh <<'SH'
+grep -E '^[A-Za-z0-9_.-]+ \| ' | sed 's/ |.*//' | tr '\n' ' '
+SH
+script overlaps.py <<'PY'
+import sys
+events, alone = open(sys.argv[1]).read().split(), sys.argv[2].split(",")
+running, clashes = set(), []
+for kind, name in zip(events[0::2], events[1::2]):
+    if kind == "end":
+        running.discard(name)
+        continue
+    if running and (name in alone or running.intersection(alone)):
+        clashes.append("%s+%s" % (name, ",".join(sorted(running))))
+    running.add(name)
+print(" ".join(clashes) or "none")
+PY
+
+mkdir -p "$TMP/meet"
+cfg meet <<EOF
+{"commands":[{"name":"m1","cmd":"bash $FX/rendezvous.sh $TMP/meet m1 m2"},
+             {"name":"m2","cmd":"bash $FX/rendezvous.sh $TMP/meet m2 m1"}]}
+EOF
+vr --repo "$REPO" --config "$TMP/cfg_meet.json" --out "$TMP/out16a"
+assert_eq "jobs: 預設同時跑多個指令（兩指令互等對方開跑）→ exit 0" 0 "$RC"
+
+cfg order <<EOF
+{"commands":[{"name":"slow_a","cmd":"bash $FX/chain.sh $TMP/ev_order slow_a mid_c"},
+             {"name":"fail_b","cmd":"bash $FX/chain.sh $TMP/ev_order fail_b fast_d"},
+             {"name":"mid_c","cmd":"bash $FX/chain.sh $TMP/ev_order mid_c fail_b"},
+             {"name":"fast_d","cmd":"bash $FX/chain.sh $TMP/ev_order fast_d"}]}
+EOF
+: > "$TMP/ev_order"
+vr --repo "$REPO" --config "$TMP/cfg_order.json" --out "$TMP/out16b" --jobs 4
+assert_eq "order: 完成順序與設定順序不同（前提）" "fast_d fail_b mid_c slow_a " "$(sed -n 's/^end //p' "$TMP/ev_order" | tr '\n' ' ')"
+assert_eq "order: 有失敗 → exit 1" 1 "$RC"
+assert_eq "order: 結果表依設定檔順序" "slow_a fail_b mid_c fast_d " "$(printf '%s\n' "$OUT" | bash "$FX/table.sh")"
+assert_eq "order: RESULT 是最後一行" "RESULT FAIL" "$(printf '%s\n' "$OUT" | tail -n 1)"
+assert_line "failure: 失敗的指令照報 NEW_FAIL" "$OUT" "NEW_FAIL fail_b fail_b"
+assert_contains "failure: 失敗後才結束的指令照常通過" "$OUT" "slow_a | 0 | NEW 0 | KNOWN 0 | UNPARSED 0 | SKIP 0 | "
+
+cfg equiv <<EOF
+{"commands":[{"name":"e1","cmd":"bash $FX/ev.sh \$EV e1 0.3"},
+             {"name":"f2","cmd":"bash $FX/ev.sh \$EV f2 0"},
+             {"name":"e3","cmd":"bash $FX/ev.sh \$EV e3 0.1","serial":true},
+             {"name":"e4","cmd":"bash $FX/fail_a.sh","known_fail":["^a\$"],$DONE}]}
+EOF
+: > "$TMP/ev_par"
+EV="$TMP/ev_par" vr --repo "$REPO" --config "$TMP/cfg_equiv.json" --out "$TMP/out16c"
+PAR_RC="$RC"
+PAR_OUT="$(printf '%s\n' "$OUT" | sed "s#$TMP/out16c#OUT#g")"
+: > "$TMP/ev_one"
+EV="$TMP/ev_one" vr --repo "$REPO" --config "$TMP/cfg_equiv.json" --out "$TMP/out16d" --jobs 1
+assert_eq "jobs1: exit 與平行相同" "$PAR_RC" "$RC"
+assert_eq "jobs1: 輸出與平行相同（log 目錄除外）" "$PAR_OUT" "$(printf '%s\n' "$OUT" | sed "s#$TMP/out16d#OUT#g")"
+assert_eq "jobs1: 依設定順序逐一執行（serial 不提前）" "start e1 end e1 start f2 end f2 start e3 end e3 " "$(tr '\n' ' ' < "$TMP/ev_one")"
+
+cfg serial <<EOF
+{"commands":[
+ {"name":"p1","cmd":"bash $FX/ev.sh $TMP/ev_serial p1 0.6"},
+ {"name":"s1","cmd":"bash $FX/ev.sh $TMP/ev_serial s1 0.6","serial":true},
+ {"name":"p2","cmd":"bash $FX/ev.sh $TMP/ev_serial p2 0.6"},
+ {"name":"s2","cmd":"bash $FX/ev.sh $TMP/ev_serial s2 0.6","serial":true},
+ {"name":"p3","cmd":"bash $FX/ev.sh $TMP/ev_serial p3 0.6"}]}
+EOF
+: > "$TMP/ev_serial"
+vr --repo "$REPO" --config "$TMP/cfg_serial.json" --out "$TMP/out16e" --jobs 4
+assert_eq "serial: exit 0" 0 "$RC"
+assert_eq "serial: serial 指令不與任何指令重疊" none "$(python3 "$FX/overlaps.py" "$TMP/ev_serial" s1,s2)"
+assert_eq "serial: 五個指令都跑完" 5 "$(grep -c '^end' "$TMP/ev_serial")"
+assert_eq "serial: 結果表依設定檔順序" "p1 s1 p2 s2 p3 " "$(printf '%s\n' "$OUT" | bash "$FX/table.sh")"
+printf 'start p1\nstart s1\nend s1\nend p1\n' > "$TMP/ev_clash"
+assert_eq "serial: 重疊檢查器抓得到重疊（自驗）" "s1+p1" "$(python3 "$FX/overlaps.py" "$TMP/ev_clash" s1)"
+
+for bad in '"yes"' 1 null; do
+  cfg serialbad <<EOF
+{"commands":[{"name":"t","cmd":"true","serial":$bad}]}
+EOF
+  vr --repo "$REPO" --config "$TMP/cfg_serialbad.json" --out "$TMP/out16f"
+  assert_eq "serial: serial=$bad → exit 2" 2 "$RC"
+done
+for bad in 0 -1 abc 1.5; do
+  vr --repo "$REPO" --config "$TMP/cfg_pass.json" --out "$TMP/out16g" --jobs "$bad"
+  assert_eq "jobs: --jobs $bad → exit 2" 2 "$RC"
+done
+
+rm -f "$TMP/slow.pid"
+cfg partimeout <<EOF
+{"commands":[{"name":"slow","cmd":"bash $FX/slow.sh $TMP/slow.pid","timeout":1},
+             {"name":"ok","cmd":"bash $FX/ev.sh $TMP/ev_to ok 2"}]}
+EOF
+vr --repo "$REPO" --config "$TMP/cfg_partimeout.json" --out "$TMP/out16h"
+assert_eq "timeout: 平行時逾時 → exit 1" 1 "$RC"
+assert_line "timeout: 平行時仍印 killed 與秒數" "$OUT" "UNPARSED_FAIL slow killed exit=-9 timeout=1s"
+assert_contains "timeout: 逾時不影響另一指令" "$OUT" "ok | 0 | NEW 0 | KNOWN 0 | UNPARSED 0 | SKIP 0 | "
+GRANDCHILD="$(cat "$TMP/slow.pid" 2>/dev/null)"
+for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$GRANDCHILD" 2>/dev/null || break; sleep 0.3; done
+if kill -0 "$GRANDCHILD" 2>/dev/null; then bad "timeout: 平行時背景孫行程應已被殺 (pid=$GRANDCHILD)"; kill -9 "$GRANDCHILD" 2>/dev/null; else ok "timeout: 平行時背景孫行程已被殺"; fi
+
+cfg parslow <<EOF
+{"commands":[{"name":"a","cmd":"bash $FX/slow.sh $TMP/par_a.pid"},
+             {"name":"b","cmd":"bash $FX/slow.sh $TMP/par_b.pid"},
+             {"name":"c","cmd":"bash $FX/slow.sh $TMP/par_c.pid"}]}
+EOF
+for sigcase in SIGINT:-2 SIGTERM:143 SIGHUP:129; do
+  SIGNAME="${sigcase%%:*}"
+  rm -f "$TMP"/par_?.pid
+  SIG_RC="$(python3 - "$VR" "$REPO" "$TMP/cfg_parslow.json" "$TMP/out16i_$SIGNAME" "$SIGNAME" "$TMP" <<'PY'
+import os, signal, subprocess, sys, time
+vr, repo, config, out, name, tmp = sys.argv[1:7]
+def reset():
+    for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s, signal.SIG_DFL)
+proc = subprocess.Popen([vr, "--repo", repo, "--config", config, "--out", out, "--jobs", "2"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, preexec_fn=reset)
+pids = [os.path.join(tmp, "par_%s.pid" % n) for n in "ab"]
+deadline = time.time() + 20
+while time.time() < deadline and not all(os.path.exists(p) and os.path.getsize(p) for p in pids):
+    time.sleep(0.1)
+proc.send_signal(getattr(signal, name))
+try:
+    print(proc.wait(timeout=30))
+except subprocess.TimeoutExpired:
+    proc.kill()
+    print("hung")
+PY
+)"
+  assert_eq "interrupt: 平行時 $SIGNAME → exit ${sigcase##*:}" "${sigcase##*:}" "$SIG_RC"
+  for n in a b; do
+    PID="$(cat "$TMP/par_$n.pid" 2>/dev/null)"
+    for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$PID" 2>/dev/null || break; sleep 0.3; done
+    if kill -0 "$PID" 2>/dev/null; then bad "interrupt: $SIGNAME 後 $n 的孫行程應已被殺 (pid=$PID)"; kill -9 "$PID" 2>/dev/null; else ok "interrupt: $SIGNAME 後 $n 的孫行程已被殺"; fi
+  done
+  assert_eq "interrupt: $SIGNAME 後排隊中的指令沒有啟動" no "$(exists "$TMP/par_c.pid")"
+done
+
 # ---------- 15. --help 涵蓋新設定 ----------
 vr --help
 assert_contains "help: 說明 skip_allow" "$OUT" "skip_allow"
@@ -1284,6 +1440,8 @@ assert_contains "help: 說明 head 新增測試檔使基線 UNPARSED" "$OUT" "ad
 assert_contains "help: 說明 generic 要設 done_pattern" "$OUT" "generic command needs done_pattern"
 assert_contains "help: 說明 BASELINE 行" "$OUT" "BASELINE <commit> <ref>"
 assert_contains "help: dot entry 偵測的精確範圍" "$OUT" "first-level dot entry names and mtimes"
+assert_contains "help: 說明 --jobs 預設值" "$OUT" "--jobs <n> (positive integer, default "
+assert_contains "help: 說明 serial" "$OUT" '"serial": true never runs alongside another one'
 
 # ---------- --help ----------
 vr --help

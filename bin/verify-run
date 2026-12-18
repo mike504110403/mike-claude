@@ -3,7 +3,7 @@
 
 Usage:
   verify-run --repo <path> [--key <name>] [--config <file>] [--only <name>[,<name>]]
-             [--base <ref>] [--baseline-ref <ref>] [--out <dir>] [--record]
+             [--base <ref>] [--baseline-ref <ref>] [--out <dir>] [--jobs <n>] [--record]
   verify-run --check-record --repo <path> --ref <branch|hash> [--key <name>] [--config <file>]
 
 Config file (JSON), default ${VERIFY_RUN_CHECKS:-$HOME/.claude/checks}/<key>/verify.json.
@@ -14,7 +14,7 @@ the main checkout). --config overrides the lookup.
                  "env": {"X_DSN": "..."},
                  "known_fail": ["^TestFlaky$", {"re": "^TestTwice$", "count": 1}],
                  "fail_pattern": "^FAIL (.*)", "done_pattern": "^== done ==",
-                 "skip_allow": ["^TestNeedsDB$"], "timeout": 600, "note": "..."}]}
+                 "skip_allow": ["^TestNeedsDB$"], "timeout": 600, "serial": false, "note": "..."}]}
 
 commands must be non-empty; name matches [A-Za-z0-9_][A-Za-z0-9_.-]*. kind is go | vue-tsc |
 generic (default generic). cwd is relative to --repo. env is merged into the current
@@ -29,6 +29,12 @@ a skip that matches is a ruled-on legitimate skip (printed SKIP, never blocking)
 skip blocks the command (printed SKIP_FAIL). timeout is the per-command limit in seconds
 (positive integer, default 900): on expiry the whole process group is killed and the command
 counts as UNPARSED (killed) and blocks.
+
+--jobs <n> (positive integer, default %d) runs up to n commands at the same time. A command with
+"serial": true never runs alongside another one: the serial commands run first, one at a time in
+config order, then the rest run together. --jobs 1 runs every command alone in config order. A
+command that fails or times out does not stop the others, and all output below stays in config
+order. --baseline-ref base runs are not parallel.
 
 Each command runs as bash -o pipefail -c with stdin closed; stdout+stderr go to
 <out>/<name>.log (--out default: a fresh tempfile.mkdtemp dir named verify-run-<key>-*) and in its
@@ -136,7 +142,9 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -146,6 +154,7 @@ from typing import Dict, List, Optional, Tuple
 KINDS = ("go", "vue-tsc", "generic")
 DEFAULT_PROTECTED_BRANCHES = ("main", "master", "dev")
 DEFAULT_TIMEOUT_SECONDS = 900
+DEFAULT_JOBS = 5
 CATCH_ALL = re.compile(r".*")
 NODE_MODULES_DOT_ALLOW = (".bin", ".pnpm", ".modules.yaml", ".package-lock.json")
 PROBE_TEST_NAMES = ("TestVerifyRunProbe7f3a9c", "TestZqProbe/sub_42", "ExampleProbe9b1")
@@ -217,6 +226,7 @@ class Command:
     done_pattern: Optional[re.Pattern]
     skip_allow: List[re.Pattern]
     timeout: int
+    serial: bool
 
 
 @dataclass
@@ -415,6 +425,13 @@ def parse_timeout(raw: dict, where: str) -> int:
     return timeout
 
 
+def parse_serial(raw: dict, where: str) -> bool:
+    serial = raw.get("serial", False)
+    if not isinstance(serial, bool):
+        raise UsageError("%s: serial must be true or false, got %r" % (where, serial))
+    return serial
+
+
 def parse_command(raw: object) -> Command:
     if not isinstance(raw, dict) or not isinstance(raw.get("name"), str) or not isinstance(raw.get("cmd"), str):
         raise UsageError("each command needs string fields name and cmd: %r" % (raw,))
@@ -434,7 +451,7 @@ def parse_command(raw: object) -> Command:
     rules = [parse_known_rule(entry, where) for entry in known]
     return Command(name, raw["cmd"], raw.get("cwd", "."), kind, env, rules,
                    parse_fail_pattern(raw, kind, where), parse_done_pattern(raw, where),
-                   parse_skip_allow(raw, kind, where), parse_timeout(raw, where))
+                   parse_skip_allow(raw, kind, where), parse_timeout(raw, where), parse_serial(raw, where))
 
 
 @dataclass
@@ -617,22 +634,52 @@ def kill_group(pid: int) -> None:
         pass
 
 
-def execute(command: Command, repo: Path, out_dir: Path) -> Execution:
+class Stopped(Exception):
+    pass
+
+
+class Launcher:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.live: set = set()
+        self.stopped = False
+
+    def start(self, command: Command, repo: Path, sink) -> subprocess.Popen:
+        with self.lock:
+            if self.stopped:
+                raise Stopped(command.name)
+            process = subprocess.Popen(
+                ["bash", "-o", "pipefail", "-c", command.cmd], cwd=str(repo / command.cwd),
+                env=dict(os.environ, **command.env), stdin=subprocess.DEVNULL, stdout=sink,
+                stderr=subprocess.STDOUT, start_new_session=True,
+            )
+            self.live.add(process.pid)
+            return process
+
+    def release(self, process: subprocess.Popen) -> None:
+        with self.lock:
+            self.live.discard(process.pid)
+            kill_group(process.pid)
+        process.wait()
+
+    def stop(self) -> None:
+        with self.lock:
+            self.stopped = True
+            for pid in self.live:
+                kill_group(pid)
+
+
+def execute(command: Command, repo: Path, out_dir: Path, launcher: Launcher) -> Execution:
     log = out_dir / ("%s.log" % command.name)
-    env = dict(os.environ, **command.env)
     timed_out = False
     with open(log, "wb") as sink:
-        process = subprocess.Popen(
-            ["bash", "-o", "pipefail", "-c", command.cmd], cwd=str(repo / command.cwd), env=env,
-            stdin=subprocess.DEVNULL, stdout=sink, stderr=subprocess.STDOUT, start_new_session=True,
-        )
+        process = launcher.start(command, repo, sink)
         try:
             process.wait(timeout=command.timeout)
         except subprocess.TimeoutExpired:
             timed_out = True
         finally:
-            kill_group(process.pid)
-            process.wait()
+            launcher.release(process)
     return Execution(process.returncode, log, log.read_text(encoding="utf-8", errors="replace"), timed_out)
 
 
@@ -663,13 +710,37 @@ def evaluate(command: Command, run: Execution, rules: List[KnownRule], baseline:
     return outcome
 
 
-def run_command(command: Command, repo: Path, out_dir: Path, baseline: Optional[Baseline] = None) -> Outcome:
+def run_command(command: Command, repo: Path, out_dir: Path, launcher: Launcher,
+                baseline: Optional[Baseline]) -> Outcome:
     usable = baseline is None or baseline.usable
     items = baseline.items if baseline is not None and usable else None
-    outcome = evaluate(command, execute(command, repo, out_dir), command.known_fail, items)
+    outcome = evaluate(command, execute(command, repo, out_dir, launcher), command.known_fail, items)
     if not usable:
         outcome.baseline_fault = baseline
     return outcome
+
+
+def batches(commands: List[Command], jobs: int) -> List[List[Command]]:
+    if jobs == 1:
+        return [[command] for command in commands]
+    together = [command for command in commands if not command.serial]
+    return [[command] for command in commands if command.serial] + ([together] if together else [])
+
+
+def run_commands(commands: List[Command], repo: Path, out_dir: Path, baselines: Dict[str, Baseline],
+                 jobs: int) -> List[Outcome]:
+    launcher = Launcher()
+    pool = ThreadPoolExecutor(max_workers=jobs)
+    outcomes = {}
+    try:
+        for batch in batches(commands, jobs):
+            futures = [(command.name, pool.submit(run_command, command, repo, out_dir, launcher,
+                                                  baselines.get(command.name))) for command in batch]
+            outcomes.update((name, future.result()) for name, future in futures)
+    finally:
+        launcher.stop()
+        pool.shutdown(cancel_futures=True)
+    return [outcomes[command.name] for command in commands]
 
 
 def dot_entries(repo: Path, relatives: List[str]) -> Dict[Tuple[str, str], int]:
@@ -693,7 +764,7 @@ def baseline_of(command: Command, repo: Path, base_repo: Path, out_dir: Path, re
     if refused.intersection(command_dirs(command)):
         return Baseline(Unparsed.NODE_MODULES)
     before = dot_entries(repo, command_dirs(command))
-    run = execute(command, base_repo, out_dir)
+    run = execute(command, base_repo, out_dir, Launcher())
     if dot_entries(repo, command_dirs(command)) != before:
         return Baseline(Unparsed.NODE_MODULES, exit_code=run.exit_code, log=run.log)
     outcome = evaluate(command, run, [KnownRule(CATCH_ALL, None)], None)
@@ -803,9 +874,16 @@ def report(outcomes: List[Outcome], baseline_line: Optional[str] = None) -> None
     print("RESULT FAIL" if any(o.blocking for o in outcomes) else "RESULT PASS")
 
 
+def positive_int(text: str) -> int:
+    value = int(text)
+    if value <= 0:
+        raise argparse.ArgumentTypeError("must be a positive integer, got %r" % text)
+    return value
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="verify-run", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+        prog="verify-run", description=__doc__ % DEFAULT_JOBS, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--repo", required=True)
     parser.add_argument("--key")
     parser.add_argument("--config")
@@ -813,6 +891,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--base")
     parser.add_argument("--baseline-ref")
     parser.add_argument("--out")
+    parser.add_argument("--jobs", type=positive_int, default=DEFAULT_JOBS)
     parser.add_argument("--record", action="store_true")
     parser.add_argument("--check-record", action="store_true")
     parser.add_argument("--ref")
@@ -857,7 +936,7 @@ def run(args: argparse.Namespace) -> int:
     baseline_line = "BASELINE %s %s" % (base_commit, args.baseline_ref) if base_commit else None
     before = tree_state(repo) if args.record else None
     dirty_before = worktree_dirty(repo, "all") if args.record else False
-    outcomes = [run_command(command, repo, out_dir, baselines.get(command.name)) for command in commands]
+    outcomes = run_commands(commands, repo, out_dir, baselines, args.jobs)
     report(outcomes, baseline_line)
     passed = not any(o.blocking for o in outcomes)
     if args.record:

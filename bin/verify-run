@@ -112,7 +112,7 @@ Independent of --base (MISSING_ENV). Cannot be combined with --record or --check
 baseline-relative PASS is not merge-gate evidence.
 
 Exit codes: 0 all commands pass, or REUSED; 1 any command fails (SKIP_FAIL and timeouts included); 2 missing/invalid config, a bad
-ledger line under --record (without --fresh) or --check-record, or unexpected error.
+ledger line under --check-record or under --record on a clean worktree without --fresh, or unexpected error.
 
 --record: HEAD, HEAD^{tree} and `git status --porcelain --untracked-files=all
 --ignore-submodules=none` of --repo are read before the commands run. A record is written only
@@ -376,36 +376,28 @@ def ledger_rows(key: str) -> list:
     for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
         try:
             row = json.loads(line)
-            if not isinstance(row, dict):
-                raise TypeError("not an object")
+            if not isinstance(row, dict) or not isinstance(row.get("tree"), str):
+                raise TypeError("not an object with a tree")
             rows.append(row)
         except (json.JSONDecodeError, TypeError) as exc:
-            raise UsageError("bad ledger line %d in %s: %s (--record --fresh runs without reading it)"
-                             % (number, path, exc))
+            raise UsageError("bad ledger line %d in %s: %s" % (number, path, exc))
     return rows
 
 
+def gate_rows(key: str, config: Path) -> list:
+    wanted = (str(config.resolve()), config_digest(config))
+    return [row for row in ledger_rows(key) if (row.get("config"), row.get("config_sha256")) == wanted]
+
+
 def reusable_record(key: str, config: Path, tree: str) -> Optional[dict]:
-    wanted = (tree, str(config.resolve()), config_digest(config), verifier_digest())
-    matches = [row for row in ledger_rows(key)
-               if (row.get("tree"), row.get("config"), row.get("config_sha256"), row.get("verifier_sha256")) == wanted]
+    verifier = verifier_digest()
+    matches = [row for row in gate_rows(key, config)
+               if row["tree"] == tree and row.get("verifier_sha256") == verifier]
     return matches[-1] if matches else None
 
 
 def recorded_trees(key: str, config: Path) -> set:
-    path = ledger_path(key)
-    if not path.is_file():
-        return set()
-    wanted = (str(config.resolve()), config_digest(config))
-    trees = set()
-    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-        try:
-            row = json.loads(line)
-            if (row.get("config"), row.get("config_sha256")) == wanted:
-                trees.add(row["tree"])
-        except (json.JSONDecodeError, KeyError, TypeError, AttributeError) as exc:
-            raise UsageError("bad ledger line %d in %s: %s" % (number, path, exc))
-    return trees
+    return {row["tree"] for row in gate_rows(key, config)}
 
 
 def compile_regex(source: object, where: str, flags: int = 0) -> re.Pattern:
@@ -991,7 +983,10 @@ def run(args: argparse.Namespace) -> int:
             print(line)
     if args.record and not args.fresh and not worktree_dirty(repo, "all"):
         tree = tree_state(repo).tree
-        row = reusable_record(key, config, tree)
+        try:
+            row = reusable_record(key, config, tree)
+        except UsageError as exc:
+            raise UsageError("%s (--record --fresh runs without reading the ledger)" % exc)
         if row:
             print("REUSED %s head=%s time=%s" % (tree, row.get("head"), row.get("time")))
             print("RESULT PASS")

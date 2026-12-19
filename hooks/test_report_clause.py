@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""report_clause 探針：以 subprocess 餵 SubagentStart payload，驗證注入的回報條款與 brief/SKILL.md 回報格式一致。"""
+"""report_clause 探針：以 subprocess 餵 SubagentStart payload，驗證注入的回報條款與 skills/work/SKILL.md「派工」的回報格式一致。"""
 import json
 import os
 import subprocess

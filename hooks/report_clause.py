@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """SubagentStart hook：對每個 subagent 注入回報條款（橫切條款，臨時 prompt 派工也生效）。
 
-單一 source 在 brief/SKILL.md 回報格式段；本檔只是它的機械投放器。
+單一 source 在 skills/work/SKILL.md「派工」brief 第 5 欄；本檔只是它的機械投放器。
 """
 import json
 import sys

@@ -3,7 +3,7 @@
 
 Usage:
   verify-run --repo <path> [--key <name>] [--config <file>] [--only <name>[,<name>]]
-             [--base <ref>] [--baseline-ref <ref>] [--out <dir>] [--jobs <n>] [--record]
+             [--base <ref>] [--baseline-ref <ref>] [--out <dir>] [--jobs <n>] [--record [--fresh]]
   verify-run --check-record --repo <path> --ref <branch|hash> [--key <name>] [--config <file>]
 
 Config file (JSON), default ${VERIFY_RUN_CHECKS:-$HOME/.claude/checks}/<key>/verify.json.
@@ -124,7 +124,11 @@ run, current branch or "", absolute config path, sha256 of the config file conte
 appended to ${VERIFY_RUN_EVIDENCE:-$HOME/.claude/evidence}/<key>/verify-run.jsonl, and the line
 RECORDED <tree> is printed; otherwise NOT_RECORDED <reason>. The exit code is the run's.
 --record always runs the full default config: combining it with --only, --config or --key
-exits 2.
+exits 2. Reuse: when the status read before the run is empty, nothing is hidden by
+assume-unchanged or skip-worktree, and the ledger already has a line for HEAD^{tree} with the same
+config and config_sha256 (the --check-record match), --record runs nothing and prints
+REUSED <tree> and RESULT PASS, exit 0 (MISSING_ENV lines from --base still print first).
+--fresh (only with --record) skips the reuse and always runs.
 
 --check-record: run nothing. Print PROTECTED <b1>,<b2>,... (the config's optional
 "protected_branches" list of branch names, default main,master,dev: merges into these need a
@@ -904,6 +908,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--out")
     parser.add_argument("--jobs", type=positive_int, default=DEFAULT_JOBS)
     parser.add_argument("--record", action="store_true")
+    parser.add_argument("--fresh", action="store_true")
     parser.add_argument("--check-record", action="store_true")
     parser.add_argument("--ref")
     return parser
@@ -921,6 +926,8 @@ def validate_mode(args: argparse.Namespace) -> None:
             raise UsageError("--baseline-ref must be non-empty and not start with '-': %r" % args.baseline_ref)
         if args.record or args.check_record:
             raise UsageError("--baseline-ref cannot be combined with --record or --check-record")
+    if args.fresh and not args.record:
+        raise UsageError("--fresh is only valid with --record")
     if args.record and (args.only is not None or args.config is not None or args.key is not None):
         raise UsageError("--record runs the full default config: it cannot be combined with --only, --config or --key")
 
@@ -945,12 +952,18 @@ def run(args: argparse.Namespace) -> int:
     config = config_path(args, key)
     configured = load_config(config).commands
     commands = select(configured, args.only)
-    out_dir = Path(args.out) if args.out else Path(tempfile.mkdtemp(prefix="verify-run-%s-" % key))
-    out_dir.mkdir(parents=True, exist_ok=True)
     if args.base:
         provided = set(os.environ).union(*(command.env for command in configured))
         for line in missing_env(repo, args.base, provided):
             print(line)
+    if args.record and not args.fresh and not worktree_dirty(repo, "all"):
+        tree = tree_state(repo).tree
+        if tree in recorded_trees(key, config):
+            print("REUSED %s" % tree)
+            print("RESULT PASS")
+            return 0
+    out_dir = Path(args.out) if args.out else Path(tempfile.mkdtemp(prefix="verify-run-%s-" % key))
+    out_dir.mkdir(parents=True, exist_ok=True)
     base_commit, baselines = run_baseline(repo, args.baseline_ref, commands, out_dir) if args.baseline_ref else (None, {})
     baseline_line = "BASELINE %s %s" % (base_commit, args.baseline_ref) if base_commit else None
     before = tree_state(repo) if args.record else None

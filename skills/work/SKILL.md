@@ -46,7 +46,7 @@ description: 工程任務的唯一流程：小改／大改兩級分流、派工�
 
 - **工人回報的可重跑指令，大腦重跑一次，輸出對得上才算完成。** 另核 `git -C <worktree> rev-parse HEAD` 等於回報的 commit，`git -C <worktree> diff --stat <切自 commit>..HEAD` 沒有越出範圍。驗的是 commit 內容，不是工作區現況。
 - 證據依改動面：
-  - **後端**：測試＋build。repo 有 `~/.claude/checks/<key>/verify.json` → `~/.claude/bin/verify-run --repo <worktree> --base <切自 commit>`，貼結果表與 `RESULT` 行，`NEW_FAIL`／`MISSING_ENV`／SKIP 非零逐項判讀；沒有 → 照 `~/.claude/PROJECTS.md` 該 repo 的驗證指令。PROJECTS.md 裡「碰到 X 才加跑」的條件指令（如帶 DSN 的整合測試）不在 verify-run 內，命中就另跑。
+  - **後端**：測試＋build。repo 有 `~/.claude/checks/<key>/verify.json` → `~/.claude/bin/verify-run --repo <worktree> --base <切自 commit> --record`（commit 後工作區乾淨時跑，一律背景執行；同 tree 同設定已 PASS 會秒回 `REUSED`，要重跑加 `--fresh`），貼結果表與 `RESULT` 行，`NEW_FAIL`／`MISSING_ENV`／SKIP 非零逐項判讀；沒有 → 照 `~/.claude/PROJECTS.md` 該 repo 的驗證指令。PROJECTS.md 裡「碰到 X 才加跑」的條件指令（如帶 DSN 的整合測試）不在 verify-run 內，命中就另跑。
   - **前端**：typecheck＋lint＋build＋**Mike 地端手測**（/local-stack 起棧；API 指向地端的判準見 /vue-dev）。通知 Mike 時附測試入口與重點路徑清單，畫面問題請他給截圖檔案路徑。
   - **前後端**：兩者都要。
 - 環境起不來 → 降一階（地端全棧 → 只起後端 → 靜讀＋跨端對照），並在 `wip.md` 記驗證債：為何降、替代證據、未驗項目。

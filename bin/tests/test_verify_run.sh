@@ -799,6 +799,55 @@ assert_eq "record: 跑的途中 HEAD 變動 → exit 照判定 0" 0 "$RC"
 assert_contains "record: 跑的途中 HEAD 變動 → NOT_RECORDED" "$OUT" "NOT_RECORDED"
 assert_eq "record: 跑的途中 HEAD 變動 → 不寫" "$ROWS_BEFORE" "$(ledger_rows)"
 
+checks_with checks_reuse <<EOF
+{"commands":[{"name":"m","cmd":"touch $TMP/reuse-ran"}]}
+EOF
+REUSE_LEDGER="$TMP/ev_reuse/foo/verify-run.jsonl"
+reuse_rows() { if [ -f "$REUSE_LEDGER" ]; then wc -l < "$REUSE_LEDGER" | tr -d ' '; else echo 0; fi; }
+reuse_vr() { VERIFY_RUN_EVIDENCE="$TMP/ev_reuse" VERIFY_RUN_CHECKS="$TMP/checks_reuse" vr --repo "$WT" "$@"; }
+REUSE_TREE="$(git -C "$WT" rev-parse 'HEAD^{tree}')"
+reuse_vr --out "$TMP/out9r1" --record
+assert_line "reuse: 第一次照跑並記錄" "$OUT" "RECORDED $REUSE_TREE"
+rm -f "$TMP/reuse-ran"
+reuse_vr --out "$TMP/out9r2" --record
+assert_eq "reuse: 同 tree 同設定 → exit 0" 0 "$RC"
+assert_line "reuse: 印 REUSED <tree>" "$OUT" "REUSED $REUSE_TREE"
+assert_line "reuse: 印 RESULT PASS" "$OUT" "RESULT PASS"
+assert_eq "reuse: 不跑任何指令" no "$(exists "$TMP/reuse-ran")"
+assert_eq "reuse: 不建輸出目錄" no "$(exists "$TMP/out9r2")"
+assert_eq "reuse: 不寫帳本" 1 "$(reuse_rows)"
+reuse_vr --out "$TMP/out9r3"
+assert_not_contains "reuse: 沒帶 --record 照跑" "$OUT" "REUSED"
+assert_eq "reuse: 沒帶 --record 有跑指令" yes "$(exists "$TMP/reuse-ran")"
+rm -f "$TMP/reuse-ran"
+reuse_vr --out "$TMP/out9r4" --record --fresh
+assert_line "reuse: --fresh 照跑並記錄" "$OUT" "RECORDED $REUSE_TREE"
+assert_eq "reuse: --fresh 有跑指令" yes "$(exists "$TMP/reuse-ran")"
+assert_eq "reuse: --fresh 寫帳本" 2 "$(reuse_rows)"
+rm -f "$TMP/reuse-ran"
+printf 'dirty\n' > "$WT/reuse-dirty.txt"
+reuse_vr --out "$TMP/out9r5" --record
+assert_not_contains "reuse: 有未 commit 檔不沿用" "$OUT" "REUSED"
+assert_eq "reuse: 有未 commit 檔照跑" yes "$(exists "$TMP/reuse-ran")"
+rm -f "$WT/reuse-dirty.txt" "$TMP/reuse-ran"
+git -C "$WT" update-index --assume-unchanged sub/f
+reuse_vr --out "$TMP/out9r6" --record
+assert_not_contains "reuse: assume-unchanged 不沿用" "$OUT" "REUSED"
+git -C "$WT" update-index --no-assume-unchanged sub/f
+rm -f "$TMP/reuse-ran"
+printf '{"commands":[{"name":"m","cmd":"touch %s/reuse-ran"},{"name":"n","cmd":"true"}]}' "$TMP" > "$TMP/checks_reuse/foo/verify.json"
+reuse_vr --out "$TMP/out9r7" --record
+assert_not_contains "reuse: 設定檔改過不沿用" "$OUT" "REUSED"
+assert_line "reuse: 設定檔改過照跑並記錄" "$OUT" "RECORDED $REUSE_TREE"
+rm -f "$TMP/reuse-ran"
+git -C "$WT" commit -q --allow-empty -m reuse-next >/dev/null 2>&1
+printf 'next\n' > "$WT/reuse-next.txt"; git -C "$WT" add reuse-next.txt >/dev/null 2>&1; git -C "$WT" commit -q -m reuse-next2 >/dev/null 2>&1
+reuse_vr --out "$TMP/out9r8" --record
+assert_not_contains "reuse: tree 變了不沿用" "$OUT" "REUSED"
+assert_eq "reuse: tree 變了照跑" yes "$(exists "$TMP/reuse-ran")"
+reuse_vr --out "$TMP/out9r9" --fresh
+assert_eq "reuse: --fresh 不搭 --record → 2" 2 "$RC"
+
 # ---------- 11. go SKIP 阻擋與 skip_allow ----------
 script go_skip.sh <<'SH'
 echo "=== RUN   TestA"

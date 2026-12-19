@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+"""guard-stats：從對話紀錄彙總守衛的 deny／ask，作為調整規則鬆緊的依據。只讀，不改守衛、不另存 log。
+
+  guard-stats [--days 14] [--top 20]          依標題（reason 第一行）列次數、session 數、最後日期
+  guard-stats --examples <標題片段> [--top 20]  列出命中該標題的指令開頭與 tool_use_id
+
+來源 ~/.claude/projects 下的 *.jsonl（--root 可覆寫），範圍受 Claude Code 的對話紀錄保留天數限制。
+deny 取 toolUseResult 以 `Error: PreToolUse:<工具> hook error: ` 開頭的紀錄，涵蓋所有 PreToolUse hook、不只守衛；
+ask 取 hook_success 附件 stdout 裡的 permissionDecision，bypass 下 ask 已自動放行。
+同一 tool_use_id、同一判定、同一標題只算一次（續接的 session 會複製紀錄）。--examples 會印出指令原文片段，可能含機密字串。
+"""
+import argparse
+import glob
+import json
+import os
+import re
+import sys
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
+from typing import NamedTuple
+
+DEFAULT_ROOT = "~/.claude/projects"
+DENY_RESULT = re.compile(r"Error: PreToolUse:\S+ hook error: (.*)", re.DOTALL)
+HEADLINE_WIDTH = 78
+COMMAND_WIDTH = 160
+
+
+class Verdict(NamedTuple):
+    decision: str
+    headline: str
+    tool_use_id: str
+    session: str
+    when: datetime
+
+
+def parse_time(text):
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except (AttributeError, ValueError):
+        return None
+    return parsed if parsed.tzinfo else None
+
+
+def first_line(text):
+    return text.strip().split("\n", 1)[0]
+
+
+def content_blocks(record, kind):
+    message = record.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    return [b for b in content if isinstance(b, dict) and b.get("type") == kind] if isinstance(content, list) else []
+
+
+def denied(record):
+    result = record.get("toolUseResult")
+    match = DENY_RESULT.match(result) if isinstance(result, str) else None
+    blocks = content_blocks(record, "tool_result")
+    return ("deny", first_line(match.group(1)), blocks[0].get("tool_use_id")) if match and blocks else None
+
+
+def asked(record):
+    attachment = record.get("attachment")
+    if not isinstance(attachment, dict) or attachment.get("type") != "hook_success" or \
+            attachment.get("hookEvent") != "PreToolUse":
+        return None
+    try:
+        output = json.loads(attachment.get("stdout") or "")["hookSpecificOutput"]
+        if output["permissionDecision"] != "ask":
+            return None
+        return "ask", first_line(output["permissionDecisionReason"]), attachment.get("toolUseID")
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def records(path):
+    with open(path, encoding="utf-8", errors="replace") as lines:
+        for line in lines:
+            if "PreToolUse" not in line and '"tool_use"' not in line:
+                continue
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(record, dict):
+                yield record
+
+
+def scan(root, since):
+    verdicts, commands = {}, {}
+    for path in glob.glob(os.path.join(root, "**", "*.jsonl"), recursive=True):
+        try:
+            if os.path.getmtime(path) < since.timestamp():
+                continue
+            for record in records(path):
+                for block in content_blocks(record, "tool_use"):
+                    commands[block.get("id")] = block.get("input")
+                found, when = denied(record) or asked(record), parse_time(record.get("timestamp"))
+                if found and when and when >= since:
+                    verdicts.setdefault(found, Verdict(*found, str(record.get("sessionId")), when))
+        except OSError as error:
+            print(f"略過 {path}：{error}", file=sys.stderr)
+    return list(verdicts.values()), commands
+
+
+def one_line(text, width):
+    flat = " ".join("".join(c if c.isprintable() else " " for c in text).split())
+    return flat if len(flat) <= width else flat[:width - 1] + "…"
+
+
+def summary(verdicts, top):
+    groups = defaultdict(list)
+    for verdict in verdicts:
+        groups[(verdict.decision, verdict.headline)].append(verdict)
+    lines = []
+    for decision in ("deny", "ask"):
+        ranked = sorted(((key[1], hits) for key, hits in groups.items() if key[0] == decision),
+                        key=lambda item: (-len(item[1]), item[0]))
+        lines.append(f"{decision} 共 {sum(len(hits) for _, hits in ranked)} 次、{len(ranked)} 種標題")
+        for headline, hits in ranked[:top]:
+            sessions = len({hit.session for hit in hits})
+            last = max(hit.when for hit in hits).astimezone()
+            lines.append(f"{len(hits):>5}  {sessions:>3} session  {last:%m-%d}  {one_line(headline, HEADLINE_WIDTH)}")
+    return lines
+
+
+def command_of(tool_input):
+    if not isinstance(tool_input, dict):
+        return "（對話紀錄裡找不到這次呼叫）"
+    return str(tool_input.get("command") or tool_input.get("file_path") or json.dumps(tool_input, ensure_ascii=False))
+
+
+def examples(verdicts, commands, needle, top):
+    hits = sorted((v for v in verdicts if needle in v.headline), key=lambda v: v.when, reverse=True)
+    lines = [f"命中 {len(hits)} 次，列最近 {min(top, len(hits))} 次"]
+    for hit in hits[:top]:
+        lines.append(f"{hit.when.astimezone():%m-%d %H:%M}  {hit.decision}  {hit.tool_use_id}  "
+                     f"{one_line(command_of(commands.get(hit.tool_use_id)), COMMAND_WIDTH)}")
+    return lines
+
+
+def positive(text):
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError("必須是正整數")
+    return value
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="guard-stats", description="彙總對話紀錄裡守衛的 deny／ask（只讀）")
+    parser.add_argument("--days", type=positive, default=14)
+    parser.add_argument("--top", type=positive, default=20)
+    parser.add_argument("--examples", metavar="標題片段")
+    parser.add_argument("--root", default=DEFAULT_ROOT)
+    args = parser.parse_args()
+    root = os.path.expanduser(args.root)
+    if not os.path.isdir(root):
+        parser.error(f"找不到目錄：{root}")
+    verdicts, commands = scan(root, datetime.now(timezone.utc) - timedelta(days=args.days))
+    lines = examples(verdicts, commands, args.examples, args.top) if args.examples else summary(verdicts, args.top)
+    print("\n".join(lines))
+
+
+if __name__ == "__main__":
+    main()

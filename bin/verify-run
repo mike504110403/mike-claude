@@ -83,7 +83,7 @@ MISSING_ENV (only with --base, which scans the committed range <base>...HEAD onl
 git toplevel): a *_test.go next to a changed file has a string literal NAME ending in _DSN,
 _URL or _ADDR that neither any command's env nor the current environment provides; reported,
 never blocking.
-The last lines are a result table, one row per command
+Except for a reused --record (below), the last lines are a result table, one row per command
 "name | exit | NEW n | KNOWN n | UNPARSED n | SKIP n | log", and RESULT PASS or RESULT FAIL.
 When any SKIP_FAIL was printed, one line "SKIP_FAIL_TOTAL <n>" precedes the table.
 
@@ -111,7 +111,8 @@ baseline-relative PASS can be told apart from a plain one.
 Independent of --base (MISSING_ENV). Cannot be combined with --record or --check-record: a
 baseline-relative PASS is not merge-gate evidence.
 
-Exit codes: 0 all commands pass; 1 any command fails (SKIP_FAIL and timeouts included); 2 missing/invalid config or unexpected error.
+Exit codes: 0 all commands pass, or REUSED; 1 any command fails (SKIP_FAIL and timeouts included); 2 missing/invalid config, a bad
+ledger line under --record (without --fresh) or --check-record, or unexpected error.
 
 --record: HEAD, HEAD^{tree} and `git status --porcelain --untracked-files=all
 --ignore-submodules=none` of --repo are read before the commands run. A record is written only
@@ -119,15 +120,19 @@ when the run ends RESULT PASS, that status was empty before the run and no file 
 assume-unchanged or skip-worktree (`git ls-files -v`, both before and after), HEAD and its tree are
 unchanged after it, and no tracked file changed during it (`--untracked-files=no`: untracked
 files the commands create, such as logs, do not matter). The record is one JSON line
-{"tree", "head", "branch", "config", "config_sha256", "time"} (the tree and HEAD read before the
-run, current branch or "", absolute config path, sha256 of the config file content, ISO8601 UTC)
+{"tree", "head", "branch", "config", "config_sha256", "verifier_sha256", "time"} (the tree and HEAD
+read before the run, current branch or "", absolute config path, sha256 of the config file content,
+sha256 of this verify-run file, ISO8601 UTC)
 appended to ${VERIFY_RUN_EVIDENCE:-$HOME/.claude/evidence}/<key>/verify-run.jsonl, and the line
 RECORDED <tree> is printed; otherwise NOT_RECORDED <reason>. The exit code is the run's.
 --record always runs the full default config: combining it with --only, --config or --key
 exits 2. Reuse: when the status read before the run is empty, nothing is hidden by
 assume-unchanged or skip-worktree, and the ledger already has a line for HEAD^{tree} with the same
-config and config_sha256 (the --check-record match), --record runs nothing and prints
-REUSED <tree> and RESULT PASS, exit 0 (MISSING_ENV lines from --base still print first).
+config, config_sha256 and verifier_sha256 (so a record made by an older verify-run is not reused,
+while --check-record still accepts it), --record runs nothing and prints
+"REUSED <tree> head=<head> time=<time>" of the newest matching line and RESULT PASS, exit 0
+(MISSING_ENV lines from --base still print first). The result table to read is the one of the run
+that printed RECORDED for that line.
 --fresh (only with --record) skips the reuse and always runs.
 
 --check-record: run nothing. Print PROTECTED <b1>,<b2>,... (the config's optional
@@ -354,9 +359,37 @@ def append_record(key: str, state: TreeState, config: Path) -> None:
     path = ledger_path(key)
     path.parent.mkdir(parents=True, exist_ok=True)
     row = {"tree": state.tree, "head": state.head, "branch": state.branch, "config": str(config.resolve()),
-           "config_sha256": config_digest(config), "time": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+           "config_sha256": config_digest(config), "verifier_sha256": verifier_digest(), "time": datetime.now(timezone.utc).isoformat(timespec="seconds")}
     with open(path, "a", encoding="utf-8") as sink:
         sink.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def verifier_digest() -> str:
+    return hashlib.sha256(Path(__file__).resolve().read_bytes()).hexdigest()
+
+
+def ledger_rows(key: str) -> list:
+    path = ledger_path(key)
+    if not path.is_file():
+        return []
+    rows = []
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        try:
+            row = json.loads(line)
+            if not isinstance(row, dict):
+                raise TypeError("not an object")
+            rows.append(row)
+        except (json.JSONDecodeError, TypeError) as exc:
+            raise UsageError("bad ledger line %d in %s: %s (--record --fresh runs without reading it)"
+                             % (number, path, exc))
+    return rows
+
+
+def reusable_record(key: str, config: Path, tree: str) -> Optional[dict]:
+    wanted = (tree, str(config.resolve()), config_digest(config), verifier_digest())
+    matches = [row for row in ledger_rows(key)
+               if (row.get("tree"), row.get("config"), row.get("config_sha256"), row.get("verifier_sha256")) == wanted]
+    return matches[-1] if matches else None
 
 
 def recorded_trees(key: str, config: Path) -> set:
@@ -958,8 +991,9 @@ def run(args: argparse.Namespace) -> int:
             print(line)
     if args.record and not args.fresh and not worktree_dirty(repo, "all"):
         tree = tree_state(repo).tree
-        if tree in recorded_trees(key, config):
-            print("REUSED %s" % tree)
+        row = reusable_record(key, config, tree)
+        if row:
+            print("REUSED %s head=%s time=%s" % (tree, row.get("head"), row.get("time")))
             print("RESULT PASS")
             return 0
     out_dir = Path(args.out) if args.out else Path(tempfile.mkdtemp(prefix="verify-run-%s-" % key))

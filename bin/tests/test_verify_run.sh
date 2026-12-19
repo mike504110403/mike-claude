@@ -811,11 +811,16 @@ assert_line "reuse: 第一次照跑並記錄" "$OUT" "RECORDED $REUSE_TREE"
 rm -f "$TMP/reuse-ran"
 reuse_vr --out "$TMP/out9r2" --record
 assert_eq "reuse: 同 tree 同設定 → exit 0" 0 "$RC"
-assert_line "reuse: 印 REUSED <tree>" "$OUT" "REUSED $REUSE_TREE"
+assert_contains "reuse: 印 REUSED <tree> 與命中紀錄的 head" "$OUT" "REUSED $REUSE_TREE head=$(git -C "$WT" rev-parse HEAD) time="
 assert_line "reuse: 印 RESULT PASS" "$OUT" "RESULT PASS"
 assert_eq "reuse: 不跑任何指令" no "$(exists "$TMP/reuse-ran")"
 assert_eq "reuse: 不建輸出目錄" no "$(exists "$TMP/out9r2")"
 assert_eq "reuse: 不寫帳本" 1 "$(reuse_rows)"
+cp "$VR" "$TMP/vr-variant"; printf '\n# variant\n' >> "$TMP/vr-variant"
+OUT="$(VERIFY_RUN_EVIDENCE="$TMP/ev_reuse" VERIFY_RUN_CHECKS="$TMP/checks_reuse" python3 "$TMP/vr-variant" --repo "$WT" --out "$TMP/out9rv" --record 2>&1)"
+assert_not_contains "reuse: verify-run 改版後舊紀錄不沿用" "$OUT" "REUSED"
+assert_eq "reuse: verify-run 改版後照跑" yes "$(exists "$TMP/reuse-ran")"
+rm -f "$TMP/reuse-ran"
 reuse_vr --out "$TMP/out9r3"
 assert_not_contains "reuse: 沒帶 --record 照跑" "$OUT" "REUSED"
 assert_eq "reuse: 沒帶 --record 有跑指令" yes "$(exists "$TMP/reuse-ran")"
@@ -823,7 +828,7 @@ rm -f "$TMP/reuse-ran"
 reuse_vr --out "$TMP/out9r4" --record --fresh
 assert_line "reuse: --fresh 照跑並記錄" "$OUT" "RECORDED $REUSE_TREE"
 assert_eq "reuse: --fresh 有跑指令" yes "$(exists "$TMP/reuse-ran")"
-assert_eq "reuse: --fresh 寫帳本" 2 "$(reuse_rows)"
+assert_eq "reuse: --fresh 寫帳本" 3 "$(reuse_rows)"
 rm -f "$TMP/reuse-ran"
 printf 'dirty\n' > "$WT/reuse-dirty.txt"
 reuse_vr --out "$TMP/out9r5" --record
@@ -847,6 +852,13 @@ assert_not_contains "reuse: tree 變了不沿用" "$OUT" "REUSED"
 assert_eq "reuse: tree 變了照跑" yes "$(exists "$TMP/reuse-ran")"
 reuse_vr --out "$TMP/out9r9" --fresh
 assert_eq "reuse: --fresh 不搭 --record → 2" 2 "$RC"
+assert_contains "reuse: --fresh 不搭 --record 的原因" "$OUT" "--fresh is only valid with --record"
+printf 'not json\n' >> "$REUSE_LEDGER"
+reuse_vr --out "$TMP/out9r10" --record
+assert_eq "reuse: 帳本壞列 → 2" 2 "$RC"
+assert_contains "reuse: 帳本壞列提示 --fresh" "$OUT" "--record --fresh"
+reuse_vr --out "$TMP/out9r11" --record --fresh
+assert_eq "reuse: 帳本壞列時 --fresh 照跑" 0 "$RC"
 
 # ---------- 11. go SKIP 阻擋與 skip_allow ----------
 script go_skip.sh <<'SH'

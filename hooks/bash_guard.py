@@ -3411,10 +3411,21 @@ def dynamic_reaches(word, base, named, roots):
         path.casefold().startswith(reached.casefold()) for root in roots for path in {root, os.path.realpath(root)})))
 
 
+BRACKET_EXPRESSION = re.compile(r"\[!?\]?[^\]]*\]")
+
+
+def word_glob_matches(pattern, name):
+    """pattern 取自指令。字元範圍顛倒（`[z-a]`）時 fnmatch 丟 re.error：每個方括號段放寬成 `?`，只會多擋。"""
+    try:
+        return fnmatch.fnmatchcase(name, pattern)
+    except re.error:
+        return fnmatch.fnmatchcase(name, BRACKET_EXPRESSION.sub("?", pattern))
+
+
 def component_matches(pattern, name):
     if name.startswith(".") and not pattern.startswith("."):
         return False
-    return fnmatch.fnmatchcase(name.casefold(), pattern.casefold())
+    return word_glob_matches(pattern.casefold(), name.casefold())
 
 
 def pattern_kind(pattern, tree, roots):
@@ -3996,7 +4007,7 @@ def waive_hit(parsed):
 
 
 def is_release_flow(word):
-    return fnmatch.fnmatchcase(RELEASE_FLOW, command_name(word))
+    return word_glob_matches(command_name(word), RELEASE_FLOW)
 
 
 def release_flow_args(segment):

@@ -1575,6 +1575,21 @@ PROTECTION_SCOPE = [
     ("rm -r ~/.claude/hooks/old", "/tmp", "ask"),
 ]
 
+BAD_RANGE_PATTERNS = [
+    ("python3 -c 'print([\"- \"])'", "allow", ""),
+    ("python3 -I -c 'a=[1];[print((\"- \" if b[\"t\"] else \"\")+b[\"x\"]) for b in a]'", "allow", ""),
+    ("echo x > ~/[z-a]/b/c", "allow", ""),
+    ("python3 notify.py '[PROJ-123] done'", "allow", ""),
+    ("python3 x.py ~/Downloads/'[2026-12-01] invoice.pdf'", "allow", ""),
+    ("python3 -c '[print(\"- \" + x) for x in [\"a\"]]'", "allow", ""),
+    ("node -e '[\"2026-12-01\"].map(d => console.log(d))'", "allow", ""),
+    ("python3 '[!z-a]elease-flow' lottery tag", "deny", "release-flow"),
+    ("~/.claude/bin/release-flo[z-aw] lottery tag", "deny", "release-flow"),
+    ("python3 ~/.claude/bin/release-flo[z-aw] lottery tag", "deny", "release-flow"),
+    ("echo x > ~/.claude/[z-as]tate/x", "deny", "受保護"),
+    ("echo x > ~/.claude/stat[z-ae]/x", "deny", "受保護"),
+]
+
 # 超長命令：不跑 FORCE_RE／PUSH_RE／push_target；命中 deny 類別關鍵字就 deny，既有 regex 照跑
 PAD = " # " + "x" * 9000
 LONG_CASES = [
@@ -2480,6 +2495,11 @@ def main():
         elapsed, passed = 5.0, False
     fails += not passed
     print(f"{'OK ' if passed else 'FAIL'} rm 大量 -rr 判 ask 且 {elapsed:.2f}s < 3s")
+
+    for cmd, expected, word in BAD_RANGE_PATTERNS:
+        actual, reason = decide_with_reason(cmd, "/tmp")
+        fails += check(actual == expected and word in reason and "無法判定" not in reason,
+                       f"壞字元範圍 {cmd!r} => {actual} (expected {expected} {word})")
 
     for cmd, expected, word in LONG_CASES:
         actual, reason = decide_with_reason(cmd)

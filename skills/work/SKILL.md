@@ -11,7 +11,7 @@ description: 工程任務的唯一流程：小改／大改兩級分流、派工�
 
 第一句宣告「小改／大改：一句原因；改動面：後端／前端／前後端」。
 
-- **小改**：單一意圖、做法清楚、單一 repo。直接做 → 證據 → commit → 停。**不派 reviewer。**
+- **小改**：單一意圖、做法清楚、單一 repo。直接做 → commit → 證據（照「驗收」）→ 停。**不派 reviewer。**
 - **大改**：其他全部；碰金流、認證、DB migration、守衛、全域配置、nginx 設定、不可逆操作一律大改。動工前給 Mike ≤5 行計畫卡，點頭才做：
   ```
   目標：
@@ -47,6 +47,7 @@ description: 工程任務的唯一流程：小改／大改兩級分流、派工�
 - **工人回報的可重跑指令，大腦重跑一次，輸出對得上才算完成。** 另核 `git -C <worktree> rev-parse HEAD` 等於回報的 commit，`git -C <worktree> diff --stat <切自 commit>..HEAD` 沒有越出範圍。驗的是 commit 內容，不是工作區現況。
 - 證據依改動面：
   - **後端**：測試＋build。repo 有 `~/.claude/checks/<key>/verify.json` → `~/.claude/bin/verify-run --repo <worktree> --base <切自 commit> --record`（commit 後工作區乾淨時跑，一律背景執行；同 tree 同設定已 PASS 會秒回 `REUSED`：大腦重跑得 `REUSED` 即算對得上、判讀用印 `RECORDED` 那次的表，要自己的表加 `--fresh`），貼結果表與 `RESULT` 行，`NEW_FAIL`／`MISSING_ENV`／SKIP 非零逐項判讀；沒有 → 照 `~/.claude/PROJECTS.md` 該 repo 的驗證指令。PROJECTS.md 裡「碰到 X 才加跑」的條件指令（如帶 DSN 的整合測試）不在 verify-run 內，命中就另跑。
+  - **定點與背景**（repo 有 `~/.claude/checks/<key>/quick.json`）：開發、修正中先跑 `~/.claude/bin/verify-run --repo <worktree> --base <切自 commit> --config ~/.claude/checks/<key>/quick.json`，只測改到的部分、可帶未 commit 改動；定點已綠過一次後再修，前面加 `QUICK_BASE=<上次定點綠的 commit>` 只測之後的改動；它不是證據；`KNOWN_FAIL uncovered <檔>` 是它沒驗到的檔，自己補一個直接相關的測試或留給完整驗收，不必停。定點綠才 commit、把上一條的完整驗收放背景，等待時可接不相依的需求（另一個 worktree；同 repo 同時只跑一個完整驗收，跑的期間不動該 worktree）。完整驗收紅了自行讀 log 回原 worktree 修 → 定點綠 → 新 commit → 重跑；同一需求的完整驗收連 3 次紅 → 停下回報 Mike（定點紅不計次）。`RESULT PASS` 前不說完成、不派 reviewer、不合併、不推。
   - **前端**：typecheck＋lint＋build＋**Mike 地端手測**（/local-stack 起棧；API 指向地端的判準見 /vue-dev）。通知 Mike 時附測試入口與重點路徑清單，畫面問題請他給截圖檔案路徑。
   - **前後端**：兩者都要。
 - 環境起不來 → 降一階（地端全棧 → 只起後端 → 靜讀＋跨端對照），並在 `wip.md` 記驗證債：為何降、替代證據、未驗項目。
@@ -71,7 +72,6 @@ description: 工程任務的唯一流程：小改／大改兩級分流、派工�
 - 指定具體值或語義（0＝未設定、null 語義、欄位形狀）前，沿資料流讀到每個消費端。
 - 驗收用的 grep、計數、`-run` 名稱、基線紅清單，先在目標基準實跑一次再寫進判準。
 - 每條斷言問一次「bug 存在時它會紅嗎」；改動前就成立、拿常數對常數、輸出重合的都是恆真。
-- 數字期望值手算，fixture 加總要自洽。
 - 本機 `grep` 是 ugrep：多檔搜尋行號會錯，行號以 `sed -n` 為準。
 - 前端工具一律專案自身執行檔（`pnpm exec`、`./node_modules/.bin/`），不用裸 `npx`；`vue-tsc` 只出 `TS5xxx`／`TS6504` 時是沒開始檢查。
 - 修正輪是新錯高發區：修完對照原始指派逐項勾，不只看被打回那條。

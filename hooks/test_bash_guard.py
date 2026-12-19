@@ -887,6 +887,12 @@ CASES = [
         "mr create --title x --push=false --push", "mr create --push=false --auto-merge", "api -XPOST projects/1/merge_requests/2/merge",
         "api --method=post projects/1", "api graphql -f query=x", "api projects/1/merge_requests", "release create v1",
         "ci run", "ci trigger 1", "ci retry 1", "job play 1", "-R a/b mr merge 1", "mr", "",
+        "ci trace", "ci trace 123", "ci trace build_go_mr", "ci trace --pipeline-id=12", "ci trace 123 --pipeline-id=12",
+        "ci trace deploy_m5_prod --pipeline-id=12", "ci trace deploy_x_mr --pipeline-id=12", "ci trace m5_rollback_mr --pipeline-id=12", "ci trace build_go_mr2 --pipeline-id=12",
+        "ci trace https://git.example.com/a/b/-/jobs/1 --pipeline-id=12", "ci trace build_go_mr --pipeline-id=0",
+        "ci trace build_go_mr --pipeline-id=12x", "ci trace build_go_mr --pipeline-id 12", "ci trace build_go_mr --branch=prod",
+        "ci trace build_go_mr --pipeline-id=12 -R a/b", "ci trace $J_mr --pipeline-id=12",
+        "ci trace {deploy,x_mr} --pipeline-id=12", "ci retry build_go_mr --pipeline-id=12",
         "auth status -t", "auth status --show-token", "auth status --show-token=true", "auth status -at",
         "auth status -h gitlab.example.com -t", "auth status -t=true",
         "mr create --push=false --create-source-branch", "mr create --push=false --recover",
@@ -896,6 +902,9 @@ CASES = [
         "mr create --push=false -- --title x", "mr create --push=false -R a/b",
         "mr create --push=false --title x --remove-source-branch")],
     ("env glab mr merge 1", "deny"),
+    ("echo 123 | xargs -I x_mr glab ci trace x_mr --pipeline-id=12", "deny"),
+    ("GITLAB_REPO=a/b glab ci trace build_go_mr --pipeline-id=12", "deny"),
+    ("cd /tmp && glab ci trace build_go_mr --pipeline-id=12", "allow"),
     ("cd /tmp && env GITLAB_HOST=x glab mr merge 12", "deny"),
     ("/opt/homebrew/bin/glab mr merge 1", "deny"),
     ("GLAB mr merge 1", "deny"),
@@ -904,6 +913,7 @@ CASES = [
     ("glab mr list | grep x", "allow"),
     *[(f"glab {sub}", "allow") for sub in (
         "auth status", "mr view 1", "mr list", "mr diff 1", "ci status", "ci view", "ci list", "repo view",
+        "ci trace build_go_mr --pipeline-id=16918",
         "mr create --title x --push=false",
         "mr create --source-branch feature/x --target-branch prod --title x --fill --push=false --yes",
         "auth status -h gitlab.example.com", "auth status --hostname=gitlab.example.com",
@@ -2040,7 +2050,7 @@ RELEASE_FLOW_ALLOWED = (
 
 GLAB_DENIAL_HEADLINE = "glab 白名單外的子命令（核准 MR、寫入 API、觸發 CI、發版、非精確形狀的 mr merge 等）或切不開的 glab，一律不由大腦執行"
 GLAB_MERGE_HEADLINE = "合併 MR（glab mr merge）會把 MR 合進目標分支，大腦執行前須 Mike 問卷核准或 Mike `!`"
-GLAB_NEXT_STEP = "合 MR 改用 `cd <repo> && glab mr merge <MR> --auto-merge=false --yes` 走問卷核准；其餘由負責人在 GitLab 操作"
+GLAB_NEXT_STEP = "合 MR 改用 `cd <repo> && glab mr merge <MR> --auto-merge=false --yes` 走問卷核准；讀 MR 驗收日誌只認 `glab ci trace <_mr 結尾的 job 名> --pipeline-id=<編號>`；其餘由負責人在 GitLab 操作"
 GLAB_MERGE_APPROVABLE = ("glab mr merge 12 --auto-merge=false --yes", "glab mr merge feature/x -y --auto-merge=false",
                          "cd /tmp && glab mr merge 3 --auto-merge=false --yes")
 GLAB_MERGE_BLOCKED = ("glab mr merge", "glab mr merge 12", "glab mr merge 12 --yes", "glab mr merge 12 --auto-merge=false",

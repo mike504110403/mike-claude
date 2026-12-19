@@ -14,7 +14,7 @@ the main checkout). --config overrides the lookup.
                  "env": {"X_DSN": "..."},
                  "known_fail": ["^TestFlaky$", {"re": "^TestTwice$", "count": 1}],
                  "fail_pattern": "^FAIL (.*)", "done_pattern": "^== done ==",
-                 "skip_allow": ["^TestNeedsDB$"], "timeout": 600, "serial": false, "note": "..."}]}
+                 "skip_allow": ["^TestNeedsDB$"], "allow_no_tests": false, "timeout": 600, "serial": false, "note": "..."}]}
 
 commands must be non-empty; name matches [A-Za-z0-9_][A-Za-z0-9_.-]*. kind is go | vue-tsc |
 generic (default generic). cwd is relative to --repo. env is merged into the current
@@ -26,7 +26,9 @@ done_pattern is a regex that must match some output line (re.search per line) wh
 failure was absorbed, proving the command ran to its end.
 skip_allow (kind go only) is a list of regexes matched with re.search against skipped test names:
 a skip that matches is a ruled-on legitimate skip (printed SKIP, never blocking); every other
-skip blocks the command (printed SKIP_FAIL). timeout is the per-command limit in seconds
+skip blocks the command (printed SKIP_FAIL). allow_no_tests (kind go only, default false) lets a
+command that ran no test at all pass, for a selection that may legitimately be empty; a package
+block that did run without -v still blocks, and --record refuses such a config (exit 2). timeout is the per-command limit in seconds
 (positive integer, default 900): on expiry the whole process group is killed and the command
 counts as UNPARSED (killed) and blocks.
 
@@ -76,7 +78,7 @@ Output lines: NEW_FAIL / KNOWN_FAIL / UNPARSED_FAIL <name> no_items exit=<n> log
 absorbed but no completion marker) or UNPARSED_FAIL <name> killed exit=<n> timeout=<s>s (timeout
 expired) or UNPARSED_FAIL <name> baseline exit=<n> log=<path> (see --baseline-ref) /
 SKIP (go "--- SKIP:" matched by skip_allow) / SKIP_FAIL (go "--- SKIP:" not matched: blocks) / NO_VERBOSE (go output is not
-"go test -v" output: no "=== RUN" line at all, or an ok/FAIL package block without one, except
+"go test -v" output: no "=== RUN" line at all (unless allow_no_tests), or an ok/FAIL package block without one, except
 "?", "[no tests to run]" and build/setup-failed blocks; counts as UNPARSED and fails the
 command) / MISSING_ENV.
 MISSING_ENV (only with --base, which scans the committed range <base>...HEAD only, from the
@@ -237,6 +239,7 @@ class Command:
     fail_pattern: re.Pattern
     done_pattern: Optional[re.Pattern]
     skip_allow: List[re.Pattern]
+    allow_no_tests: bool
     timeout: int
     serial: bool
 
@@ -450,6 +453,15 @@ def parse_skip_allow(raw: dict, kind: str, where: str) -> List[re.Pattern]:
     return patterns
 
 
+def parse_allow_no_tests(raw: dict, kind: str, where: str) -> bool:
+    allowed = raw.get("allow_no_tests", False)
+    if not isinstance(allowed, bool):
+        raise UsageError("%s: allow_no_tests must be true or false, got %r" % (where, allowed))
+    if "allow_no_tests" in raw and kind != "go":
+        raise UsageError("%s: allow_no_tests is only valid for kind go" % where)
+    return allowed
+
+
 def parse_timeout(raw: dict, where: str) -> int:
     timeout = raw.get("timeout", DEFAULT_TIMEOUT_SECONDS)
     if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
@@ -483,7 +495,8 @@ def parse_command(raw: object) -> Command:
     rules = [parse_known_rule(entry, where) for entry in known]
     return Command(name, raw["cmd"], raw.get("cwd", "."), kind, env, rules,
                    parse_fail_pattern(raw, kind, where), parse_done_pattern(raw, where),
-                   parse_skip_allow(raw, kind, where), parse_timeout(raw, where), parse_serial(raw, where))
+                   parse_skip_allow(raw, kind, where), parse_allow_no_tests(raw, kind, where),
+                   parse_timeout(raw, where), parse_serial(raw, where))
 
 
 @dataclass
@@ -556,8 +569,8 @@ def parse_go_blocks(text: str) -> List[GoBlock]:
     return blocks
 
 
-def go_lacks_verbose(blocks: List[GoBlock]) -> bool:
-    if not any(block.runs for block in blocks):
+def go_lacks_verbose(blocks: List[GoBlock], allow_no_tests: bool) -> bool:
+    if not allow_no_tests and not any(block.runs for block in blocks):
         return True
     return any(block.needs_run and not block.runs for block in blocks)
 
@@ -727,7 +740,7 @@ def evaluate(command: Command, run: Execution, rules: List[KnownRule], baseline:
         skipped = unique(GO_SKIP_RE.findall(text))
         outcome.skips = [name for name in skipped if skip_allowed(command, name)]
         outcome.skip_fails = [name for name in skipped if not skip_allowed(command, name)]
-        outcome.no_verbose = go_lacks_verbose(go_blocks)
+        outcome.no_verbose = go_lacks_verbose(go_blocks, command.allow_no_tests)
     if run.exit_code != 0:
         killed = (run.timed_out or run.exit_code < 0 or run.exit_code >= 128
                   or (command.kind == "go" and run.exit_code != 1))
@@ -977,6 +990,8 @@ def run(args: argparse.Namespace) -> int:
     config = config_path(args, key)
     configured = load_config(config).commands
     commands = select(configured, args.only)
+    if args.record and any(command.allow_no_tests for command in commands):
+        raise UsageError("--record refuses a config with allow_no_tests: a run without tests is not merge-gate evidence")
     if args.base:
         provided = set(os.environ).union(*(command.env for command in configured))
         for line in missing_env(repo, args.base, provided):

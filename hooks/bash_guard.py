@@ -77,12 +77,14 @@ glob、大括號、`~`、未展開的變數）、或解析出的目錄可能碰�
    空字串、true、:、cat 除外）→ GIT_EXEC_DENIAL；`git config` 寫入的鍵不在 SAFE_CONFIG_KEY（長選項依唯一前綴展開，認不得的
    當判不出）→ CONFIG_UNSAFE_KEY。
 3c. glab（任何段，head_of 剝殼後是 glab）：只放行 GLAB_READS（`mr view|list|diff`、`ci status|view|list`、`repo view`）、
-   不帶 GLAB_SHOW_TOKEN（`-t`、含 t 的短選項群、`--show-token[=…]`）的 `auth status`，與 `mr create`：每個字都要是
+   不帶 GLAB_SHOW_TOKEN（`-t`、含 t 的短選項群、`--show-token[=…]`）的 `auth status`、恰為 `ci trace <job> --pipeline-id=<編號>`
+   （<job> fullmatch GLAB_TRACE_JOB＝`_mr` 結尾且不含 deploy／rollback／release／publish；段須在本 shell 跑；數字 job id、URL、
+   省略 job 一律擋。只憑命名約定分辨，`_mr` job 必須自己覆寫全域 before_script：那裡有 `set -x` 與部署金鑰）的唯讀日誌，與 `mr create`：每個字都要是
    GLAB_MR_CREATE_SWITCHES 或 GLAB_MR_CREATE_VALUED（值寫在 `=` 後或下一個字，下一個字一律當值），且開關裡有
    `--push=false`（glab 預設會先 push 目前分支）；`mr update <目標> <旗標…>`：<目標> 恰一個、緊接 update、fullmatch
    GLAB_MR_UPDATE_TARGET（MR 編號或分支名，不以 `-` 開頭；省略時 glab 取目前分支，主 checkout 會作用到錯的 MR），
    旗標至少一個、只能是 `--draft`、`--ready`、`--reviewer=Ray`／`--reviewer Ray`，不重複、`--draft` 與 `--ready` 不並存。
-   mr create 與 mr update 的段賦值（含 `+=`）與 export 只能是 GLAB_MR_ASSIGNS。
+   mr create、mr update 與 ci trace 的段賦值（含 `+=`）與 export 只能是 GLAB_MR_ASSIGNS。
    `mr merge <目標> --auto-merge=false --yes|-y`（段非巢狀且 runs_here，<目標> 同 mr update 規則、緊接 merge，
    之後恰為這兩個旗標、順序不拘；不帶 --auto-merge=false 時 pipeline 未完成只會排程自動合併）→ GLAB_MERGE_HEADLINE、
    可核准（多段、export 由 approval 文法、段賦值與轉交由 conclude 降為不可核准）。
@@ -302,10 +304,13 @@ LOCAL_URL = re.compile(r"(?:file://)?(?P<path>/.*)", re.DOTALL)
 GIT_REPO_SUFFIXES = ("/.git", "", ".git/.git", ".git")
 NON_SIMPLE_PUSH = "非單純形式的 push，閘門未驗證據"
 GLAB_DENIAL = "glab 白名單外的子命令（核准 MR、寫入 API、觸發 CI、發版、非精確形狀的 mr merge 等）或切不開的 glab，一律不由大腦執行"
-GLAB_NEXT_STEP = "合 MR 改用 `cd <repo> && glab mr merge <MR> --auto-merge=false --yes` 走問卷核准；其餘由負責人在 GitLab 操作"
+GLAB_NEXT_STEP = "合 MR 改用 `cd <repo> && glab mr merge <MR> --auto-merge=false --yes` 走問卷核准；讀 MR 驗收日誌只認 `glab ci trace <_mr 結尾的 job 名> --pipeline-id=<編號>`；其餘由負責人在 GitLab 操作"
 GLAB_READS = frozenset({("mr", "view"), ("mr", "list"), ("mr", "diff"), ("ci", "status"), ("ci", "view"), ("ci", "list"),
                         ("repo", "view")})
 GLAB_AUTH_STATUS = ("auth", "status")
+GLAB_CI_TRACE = ("ci", "trace")
+GLAB_TRACE_JOB = re.compile(r"(?![a-z0-9_]*(?:deploy|rollback|release|publish))[a-z][a-z0-9_]*_mr")
+GLAB_TRACE_PIPELINE = re.compile(r"--pipeline-id=[1-9][0-9]*")
 GLAB_SHOW_TOKEN = re.compile(r"--show-token(?:=.*)?|-[A-Za-z]*t.*", re.DOTALL)
 GLAB_MR_CREATE = ("mr", "create")
 GLAB_NO_PUSH = "--push=false"
@@ -4127,10 +4132,14 @@ def glab_mr_update_permitted(words):
     return bool(flags) and len(given) == len(flags) and given <= GLAB_MR_UPDATE_FLAGS and not GLAB_DRAFT_TOGGLES <= given
 
 
+def glab_ci_trace_permitted(segment, words):
+    return segment.runs_here and len(words) == 2 and bool(GLAB_TRACE_JOB.fullmatch(words[0])) and bool(GLAB_TRACE_PIPELINE.fullmatch(words[1]))
+
+
 def glab_permitted(segment, exported):
     words = segment.words
     command, flags = tuple(words[1:3]), words[3:]
-    if command in (GLAB_MR_CREATE, GLAB_MR_UPDATE) and not {*segment.assigns, *exported} <= GLAB_MR_ASSIGNS:
+    if command in (GLAB_MR_CREATE, GLAB_MR_UPDATE, GLAB_CI_TRACE) and not {*segment.assigns, *exported} <= GLAB_MR_ASSIGNS:
         return False
     if command == GLAB_MR_CREATE:
         return glab_mr_create_permitted(flags)
@@ -4138,6 +4147,8 @@ def glab_permitted(segment, exported):
         return glab_mr_update_permitted(flags)
     if command == GLAB_AUTH_STATUS:
         return not any(GLAB_SHOW_TOKEN.fullmatch(word) for word in flags)
+    if command == GLAB_CI_TRACE:
+        return glab_ci_trace_permitted(segment, flags)
     return command in GLAB_READS
 
 

@@ -43,7 +43,7 @@ managed 守衛連同 `hooks/approval.py`、`hooks/push_command.py`、`hooks/prod
 - 主 checkout：`merge --ff-only` 改到受保護檔、不覆蓋受保護檔的 `reset --hard`／`revert`／`restore`／`checkout -- <paths>`、有紀錄的單段 `merge --no-ff`。
 - remote_access_guard：整條是可選 `cd <tok> && ` 加不帶 `-` 選項的 `ssh <已登記 VM> <args…>`，且使用者 ssh 設定相對系統設定只多白名單 key。
 
-其餘一律不可核准，只能 Mike `!`：push 證據缺／無法判定、非正式路徑的 tag 當 src、`remove_source_branch`、合併缺 verify-run 紀錄、主 checkout 白名單外的其他 git、Bash 寫入受保護路徑或對話紀錄、寫入目標判不出、git 設定注入與會執行的字串、glab 白名單外、DB 客戶端、scp／rsync／sftp、超長指令、題目超過 2000 字元、hook 例外。一個呼叫有一項不可核准，整個不可核准。Bash／Monitor 另需合文法白名單（`hooks/approval.py` 的 `simple_command`：可選 `cd <tok> && ` 加一段只含 `[A-Za-z0-9_./:@=+,~-]` token 的簡單指令，不帶賦值與轉交指令）。
+其餘一律不可核准，只能 Mike `!`：push 證據缺／無法判定、非正式路徑的 tag 當 src、`remove_source_branch`、合併缺 verify-run 紀錄、主 checkout 白名單外的其他 git、Bash 寫入受保護路徑或對話紀錄、寫入目標判不出、git 設定注入與會執行的字串、glab 白名單外（CI 日誌只放行 `[cd <repo> && ]glab ci trace <_mr 結尾的 job 名> --pipeline-id=<編號>`，job 名含 deploy／rollback／release／publish 與其他旗標、轉交照擋）、DB 客戶端、scp／rsync／sftp、超長指令、題目超過 2000 字元、hook 例外。一個呼叫有一項不可核准，整個不可核准。Bash／Monitor 另需合文法白名單（`hooks/approval.py` 的 `simple_command`：可選 `cd <tok> && ` 加一段只含 `[A-Za-z0-9_./:@=+,~-]` token 的簡單指令，不帶賦值與轉交指令）。
 
 ## 證據閘門
 

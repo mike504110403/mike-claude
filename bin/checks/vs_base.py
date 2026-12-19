@@ -27,6 +27,7 @@ import go_call_allowlist as gca  # noqa: E402
 BASE_TOKEN = "{base}"
 FILES_TOKEN = "{files}"
 HASH_BATCH = 200
+RENAMES_WITHOUT_DELETIONS = ("-M", "--diff-filter=ACMRT")
 REGULAR_FILE_MODES = ("100644", "100755")
 UNSAFE_CHARS = re.compile(f"{gca.CONTROL_CHARS.pattern}|[\u061c\u200e\u200f\u2028\u2029]")
 
@@ -77,8 +78,8 @@ def content_matches_base(repo, changes):
     return matching
 
 
-def raw_changes(repo, base_ref):
-    return parse_raw(git_output(repo, "diff-index", "--raw", "--no-abbrev", "-z", "-M", "--diff-filter=ACMRT", base_ref, "--"))
+def raw_changes(repo, base_ref, options=RENAMES_WITHOUT_DELETIONS):
+    return parse_raw(git_output(repo, "diff-index", "--raw", "--no-abbrev", "-z", *options, base_ref, "--"))
 
 
 def is_stat_dirty_regular_modification(change):
@@ -86,15 +87,15 @@ def is_stat_dirty_regular_modification(change):
             and set(change.new_sha) == {"0"})
 
 
-def tracked_changes(repo, base_ref):
-    changes = raw_changes(repo, base_ref)
+def tracked_changes(repo, base_ref, options=RENAMES_WITHOUT_DELETIONS):
+    changes = raw_changes(repo, base_ref, options)
     touched_only = content_matches_base(repo, [c for c in changes if is_stat_dirty_regular_modification(c)])
     return [(c.path, c.base_path) for c in changes if c not in touched_only]
 
 
-def changed_paths(repo, base_ref):
+def changed_paths(repo, base_ref, options=RENAMES_WITHOUT_DELETIONS):
     untracked = git_output(repo, "ls-files", "-z", "--others", "--exclude-standard").split("\0")
-    entries = tracked_changes(repo, base_ref) + [(path, path) for path in untracked if path]
+    entries = tracked_changes(repo, base_ref, options) + [(path, path) for path in untracked if path]
     return sorted(dict(entries).items())
 
 

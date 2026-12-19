@@ -929,6 +929,33 @@ EOF
 vr --repo "$REPO" --config "$TMP/cfg_skipgenericcfg.json" --out "$TMP/out11f"
 assert_eq "skip: generic 設 skip_allow → exit 2" 2 "$RC"
 
+script go_plain_ok.sh <<'SH'
+printf 'ok  \tpkg/a\t0.010s\n'
+SH
+for probe in 'true|1' 'true,"allow_no_tests":false|1' 'true,"allow_no_tests":true|0' "bash $FX/go_plain_ok.sh,\"allow_no_tests\":true|1"; do
+  cmd=${probe%%|*}; field=""
+  case "$cmd" in *,*) field=",${cmd#*,}"; cmd=${cmd%%,*} ;; esac
+  cfg notests <<EOF
+{"commands":[{"name":"g","cmd":"$cmd","kind":"go"$field}]}
+EOF
+  vr --repo "$REPO" --config "$TMP/cfg_notests.json" --out "$TMP/out11h"
+  assert_eq "no tests: $cmd $field → exit ${probe##*|}" "${probe##*|}" "$RC"
+done
+checks_with checks_notests <<EOF
+{"commands":[{"name":"g","cmd":"true","kind":"go","allow_no_tests":true}]}
+EOF
+OUT="$(VERIFY_RUN_EVIDENCE="$TMP/ev_notests" VERIFY_RUN_CHECKS="$TMP/checks_notests" python3 "$VR" --repo "$WT" --out "$TMP/out11j" --record 2>&1)"
+RC=$?
+assert_eq "no tests: allow_no_tests 的設定不可 --record → exit 2" 2 "$RC"
+assert_contains "no tests: --record 拒絕原因" "$OUT" "--record refuses a config with allow_no_tests"
+for bad in '"kind":"generic","allow_no_tests":true' '"kind":"go","allow_no_tests":"yes"'; do
+  cfg notestsbad <<EOF
+{"commands":[{"name":"g","cmd":"true",$bad}]}
+EOF
+  vr --repo "$REPO" --config "$TMP/cfg_notestsbad.json" --out "$TMP/out11i"
+  assert_eq "no tests: $bad → exit 2" 2 "$RC"
+done
+
 # ---------- 12. 逐指令 timeout ----------
 script slow.sh <<'SH'
 sleep 300 &

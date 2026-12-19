@@ -1,9 +1,7 @@
 {
   "exempt_sections": [
     {"file": "CLAUDE.md", "heading": "不可違反"},
-    {"file": "CLAUDE.md", "heading": "改動面 × 驗證義務"},
-    {"file": "CLAUDE.md", "heading": "Commit / Push 紀律"},
-    {"file": "CLAUDE.md", "heading": "Hooks 全程防護"}
+    {"file": "CLAUDE.md", "heading": "守衛核准"}
   ],
   "exempt_files": [
     "skills/guards/SKILL.md",

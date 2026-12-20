@@ -1,0 +1,447 @@
+#!/usr/bin/env python3
+"""verify-queue：把完整驗收排進佇列，在專用 worktree 驗指定的 commit，原 worktree 可以繼續改。
+
+用法：
+  verify-queue submit --repo <worktree> [--ref <ref>] [--base <ref>] [--hotfix]
+  verify-queue wait <id>
+  verify-queue status [--all]
+  verify-queue cancel <id>
+
+submit 最後一行印 `JOB <id>`。同 repo 已有內容（git tree）與 --base 都相同的一份在排隊或執行 → 共用那份、回傳它的 id；同分支送出不同內容 →
+舊的標 superseded，執行中的一併停掉；幾條分支共用一份時，全部分支都換了內容才停（detached 的 ref 視為永遠還要）。
+一次只跑一份，--hotfix 先跑，不中斷執行中的別條分支。wait 等到結束，印 verify-run 的輸出與 `QUEUE <id> <status>`。
+exit 0＝pass；1＝fail；2＝error（用法錯、設定錯、環境壞、未預期例外）；3＝superseded 或 cancelled。
+
+每份在 <狀態目錄>/trees/<key> 開 detached worktree 跑 `verify-run --record`，跑完移除；trees/ 整個歸本程式所有，移除前會殺掉工作目錄
+在裡面的行程。pass 只認 exit 0 且印出 RECORDED 或 REUSED。紀錄認 git tree，所以合併閘門對原分支照樣承認。
+repo 的未追蹤檔（node_modules、.env）不會帶進去，需要它們的 repo 不能接。
+
+裝置設定（${VERIFY_QUEUE_DEVICES:-~/.claude/devices}）：
+  self        本機名稱，一行
+  homes.json  {"<key>": "<主場裝置名稱>"}；沒列的 repo 或主場不是本機 → submit 拒絕
+狀態在 ${VERIFY_QUEUE_DIR:-~/.claude/verify-queue}，保留最近 50 份已結束的紀錄。runner 由 submit、wait、status、cancel 帶起，佇列空了
+就結束；runner 中途死掉，下一個 runner 清掉殘留行程後把執行中的那份重排一次，第二次再死標 error。只用 Python 3.9 標準庫。
+"""
+import argparse
+import fcntl
+import json
+import os
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+VERIFY_RUN = Path(__file__).resolve().parent / "verify-run"
+ROOT = Path(os.environ.get("VERIFY_QUEUE_DIR") or Path.home() / ".claude" / "verify-queue")
+DEVICES = Path(os.environ.get("VERIFY_QUEUE_DEVICES") or Path.home() / ".claude" / "devices")
+CHECKS = Path(os.environ.get("VERIFY_RUN_CHECKS") or Path.home() / ".claude" / "checks")
+JOBS = ROOT / "jobs"
+TREES = ROOT / "trees"
+LSOF = shutil.which("lsof") or "/usr/sbin/lsof"
+LIVE = ("queued", "running")
+DETACHED = "(detached)"
+EXIT_CODES = {"pass": 0, "fail": 1, "error": 2, "superseded": 3, "cancelled": 3}
+EVIDENCE_PREFIXES = ("RECORDED ", "REUSED ")
+KEEP_FINISHED = 50
+RECENT = 5
+MAX_ATTEMPTS = 2
+POLL_SECONDS = 1
+REVIVE_SECONDS = 10
+STOP_SECONDS = 30
+REAP_ROUNDS = 25
+REAP_SECONDS = 0.2
+LSOF_SECONDS = 20
+
+
+class QueueError(Exception):
+    pass
+
+
+def clean_env():
+    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+
+
+def git(repo, *args):
+    done = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, env=clean_env())
+    if done.returncode != 0:
+        raise QueueError(f"git {args[0]} 失敗（{repo}）：{done.stderr.strip()}")
+    return done.stdout.strip()
+
+
+@contextmanager
+def queue_lock():
+    JOBS.mkdir(parents=True, exist_ok=True)
+    with open(ROOT / "queue.lock", "w") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
+def job_dir(job_id):
+    return JOBS / job_id
+
+
+def save(job):
+    directory = job_dir(job["id"])
+    directory.mkdir(parents=True, exist_ok=True)
+    draft = directory / "job.json.tmp"
+    with open(draft, "w", encoding="utf-8") as sink:
+        json.dump(job, sink, ensure_ascii=False, indent=1)
+        sink.flush()
+        os.fsync(sink.fileno())
+    os.replace(draft, directory / "job.json")
+
+
+def load(job_id):
+    path = job_dir(job_id) / "job.json"
+    if os.sep in job_id or not path.is_file():
+        raise QueueError(f"找不到 {job_id}")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def all_jobs():
+    jobs = []
+    for path in JOBS.glob("*/job.json"):
+        try:
+            jobs.append(json.loads(path.read_text(encoding="utf-8")))
+        except FileNotFoundError:
+            continue
+        except ValueError as exc:
+            print(f"verify-queue：略過壞掉的 {path}：{exc}", file=sys.stderr)
+    return sorted(jobs, key=lambda job: job["created"])
+
+
+def finish(job, status):
+    job.update(status=status, finished=time.time())
+    save(job)
+
+
+def request_stop(job, status):
+    if job["status"] == "queued":
+        finish(job, status)
+    else:
+        job["stop_as"] = status
+        save(job)
+
+
+def main_checkout(repo):
+    return Path(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")).parent
+
+
+def require_home(key):
+    try:
+        this_device = (DEVICES / "self").read_text(encoding="utf-8").strip()
+        homes = json.loads((DEVICES / "homes.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise QueueError(f"裝置設定讀不到：{exc}")
+    if key not in homes:
+        raise QueueError(f"{key} 沒有列在 {DEVICES / 'homes.json'}，直接用 verify-run")
+    if homes[key] != this_device:
+        raise QueueError(f"{key} 的主場是 {homes[key]}，不是本機（{this_device}）；驗收在主場跑")
+    if not (CHECKS / key / "verify.json").is_file():
+        raise QueueError(f"{key} 沒有 verify.json")
+
+
+def branch_of(repo, ref):
+    if ref == "HEAD":
+        return git(repo, "branch", "--show-current") or DETACHED
+    full = git(repo, "rev-parse", "--symbolic-full-name", ref)
+    return full[len("refs/heads/"):] if full.startswith("refs/heads/") else DETACHED
+
+
+def new_job(key, main, commit, tree, base):
+    return {"id": f"{time.strftime('%Y%m%d-%H%M%S')}-{commit[:8]}-{os.urandom(2).hex()}", "key": key, "main": str(main),
+            "branches": [], "commit": commit, "tree": tree, "base": base, "hotfix": False, "status": "queued", "attempts": 0,
+            "created": time.time()}
+
+
+def leave(job, branch):
+    job["branches"].remove(branch)
+    if job["branches"]:
+        save(job)
+    else:
+        job["branches"] = [branch]
+        request_stop(job, "superseded")
+        print(f"取代 {job['id']}")
+
+
+def enqueue(wanted, branch, hotfix):
+    live = [job for job in all_jobs() if job["key"] == wanted["key"] and job["status"] in LIVE and "stop_as" not in job]
+    job = next((job for job in live if (job["tree"], job["base"]) == (wanted["tree"], wanted["base"])), wanted)
+    if branch not in job["branches"]:
+        job["branches"].append(branch)
+    job["hotfix"] = job["hotfix"] or hotfix
+    save(job)
+    for old in live:
+        if branch != DETACHED and old["tree"] != job["tree"] and branch in old["branches"]:
+            leave(old, branch)
+    return job
+
+
+def submit(args):
+    repo = Path(args.repo).resolve()
+    main = main_checkout(repo)
+    key = main.name.lstrip(".")
+    require_home(key)
+    commit = git(repo, "rev-parse", "--verify", f"{args.ref}^{{commit}}")
+    base = git(repo, "rev-parse", "--verify", f"{args.base}^{{commit}}") if args.base else ""
+    wanted = new_job(key, main, commit, git(repo, "rev-parse", f"{commit}^{{tree}}"), base)
+    branch = branch_of(repo, args.ref)
+    if git(repo, "status", "--porcelain"):
+        print(f"注意：{repo} 有未 commit 的改動，只驗 {commit[:8]}")
+    with queue_lock():
+        job = enqueue(wanted, branch, args.hotfix)
+    ensure_runner()
+    print(f"JOB {job['id']}")
+    return 0
+
+
+def ensure_runner():
+    if any(job["status"] in LIVE for job in all_jobs()):
+        with open(ROOT / "runner.log", "ab") as log:
+            subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "run"], stdin=subprocess.DEVNULL, stdout=log,
+                             stderr=log, start_new_session=True, env=clean_env(), cwd=str(ROOT))
+
+
+def wait(args):
+    ensure_runner()
+    checked = time.monotonic()
+    while load(args.id)["status"] in LIVE:
+        if time.monotonic() - checked > REVIVE_SECONDS:
+            checked = time.monotonic()
+            ensure_runner()
+        time.sleep(POLL_SECONDS)
+    job = load(args.id)
+    output = job_dir(job["id"]) / "output.log"
+    if output.is_file():
+        print(output.read_text(encoding="utf-8", errors="replace").rstrip())
+    print(f"QUEUE {job['id']} {job['status']}")
+    return EXIT_CODES[job["status"]]
+
+
+def status(args):
+    ensure_runner()
+    jobs = all_jobs()
+    recent = {job["id"] for job in jobs[-RECENT:]}
+    for job in jobs:
+        if args.all or job["status"] in LIVE or job["id"] in recent:
+            seconds = int(job.get("finished", time.time()) - job.get("started", job["created"]))
+            print(f"{job['status']:<10} {seconds:>5}s {job['id']} {job['key']} {','.join(job['branches'])}")
+    return 0
+
+
+def cancel(args):
+    with queue_lock():
+        job = load(args.id)
+        if job["status"] in LIVE:
+            request_stop(job, "cancelled")
+    ensure_runner()
+    return 0
+
+
+def claim():
+    queued = [job for job in all_jobs() if job["status"] == "queued"]
+    if not queued:
+        return None
+    job = min(queued, key=lambda each: (not each["hotfix"], each["created"]))
+    job.update(status="running", started=time.time(), attempts=job["attempts"] + 1)
+    save(job)
+    return job
+
+
+def recover():
+    for job in all_jobs():
+        if job["status"] != "running":
+            continue
+        if "stop_as" in job:
+            finish(job, job["stop_as"])
+        elif job["attempts"] >= MAX_ATTEMPTS:
+            finish(job, "error")
+        else:
+            job["status"] = "queued"
+            save(job)
+
+
+def prune():
+    finished = [job for job in all_jobs() if job["status"] not in LIVE]
+    for job in finished[:-KEEP_FINISHED]:
+        shutil.rmtree(job_dir(job["id"]), ignore_errors=True)
+
+
+def residents(tree):
+    """工作目錄在 tree 裡的行程。verify-run 被 SIGKILL 時來不及清自己開的 session，只能從這裡找到它們。"""
+    try:
+        listing = subprocess.run([LSOF, "-a", "-d", "cwd", "-u", str(os.getuid()), "-Fpn"], capture_output=True, text=True,
+                                 timeout=LSOF_SECONDS).stdout
+    except subprocess.TimeoutExpired:
+        raise QueueError("lsof 逾時，無法確認有沒有殘留行程")
+    if f"p{os.getpid()}" not in listing.splitlines():
+        raise QueueError("lsof 沒有列出本行程，輸出不可信")
+    root = os.path.realpath(tree)
+    found, pid = [], 0
+    for line in listing.splitlines():
+        if line.startswith("p"):
+            pid = int(line[1:])
+        elif line.startswith("n") and (line[1:] == root or line[1:].startswith(root + os.sep)):
+            found.append(pid)
+    return found
+
+
+def reap(tree):
+    for _ in range(REAP_ROUNDS):
+        pids = residents(tree)
+        if not pids:
+            return
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        time.sleep(REAP_SECONDS)
+    raise QueueError(f"{tree} 裡的行程殺不掉：{residents(tree)}")
+
+
+def erase(tree):
+    os.chmod(tree, stat.S_IRWXU)
+    for directory, _, _ in os.walk(tree):
+        os.chmod(directory, stat.S_IRWXU)
+        for entry in os.scandir(directory):
+            if entry.is_dir(follow_symlinks=False):
+                os.chmod(entry.path, stat.S_IRWXU)
+    shutil.rmtree(tree)
+
+
+def remove_tree(job, tree):
+    if tree.is_symlink():
+        raise QueueError(f"{tree} 是 symlink，不處理")
+    if tree.exists():
+        reap(tree)
+        erase(tree)
+    git(job["main"], "worktree", "prune")
+
+
+def sweep():
+    for key, job in {job["key"]: job for job in all_jobs()}.items():
+        if os.path.lexists(TREES / key):
+            try:
+                remove_tree(job, TREES / key)
+            except (QueueError, OSError) as exc:
+                print(f"verify-queue：{key} 的殘留沒清乾淨：{exc}", file=sys.stderr)
+
+
+def add_tree(job, tree):
+    remove_tree(job, tree)
+    tree.parent.mkdir(parents=True, exist_ok=True)
+    git(job["main"], "worktree", "add", "--force", "--force", "--detach", str(tree), job["commit"])
+
+
+def stop(process):
+    process.terminate()
+    try:
+        process.wait(timeout=STOP_SECONDS)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+
+
+def verify(job, tree, sink):
+    command = [sys.executable, str(VERIFY_RUN), "--repo", str(tree), "--record", "--out", str(job_dir(job["id"]) / "logs")]
+    if job["base"]:
+        command += ["--base", job["base"]]
+    process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=sink, stderr=subprocess.STDOUT, env=clean_env(),
+                               cwd=str(tree), start_new_session=True)
+    while process.poll() is None:
+        if "stop_as" in load(job["id"]):
+            stop(process)
+        else:
+            time.sleep(POLL_SECONDS)
+    return process.returncode
+
+
+def judge(exit_code, output):
+    recorded = any(line.startswith(EVIDENCE_PREFIXES) for line in output.splitlines())
+    if exit_code == 0 and recorded:
+        return "pass"
+    return "fail" if exit_code in (0, 1) else "error"
+
+
+def settle(result, stop_as):
+    return result if result == "pass" or not stop_as else stop_as
+
+
+def run_job(job):
+    tree = TREES / job["key"]
+    output = job_dir(job["id"]) / "output.log"
+    with open(output, "w", encoding="utf-8") as sink:
+        try:
+            add_tree(job, tree)
+            exit_code = verify(job, tree, sink)
+            result = judge(exit_code, output.read_text(encoding="utf-8", errors="replace"))
+        except (QueueError, OSError) as exc:
+            print(f"verify-queue：{exc}", file=sink)
+            result = "error"
+        try:
+            remove_tree(job, tree)
+        except (QueueError, OSError) as exc:
+            print(f"verify-queue：worktree 沒清乾淨，下一份開始前會再清：{exc}", file=sink)
+    with queue_lock():
+        current = load(job["id"])
+        finish(current, settle(result, current.get("stop_as")))
+
+
+def run(args):
+    ROOT.mkdir(parents=True, exist_ok=True)
+    with open(ROOT / "runner.lock", "w") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0
+        sweep()
+        with queue_lock():
+            recover()
+        while True:
+            with queue_lock():
+                job = claim()
+                if job is None:
+                    prune()
+                    fcntl.flock(handle, fcntl.LOCK_UN)
+                    return 0
+            run_job(job)
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    submitting = commands.add_parser("submit")
+    submitting.add_argument("--repo", required=True)
+    submitting.add_argument("--ref", default="HEAD")
+    submitting.add_argument("--base")
+    submitting.add_argument("--hotfix", action="store_true")
+    submitting.set_defaults(action=submit)
+    for name, action in (("wait", wait), ("cancel", cancel)):
+        command = commands.add_parser(name)
+        command.add_argument("id")
+        command.set_defaults(action=action)
+    listing = commands.add_parser("status")
+    listing.add_argument("--all", action="store_true")
+    listing.set_defaults(action=status)
+    commands.add_parser("run").set_defaults(action=run)
+    return parser
+
+
+def main():
+    args = build_parser().parse_args()
+    try:
+        return args.action(args)
+    except QueueError as exc:
+        print(f"verify-queue：{exc}", file=sys.stderr)
+    except Exception as exc:
+        print(f"verify-queue：未預期的例外 {type(exc).__name__}：{exc}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

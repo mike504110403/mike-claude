@@ -77,8 +77,8 @@ git worktree add ../<repo名>-wt-<task-slug> -b wt/<需求slug>/<task-slug> feat
 
 1. **壓成一顆**（每個功能分支各自）：`git -C <feature worktree> status` 乾淨 → `reset --soft $(git -C <feature worktree> merge-base HEAD <起點ref>)` → commit（標題就是 MR 標題，寫清楚改了什麼）。只在第一次推之前壓；推過之後只追加、不 rebase、不改寫。
 2. **檢查**：每個功能分支的測試、lint、build 三項各要有證據——有 verify.json 先跑合併閘門（同階段四第 3 步），缺哪項就親跑補上（Go：`go build ./...`、`go test -v ./...`（回報附 SKIP 數，非 0 先查缺的環境變數）、`go vet ./...`，repo 有 `.golangci.*` 再加 `golangci-lint run`；前端照 /vue-dev 的 typecheck、lint、build），回報逐項列；並確認分支只有本次的 commit：`git -C <主checkout> fetch origin` → `git -C <主checkout> log --oneline <起點ref>..<功能分支>` 只列本功能的 commit（起點 ref 取看板）。
-3. **回報、等 Mike 說「推上」**：附檢查結果與各分支 commit 清單（這份回報即 /push 盤點）；沒說「推上」不推任何東西。「推上」涵蓋本批功能分支與第 8 步推 T；第 7 步重驗失敗回頭重走，要重新等「推上」。
-4. **推功能分支並開 MR**：/push「上測試站」推功能分支 → `cd <主checkout> && glab mr create --push=false --draft --reviewer Ray --source-branch <功能分支> --target-branch <P> --title="<commit 標題>" --yes`（`--push=false` 必帶、不可加 `-R`；帶值旗標一律寫 `--旗標=值`，值以 `-` 開頭的空格寫法守衛擋）→ `cd <主checkout> && glab mr view <功能分支>` 確認 `reviewers:` 有 Ray、`cd <主checkout> && glab mr view <功能分支> -F json --jq .draft` 為 `true`，才算開完；跨 repo 每張都要。MR 已存在（再推）不重開，推送會自動更新。
+3. **回報、等 Mike 說「推上」**：附檢查結果與各分支 commit 清單（這份回報即 /push 盤點）；沒說「推上」不推任何東西。「推上」涵蓋本批功能分支與第 8 步推 T；彩票後端另含「盯 CI」的回修重推；第 7 步重驗失敗回頭重走，要重新等「推上」。
+4. **推功能分支並開 MR**：/push「上測試站」推功能分支 → `cd <主checkout> && glab mr create --push=false --draft --reviewer Ray --source-branch <功能分支> --target-branch <P> --title="<commit 標題>" --yes`（`--push=false` 必帶、不可加 `-R`；帶值旗標一律寫 `--旗標=值`，值以 `-` 開頭的空格寫法守衛擋）→ `cd <主checkout> && glab mr view <功能分支>` 確認 `reviewers:` 有 Ray、`cd <主checkout> && glab mr view <功能分支> -F json --jq .draft` 為 `true`，才算開完；跨 repo 每張都要。MR 已存在（再推）不重開，推送會自動更新。本批含彩票後端 → 走「盯 CI」，本批全部彩票後端 MR 都通過，整批（含跨 repo 同名分支）才一起做第 5 步。
 5. **逐一合進 T**：`git -C <主checkout> branch --show-current` 確認是 T → /sync-dev → 本批每個功能 `git -C <主checkout> merge --no-ff -m "Merge branch '<功能分支>' into <T>：<摘要>" -m "<逐條 - <commit 標題>>" <功能分支>`（條目取 `git log --no-merges --reverse --format='- %s' <T>..<功能分支>`）。衝突就在這裡逐塊解，保留兩邊意圖，解不掉回報 Mike；從 P tip 切的分支在 main.go／`bruno/MANIFEST.md` 衝突（兩邊 release 解法不同）以 T 側為底，再補回本功能自己新增的行（migration 註冊照 T 上的相對順序），commit 前 `git diff --cached --stat origin/<T>` 確認只多本功能的檔。
 6. **合併結果核對**（本批全部合完後整批比一次）：`migrations.go` 沒有重複的註冊行（兩邊註冊位置不同時，合併會留下兩行）；`git -C <主checkout> diff --diff-filter=D --name-only origin/<T> HEAD` 列出的刪除逐一對本批功能自己的改動，T 專屬的設定檔被刪（P 已刪而 T 仍要用的，如 `config/config-prod.yml`）→ `git -C <主checkout> checkout origin/<T> -- <檔>` 還原後另開一顆 commit，不 amend；`.gitlab-ci.yml` 衝突取 T 版。
 7. **重驗一次**：全部合完後在主 checkout 重跑整套驗收，graft 圖重建同階段四第 5 步。失敗 → 確認 `git -C <主checkout> log origin/<T>..<T>` 只有本批的 merge → 單獨一次呼叫 `git -C <主checkout> reset --hard origin/<T>` 丟掉未推的 merge → 本批某功能造成的：該功能回分支修（新增一顆 commit）、從第 2 步重走，其餘功能照常重合；T 上別人的 commit 造成的：停下回報 Mike。
@@ -86,7 +86,15 @@ git worktree add ../<repo名>-wt-<task-slug> -b wt/<需求slug>/<task-slug> feat
 9. **回報**：每張 MR 連結＋測試站要驗什麼（逐功能列操作路徑與預期結果）。
 10. 清本批 feature worktree（`worktree remove` → `worktree prune`），本地與遠端功能分支都保留；map delta 照階段四第 7 步。
 
-**測試有問題**：重開 feature worktree → 照 /work 改、驗收（大改另需 review） → 在同一條功能分支新增一顆 commit → 從上測試站第 2 步再走（等「推上」後再推＋重合 T；原 MR 自動更新，不重開）。
+**盯 CI**（只有彩票後端；每次推完功能分支都做，不等 Mike 開口）：
+1. `watch_pull_request`（`url` 給 MR 完整網址，`until: checks`），接著立刻查一次 `cd <主checkout> && glab ci status --branch=refs/merge-requests/<MR 編號>/head`（watch 之前就跑完的結果不會叫醒）。`SHA` 是剛推的 hash 且已全部結束 → 直接照 2 判讀；否則結束回合等通知，不用 sleep 或迴圈輪詢。沒有 watch 工具就回報 Mike 沒有自動監看。
+2. 每次被叫醒重查同一指令。`SHA` 不符或還有 job 沒結束（先紅一個也會叫醒）→ 結束回合續等，全部結束才一次修完。`Pipeline state: success` 且列出 `full_verify_*_mr` 四個 job 才算綠；success 但沒有這些 job（分支切自接上 CI 之前）＝ CI 沒驗到，以上測試站第 2 步的本機完整驗收為準續走，並在回報註明。
+3. 紅燈 → `cd <主checkout> && glab ci trace <job> --pipeline-id=<編號>` 單獨一條讀日誌，找出根因（先重現，照 /work），重開或沿用 feature worktree 修正、補測試 → 新增一顆 commit → 重跑上測試站第 2 步的檢查 → 直接重推同一條功能分支，回到本節 1，不必再等「推上」。大改的修正照樣要 review。
+4. runner、下載、服務起不來這類與程式無關的失敗 → 不改程式、不計入連紅，請 Mike 在 GitLab 流水線頁按 Retry（守衛不讓大腦觸發 CI）；watch 留著不 unwatch，結束回合等重跑結果。
+5. 停下找 Mike：同一需求 CI 連紅 3 次；要改計畫外的行為或動到 migration；只能靠刪測試、放寬斷言、加 `allowed-skips.txt` 才會綠；`branch_rules_prod_mr` 紅（分支夾帶 T 的 commit，要另開分支）；MR 與 P 衝突。
+6. 綠了（或照 2 以本機驗收為準）→ `unwatch_pull_request`。從上測試站第 4 步進來的續走第 5 步；每週合 P 的推送到此為止，不合 T。回報附 commit、流水線連結、修了幾輪與各輪根因。
+
+**測試有問題**：重開 feature worktree → 照 /work 改、驗收（大改另需 review） → 在同一條功能分支新增一顆 commit → 從上測試站第 2 步再走（等「推上」後再推＋重合 T）。
 
 **超過一週未上線**：每週在重開的 feature worktree `git merge origin/<P>`、驗收、等「推上」後推功能分支（只合 P）。
 

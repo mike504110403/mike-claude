@@ -5,7 +5,7 @@ description: 把本地累積成果推上 remote 的收尾流程：盤點 → 授
 
 # /push — push 前批次收尾
 
-何時推由 Mike 決定（說「推」；公司 repo 說「推上」）。推的時候：非正式分支證據齊由大腦直接推；正式分支（`~/.claude/hooks/prod_targets.json` 列的分支）另要 Mike 明確授權。
+何時推由 Mike 決定（說「推」；公司 repo 說「推上」，彩票後端含 CI 紅燈的回修重推，見 /feature-flow「盯 CI」）。推的時候：非正式分支證據齊由大腦直接推；正式分支（`~/.claude/hooks/prod_targets.json` 列的分支）另要 Mike 明確授權。
 
 ## 公司 repo（`~/.claude/hooks/branch_policy.json` 內為雙站；單站見 /feature-flow「公司 repo（單站）」）
 

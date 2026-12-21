@@ -5,7 +5,7 @@ description: 把本地累積成果推上 remote 的收尾流程：盤點 → 授
 
 # /push — push 前批次收尾
 
-何時推由 Mike 決定（說「推」；公司 repo 說「推上」，彩票後端含 CI 紅燈的回修重推，見 /feature-flow「盯 CI」）。推的時候：非正式分支證據齊由大腦直接推；正式分支（`~/.claude/hooks/prod_targets.json` 列的分支）另要 Mike 明確授權。
+何時推由 Mike 決定（說「推」；公司 repo 說「推上」，彩票後端含 CI 或本機完整驗收紅燈的回修重推，見 /feature-flow「盯 CI」）。推的時候：非正式分支證據齊由大腦直接推；正式分支（`~/.claude/hooks/prod_targets.json` 列的分支）另要 Mike 明確授權。
 
 ## 公司 repo（`~/.claude/hooks/branch_policy.json` 內為雙站；單站見 /feature-flow「公司 repo（單站）」）
 
@@ -21,7 +21,7 @@ description: 把本地累積成果推上 remote 的收尾流程：盤點 → 授
 1. **盤點**：`~/.claude/bin/push-plan snapshot --repo <主checkout> --branch <分支>` 列出即將推上去的 commit 並存快照（最後一行是建議的 push 指令，以 hash 為 src），逐條附一句改動摘要，回報 Mike；含前端需求 ≥2 個時附一句組合態加測提醒。正式分支的快照＝Mike 看過的凍結內容：步驟 4 由大腦親跑 `push-plan check` 比對，快照後分支又前進 → **把差異回報 Mike、經同意才重跑 snapshot**，不得自行重拍快照繞過。
 2. **發現問題** → 走 /work 修復，修完回到步驟 1 重新盤點。
 3. **push 前置 gate**：
-   - **每個要推的分支，推前在本地 build＋test 過**（`go build ./...`＋全套測試綠）——合併/解衝突後沒 build 就推是 CI 掛掉與壞版本上遠端的直接根因。
+   - **每個要推的分支，推前在本地 build＋test 過**（`go build ./...`＋全套測試綠；功能分支照 /feature-flow「上測試站」的例外：彩票後端只要基本驗收、小改只驗合併版的以 T 為準；T 一律全套）——合併/解衝突後沒 build 就推是 CI 掛掉與壞版本上遠端的直接根因。
    - **大改、或含 migration 的改動**：push 前必起 **/local-stack** 完整測過——宣告檔含 `prod_data` 的專案（如彩票）即以 prod 副本起棧，等同上線彩排；彩排不過不推。
    - **push 證據**：非正式分支由大腦直接跑（hook 驗證據齊才放行）；正式分支由大腦跑後走問卷核准（經 hook），或由 Mike 以 `!` 執行（不經 hook）；都由大腦在推之前親跑 `gate-evidence check` 驗（步驟 4）。/local-stack 通過後 `~/.claude/bin/gate-evidence record --repo <主checkout> --kind local-stack --note '<結論>'`；`nginx -t` 通過後同上 `--kind nginx-test`。migration 檔要 `db-review`（專案有 `.claude/localstack.json` 才另要 `local-stack`），nginx 檔要 `code-review`＋`nginx-test`；`stage: mvp` 專案不驗。
    - **缺證據 → 補證據，不得繞過**（改 ref、拆批推都算繞過）。`~/.claude/bin/gate-evidence waive --repo <主checkout> --reason '<理由>'` 只有 Mike 裁示才用，由 Mike `!` 執行或問卷核准（hook 一律 deny，reason 附核准題目）。`check` exit 2（無法判定）→ 把輸出回報 Mike 決定，不推。

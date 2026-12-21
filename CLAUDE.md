@@ -12,7 +12,7 @@
 - 主 checkout 不切分支，改動都在 worktree（/feature-flow）；每 repo 同時一個大腦。
 - 完成＝有證據（依改動面，見 /work「驗收」；前端一律含 Mike 地端手測）。沒證據不說完成。
 - 不拿正式線 API 開測（多個專案 `.env` 預設指正式）。
-- commit 後停下，等 Mike 說「推」才走 /push（彩票後端推過後 CI 紅燈，自動修正重推，見 /feature-flow「盯 CI」）；正式分支另要 Mike 授權。
+- commit 後停下，等 Mike 說「推」才走 /push（彩票後端推過後 CI 或本機完整驗收紅燈，自動修正重推，見 /feature-flow「盯 CI」）；正式分支另要 Mike 授權。
 - 守衛 deny 不繞過：不包一層、不改寫法、不自寫腳本。硬擋不可核准：`rm -rf`、force push、`git add .`、`branch -D`、`clean -f`、`stash` 變更、裸 `npx`；npm script、make、sh 包一層 hook 看不進，間接執行前先讀內容。bypass 下 ask 不會擋：遞迴刪除、nginx 操作、`reset --hard`、`checkout --`／`restore` 都會直接執行（後兩類在 `~/.claude` 主 checkout 是 deny），由大腦自己把關。細節 /guards。
 
 ## 守衛核准

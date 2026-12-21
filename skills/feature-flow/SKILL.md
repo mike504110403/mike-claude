@@ -75,6 +75,8 @@ git worktree add ../<repo名>-wt-<task-slug> -b wt/<需求slug>/<task-slug> feat
 
 ### 上測試站（可批次；每個功能都已驗收，大改另需 review 通過）
 
+**小改只驗合併版**（Mike 12-21 裁示；本批全是小改才適用，批內有大改就整批照下列步驟）：功能分支定點測試綠、`go build ./...`（前端為 typecheck＋build）過就 commit、回報、等「推上」，不單獨跑完整驗收。「推上」後順序改為：第 5、6 步合進本機 T → 第 7 步對 T 跑一次完整驗收 → `RESULT PASS` 才做第 4 步（推功能分支、開 MR）與第 8 步。「盯 CI」照做，但不擋第 8 步；CI 紅就照該節回修。第 7 步失敗照原規則退掉未推的 merge，修完重走。
+
 1. **壓成一顆**（每個功能分支各自）：`git -C <feature worktree> status` 乾淨 → `reset --soft $(git -C <feature worktree> merge-base HEAD <起點ref>)` → commit（標題就是 MR 標題，寫清楚改了什麼）。只在第一次推之前壓；推過之後只追加、不 rebase、不改寫。
 2. **檢查**：每個功能分支的測試、lint、build 三項各要有證據——有 verify.json 先跑合併閘門（同階段四第 3 步），缺哪項就親跑補上（Go：`go build ./...`、`go test -v ./...`（回報附 SKIP 數，非 0 先查缺的環境變數）、`go vet ./...`，repo 有 `.golangci.*` 再加 `golangci-lint run`；前端照 /vue-dev 的 typecheck、lint、build），回報逐項列；並確認分支只有本次的 commit：`git -C <主checkout> fetch origin` → `git -C <主checkout> log --oneline <起點ref>..<功能分支>` 只列本功能的 commit（起點 ref 取看板）。
 3. **回報、等 Mike 說「推上」**：附檢查結果與各分支 commit 清單（這份回報即 /push 盤點）；沒說「推上」不推任何東西。「推上」涵蓋本批功能分支與第 8 步推 T；彩票後端另含「盯 CI」的回修重推；第 7 步重驗失敗回頭重走，要重新等「推上」。

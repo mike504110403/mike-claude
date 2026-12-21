@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""state-sync：把兩台裝置要共用的工作狀態存進私有 git 目錄，檔案留在 ~/.claude 原位。
+
+用法：
+  state-sync save     有變更就存一筆，印 `SAVED <hash> <檔數>` 或 `UNCHANGED <hash>`
+  state-sync status   列出還沒存的變更
+
+git 目錄是 ${STATE_SYNC_GIT:-~/.claude-state.git}，工作目錄是 ${STATE_SYNC_HOME:-~/.claude}。內容含漏洞紀錄與地端密碼：
+只在 Mike 的兩台機器之間同步，不推第三方服務，本程式也不推送。收錄範圍見 INCLUDED；備份檔、各機自己的鎖與執行期紀錄（.slots、.state）、
+本機身分 devices/self 不收。
+exit 0＝成功；2＝錯誤。只用 Python 3.9 標準庫。
+"""
+import argparse
+import fcntl
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+GIT_DIR = Path(os.environ.get("STATE_SYNC_GIT") or Path.home() / ".claude-state.git")
+HOME = Path(os.environ.get("STATE_SYNC_HOME") or Path.home() / ".claude")
+INCLUDED = ("checks", "ledgers", "maps", "projects/-Users-mike/memory", "PROJECTS.md", "devices/homes.json")
+EXCLUDED = (":(exclude,glob)**/*.bak", ":(exclude,glob)**/*.bak-*", ":(exclude,glob)**/.DS_Store", ":(exclude,glob)**/__pycache__/**",
+            ":(exclude,glob)**/.slots/**", ":(exclude,glob)**/.state/**")
+
+
+class SyncError(Exception):
+    pass
+
+
+def git(*args):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    done = subprocess.run(["git", f"--git-dir={GIT_DIR}", f"--work-tree={HOME}", *args], cwd=HOME, capture_output=True,
+                          text=True, env=env)
+    if done.returncode != 0:
+        raise SyncError(f"git {args[0]} 失敗：{done.stderr.strip()}")
+    return done.stdout
+
+
+def ensure_repo():
+    if not (GIT_DIR / "HEAD").exists():
+        GIT_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+        git("init", "--quiet", "--initial-branch=main")
+    GIT_DIR.chmod(0o700)
+
+
+def stage():
+    tracked = git("ls-files", "-z").split("\0")
+    present = [name for name in INCLUDED
+               if (HOME / name).exists() or any(each == name or each.startswith(name + "/") for each in tracked)]
+    if not present:
+        raise SyncError(f"{HOME} 裡沒有任何要收的檔")
+    git("add", "--force", "--all", "--", *present, *EXCLUDED)
+    nested = [line.split("\t", 1)[1] for line in git("ls-files", "--stage").splitlines() if line.startswith("160000 ")]
+    if nested:
+        raise SyncError(f"裡面有另一個 git repo，內容存不進來：{'、'.join(nested)}")
+
+
+def changes():
+    staged = git("status", "--porcelain", "--untracked-files=no", "--no-renames")
+    return [line for line in staged.splitlines() if line]
+
+
+def save():
+    changed = changes()
+    if changed:
+        machine = os.uname().nodename.split(".")[0]
+        git("commit", "--quiet", "--message", f"state: {machine} 更新 {len(changed)} 檔")
+    head = git("rev-parse", "--short", "HEAD").strip()
+    print(f"SAVED {head} {len(changed)}" if changed else f"UNCHANGED {head}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("action", choices=("save", "status"))
+    action = parser.parse_args().action
+    try:
+        ensure_repo()
+        with open(GIT_DIR / "state-sync.lock", "w") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            stage()
+            if action == "save":
+                save()
+            else:
+                print("\n".join(changes()) or "沒有未存的變更")
+    except (SyncError, OSError) as exc:
+        print(f"state-sync：{exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

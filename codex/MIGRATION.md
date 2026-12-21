@@ -18,10 +18,11 @@
 
 ## 裝置要補的前提
 
-- 安裝器只管理自己的來源資產；40 skills 的 references/scripts 也一起部署，既有 skills 內其他資源保留。專案、外部依賴、MCP/plugin 連線與帳號各由裝置設定，不因 Git pull 或匯入自動建立。
+- 安裝器只管理自己的來源資產；42 skills 的 references/scripts 也一起部署，既有 skills 內其他資源保留。專案、外部依賴、MCP/plugin 連線與帳號各由裝置設定，不因 Git pull 或匯入自動建立。
 - Package 是 Python 3.9+ 標準庫；外部工具可要求更高版本。依各 skill preflight 查可用工具、版本與 lockfile，不自動下載。
 - 專案代號、本機路徑與地端宣告依模板或明示設定；真實帳密、資料快照與本機 override 不進 Git。Repo AGENTS 可保存共享主幹、驗證指令與基線；基線錯誤不等於驗收通過。
 - local-stack 沿用 repo 明確宣告，兩個來源衝突時調解。lottery-proddata 只攜帶地端副本政策，連線、版本、鮮度與差異每次核實；不帶來源裝置的真值。
+- gitlab-ci 的檢查腳本需要 PyYAML；沒有時回 CANNOT_CHECK，不算通過。
 - PDF 需要本機 pymupdf4llm；Playwright 需要既有 runner/browser；graft 需要工具與有效圖；crawl4ai 需要既有 crwl。缺依賴明示，不能宣稱該能力已可執行。
 - Hook 定義仍須目標 Codex review/trust，安裝不等於 active。有限 guard 不覆蓋任意 wrapper、MCP 或其他語言 I/O。
 

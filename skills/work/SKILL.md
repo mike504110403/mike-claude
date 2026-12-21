@@ -54,6 +54,7 @@ description: 工程任務的唯一流程：小改／大改兩級分流、派工�
 - **不拿正式線 API 開測**：多個專案 `.env` 預設指正式線，dev server 一律明確覆蓋成地端。
 - **Go**（沒有 verify.json 時；有則以 verify-run 為準，直接 `go test` 會讓 DSN 測試靜默 SKIP）：`go build ./...`、`go test ./...`（回報附 SKIP 數，非 0 先查缺的環境變數）、`go vet ./...`；repo 有 `.golangci.*` 加 `golangci-lint run`。修 bug 一律留回歸測試。
 - **Vue**：照 /vue-dev（不寫測試檔，typecheck＋lint＋瀏覽器實測）。
+- **CI 與部署檔**（`.gitlab-ci*`、Dockerfile、compose、`deploy/**`、部署腳本）：動手前載入 /gitlab-ci，證據含它的 `ci_check.py check` 結果。
 - 驗收指令與 merge 分開下：測試印 FAILED 但 exit 0 時 `&&` 擋不住。
 
 ## 審查（只有大改）
@@ -79,11 +80,10 @@ description: 工程任務的唯一流程：小改／大改兩級分流、派工�
 
 ## 收尾
 
-- commit 後停下；push 走 /push。
+- commit 後停下，push 走 /push；中途暫停或交接 → /wip。
 - 動到 API 且 repo 有 `bruno/` → /bruno-sync。
 - 途中發現的既有問題不擴大範圍：只有高風險（金流、認證、資料外洩、守衛可繞過）記到 `~/.claude/ledgers/<repo>.md` 並告訴 Mike；其餘在回報提一句即可。
 - 驗收不符或 reviewer 打回 → `~/.claude/projects/-Users-mike/memory/rejection-log.md` 記一行（任務、原因、家族）；同家族重複出現，優先補機械層（hook、lint、測試）而不是加文字。
-- 中途暫停或交接 → /wip。
 
 ## 回報
 

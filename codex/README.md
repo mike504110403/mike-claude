@@ -22,7 +22,7 @@
 
 ## 安裝與檢查
 
-本套包含 40 個 skills 與 6 個 native agent profiles。對照、原生替代與裝置前提見 [MIGRATION.md](MIGRATION.md)，清單由 [migration.json](migration.json) 與 validator 核對。可攜 skills 不代表外部工具、地端棧、帳號或資料副本已建立。
+本套包含 42 個 skills 與 6 個 native agent profiles。對照、原生替代與裝置前提見 [MIGRATION.md](MIGRATION.md)，清單由 [migration.json](migration.json) 與 validator 核對。可攜 skills 不代表外部工具、地端棧、帳號或資料副本已建立。
 
 在 source repo 執行：
 

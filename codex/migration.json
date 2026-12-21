@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "source_base": "5008475f519fc8526ec46736b53952a62a938c55",
-  "source_skill_count": 41,
+  "source_skill_count": 42,
   "skills": [
     {
       "name": "auto-e2e",
@@ -54,6 +54,10 @@
     {
       "name": "flutter-tester",
       "mode": "ported"
+    },
+    {
+      "name": "gitlab-ci",
+      "mode": "native-adapted"
     },
     {
       "name": "graft",

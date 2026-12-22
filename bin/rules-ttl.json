@@ -5,6 +5,8 @@
   ],
   "exempt_files": [
     "skills/guards/SKILL.md",
+    "skills/guards/deploy.md",
+    "skills/guards/residuals.md",
     "skills/push/SKILL.md",
     "agents/security-reviewer.md",
     "agents/db-reviewer.md"

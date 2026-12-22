@@ -27,7 +27,7 @@ description: 工程任務的唯一流程：小改／大改兩級分流、派工�
 
 ## worktree
 
-分支與 worktree 生命週期照 /feature-flow（主 checkout 不切分支、改動都在 worktree、公司 repo 流程在該檔）。
+分支與 worktree 生命週期照 /feature-flow（主 checkout 不切分支、改動都在 worktree、公司 repo 另讀 `~/.claude/skills/feature-flow/company.md`）。
 
 ## 派工（大改時由大腦判斷要不要派、派幾個）
 
@@ -38,7 +38,7 @@ description: 工程任務的唯一流程：小改／大改兩級分流、派工�
   1. **目標**：要達成什麼、為什麼。
   2. **範圍與禁止**：可動的檔、不可動的檔與行為；相關既有雷內聯寫進來（工人看不到 ledger）。
   3. **工作環境**：worktree 絕對路徑、分支；commit 留在該分支，不 merge、不 push、不切分支、不動 worktree 外目錄。
-  4. **驗收標準與要跑的指令**：可執行指令＋預期結果；期望值大腦先實跑或手算，並授權工人實測推翻。
+  4. **驗收標準與要跑的指令**：可執行指令＋預期結果；會起行程、排隊、清理或定時執行的程式，另列「中途被殺」「清理失敗」「重跑」各一條測試；期望值大腦先實跑或手算，並授權工人實測推翻。
   5. **回報格式**：改了什麼（commit hash、`git diff --stat`）、可原樣重跑的指令＋實際輸出、最不確定處。
 - 契約寫在派工當下；開工後的補充追加到 brief 檔尾「## 補充」節（工人 commit 前會重讀），中途 SendMessage 工人常讀不到。
 
@@ -63,7 +63,7 @@ description: 工程任務的唯一流程：小改／大改兩級分流、派工�
 - 對照物是計畫卡（或 brief）＋實際 diff：prompt 附 worktree 絕對路徑、切自 commit、計畫卡或 brief 原文，並寫明「只跑要驗證的具體測試，不跑 router／DB 整合測試，不對測試庫下 SQL」。工作拆在多個 worktree 時寫明另一半在哪、哪些不要報。
 - PLAUSIBLE 處置：屬金流、認證、DB、資料遺失類 → 派工人寫失敗測試，紅了打回、綠了結案；其餘降為建議。放行不得用「不影響流程」當理由。
 - 改動面含前端：Mike 手測過才派 reviewer。
-- 打回 → 修一輪後 SendMessage 原 reviewer 複審。**修正輪最多 1 輪**；第二次仍有 BLOCKER → 停下回報 Mike，不再重跑。
+- 打回 → 修一輪後 SendMessage 原 reviewer 複審。**修正輪最多 1 輪**；第二次仍有 BLOCKER → 停下回報 Mike，不再重跑；只剩 major → 大腦修掉並自驗，回報列出，不再送審。
 - 通過且已 commit 後記 push 閘門證據：db-reviewer 通過 → `~/.claude/bin/gate-evidence record --repo <worktree> --kind db-review --note '<結論>'`；含 nginx 檢查項的 code-reviewer 通過 → 同上 `--kind code-review`。
 
 ## 精華陷阱

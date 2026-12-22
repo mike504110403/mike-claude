@@ -10,7 +10,7 @@ description: 收斂現在進行中的工程（收回所有工人、盤點落地�
 | 條件                                                      | 模式                                                 |
 | --------------------------------------------------------- | ---------------------------------------------------- |
 | **階段轉換點自主觸發**（見下節；**限 Mike 未明示**——args 非 `save`／`resume`）——**本列優先於以下各列** | 見下節：**先盤點、再依盤點結果二分**——全部為空→只提示不落檔；存在未竟事項→收斂模式落檔（工人已收完時跳過步驟 1-3） |
-| args 是 `save`，或 teams config.json 有存活 teammate、或 TaskList 有跑中的 subagent | 收斂模式 |
+| args 是 `save`，或本 session 有還沒交報告的工人（native subagent 或 T3 delegate） | 收斂模式 |
 | args 是 `resume`，或（**非自主觸發時**）無工人且專案根目錄有 `.claude/wip.md` | 續作模式                                             |
 | 以上皆不成立                                              | 回報 Mike：沒有進行中的工程也沒有 wip.md，問要做什麼 |
 
@@ -37,9 +37,9 @@ description: 收斂現在進行中的工程（收回所有工人、盤點落地�
 
 ## 收斂模式（收工人 → 盤點 → 落檔）
 
-1. **盤點工人**：具名 teammate（若有）讀 `~/.claude/teams/session-<id>/config.json` 的 `members[]`（含每個工人的完整 prompt，可直接當 brief 摘要引用；**TaskList 看不到具名工人**）；subagent（implementer／reviewer／scout 等）用 TaskList 盤。
-2. **抓最後進度**：teammate 與 subagent 都用 SendMessage 要目前進度（**不用 TaskOutput**：對具名工人無效，對 subagent 會把整段 transcript 倒進大腦 context）；有報告落檔的直接讀檔；沒回應不空等，直接進第 3 步，落地狀態以第 4 步實查為準。
-3. **收回工人**：teammate 逐一 TaskStop（吃工人名字）；跑中的 subagent TaskStop 帶 id（implementer 的落地物由第 4 步盤，讀報型角色沒有落地物）。全部收完才進下一步。
+1. **盤點工人**：native subagent 用 ListAgents；T3 delegate 派工當下就把 taskId 記進 wip.md「進行中」，漏記的用 `t3_thread_list`（`includeSubagents: true`）找出 thread，對不回 taskId 就列給 Mike。列出本 session 派出、還沒收到完成報告的工人，各自的任務、worktree、brief 路徑。
+2. **抓最後進度**：用 SendMessage（T3 delegate 用 `t3_thread_send`）要目前進度；有報告落檔的直接讀檔；沒回應不空等，落地狀態以第 4 步實查為準。
+3. **收回工人**：native subagent 用 TaskStop，T3 delegate 用 `task_cancel`。全部收完才進下一步。
 4. **盤點落地狀態**（每個工人的 worktree / 分支逐一查，不信工人回報）：
    - `git -C <worktree路徑> log --oneline -5`：有 commit 的記下 hash。
    - `git -C <worktree路徑> status --porcelain`：有未 commit 改動 → 在該 worktree 逐檔 `git add <明確路徑>` 後 `git commit -m "WIP: <說明>"` 落成 WIP commit（禁止 `git add .`）；改動意圖不明無法下 commit message 就原樣保留，在 wip.md 記「有未 commit 改動，原樣保留」。

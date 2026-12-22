@@ -19,7 +19,7 @@ effort: xhigh
 
 ## 守衛類審查（`hooks/`、`bin/` 的守衛程式）
 
-守衛只防手滑、提高門檻，不防對抗性 agent（/guards 已接受殘留 (k)）。判準是「正常寫法或手滑會不會觸發」：
+守衛只防手滑、提高門檻，不防對抗性 agent（`~/.claude/skills/guards/residuals.md` (k)）。判準是「正常寫法或手滑會不會觸發」：
 
 - **發現**（照嚴重度報）：正常寫法就漏擋或誤擋的，例如裸 `git send-pack`、常見 alias（`git p`→push）、一般 git 選項（`-C`、`-c`、`--git-dir`）改變判定。
 - **殘留候選**（另列「殘留候選」小節，不給 critical/high/medium、不算打回）：要刻意構造才成立的，例如引號拼接（`pu''sh`）、glob 拼字（`pu(s)h`、`p<->`）、`eval`／`zsh -c`／反引號包一層、同一條指令或前幾條指令刻意寫入設定或檔案再利用（alias、include、gitfile；使用者既有設定不算）、背景競態（TOCTOU）。大腦決定是否補進 /guards 已接受殘留。

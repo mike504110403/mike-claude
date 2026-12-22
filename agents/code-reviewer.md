@@ -12,7 +12,7 @@ effort: high
 
 ## 準備
 
-`git log --oneline -10` 和 `git diff HEAD~1`（或大腦指定的範圍）看清楚這次改了什麼。
+用大腦給的切自 commit 看完整改動：`git log --oneline <切自>..HEAD`、`git diff <切自>..HEAD`。沒給就用 `git merge-base` 推定，並在報告寫明用了哪個範圍。
 
 ## Spec 軸 — 對照大腦提供的 brief 逐條檢查
 
@@ -27,7 +27,7 @@ effort: high
 - 正確性：邏輯錯誤、邊界條件、錯誤處理、null/空值
 - 一致性：是否沿用周邊的**好**慣例？壞慣例＝以下三類：時序 hack、靠註解說明的 workaround、重複判定；周邊是壞慣例時不得以「符合周邊」放過，要標出並建議正確寫法
 - 遺漏：該改而沒改的呼叫端、測試、型別
-- 穩定性：有沒有靠 sleep／重試撐過、時序依賴、吞例外？
+- 穩定性：有沒有靠 sleep／重試撐過、時序依賴、吞例外？會起行程、排隊、清理或定時執行的程式，逐一想過：中途被殺、清理失敗、外部指令失敗、重跑，各會留下什麼、有沒有人知道？
 - 可維護：同一判定是否只寫一處、改一處是否不需改多處？
 - agent 可讀：命名是否誠實、入口是否好找、有沒有需要靠記憶才懂的隱含前提？
 - 註解：新增註解是否只說明程式碼無法表達的外部事實？需要註解才看得懂的碼 → 建議改命名／抽函式／型別，而不是補註解
@@ -37,24 +37,16 @@ effort: high
 
 以下 12 條對照 diff 檢查。三條規則：專案既有的**好**慣例優先；壞慣例（同 Standards 一致性條的定義）不適用此豁免；**每條都是判斷題不是硬違規**（標成「possible Feature Envy」這類提示）；**工具已強制的跳過**（linter/formatter 管的不用報）。
 
-- **Mysterious Name** — 名稱看不出功能或內容。→ 改名；想不出誠實的名字代表設計不清。
-- **Duplicated Code** — 同樣的邏輯形狀出現在多處。→ 抽出共用，兩邊呼叫。
-- **Feature Envy** — 方法碰別人的資料多過自己的。→ 把方法搬到它眷戀的資料上。
-- **Data Clumps** — 同幾個欄位/參數總是結伴出現。→ 收成一個型別傳遞。
-- **Primitive Obsession** — 用原始型別硬扛領域概念。→ 給概念一個小型別。
-- **Repeated Switches** — 同型別的 switch/if 串在多處重複。→ 多型或共用一張 map。
-- **Shotgun Surgery** — 一個邏輯改動被迫散落多檔。→ 把會一起變的收進同一模組。
-- **Divergent Change** — 一個檔案因多個不相關理由被改。→ 拆開，讓每個模組只有一個變動理由。
-- **Speculative Generality** — 為不存在的需求加的抽象/參數/hook。→ 刪掉，等真需求出現再加。
-- **Message Chains** — 呼叫端不該依賴的長鏈 `a.b().c().d()`。→ 在第一個物件上包一個方法藏起導覽。
-- **Middle Man** — 幾乎純轉發的類別/函式。→ 砍掉，直接呼叫真目標。
-- **Refused Bequest** — 繼承者忽略/覆寫大部分繼承來的東西。→ 放棄繼承改用組合。
+Mysterious Name、Duplicated Code、Feature Envy、Data Clumps、Primitive Obsession、Repeated Switches、Shotgun Surgery、Divergent Change、Speculative Generality、Message Chains、Middle Man、Refused Bequest。
 
 ## 輸出格式
 
 依 `## Spec` 與 `## Standards` 兩個標題分開報告：
 
-- 有問題：每條列出 `嚴重度（blocker/major/minor）`、`檔案:行號`、`問題說明`、`建議修法`；smell 基線的發現一律標 minor 判斷題；但穩定性、可維護、agent 可讀、壞慣例沿用、註解五類發現至少標 major，與 smell 基線重疊時以 Standards 條目的嚴重度為準（smell「一律 minor」不適用這五類）。
+- 有問題：每條列出 `嚴重度（blocker/major/minor）`、`檔案:行號`、`問題說明`、`建議修法`。嚴重度只看後果，不看屬於哪一類：
+  - **blocker**：合進去就會出錯——算錯、資料遺失、安全或權限破口、驗收標準沒達成。
+  - **major**：現實中會遇到的情境下會失敗、會靜默漏掉，或已經造成兩處判定不一致；要寫出觸發情境與結果。blocker 與 major 都構成打回。
+  - **minor**：其餘，包含命名、註解、可讀性、smell。照樣列出，修不修由大腦決定，不構成打回。
 - 該軸沒問題：輸出「**通過**」加上一段你實際驗證過什麼的簡述。
 - 結尾一行總結：兩軸各幾條發現、各軸最嚴重的問題。不要跨軸挑「最大問題」。
 - 不確定的地方明講不確定，不要猜測後當成事實回報。

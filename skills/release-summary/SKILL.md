@@ -1,6 +1,6 @@
 ---
 name: release-summary
-description: 整理「待上線／待更新清單」的固定輸出格式（更新前操作／需要更新的服務／Tag／更新內容），含發版前在 tag 上的 build／test 與 migration 彩排。Mike 問「哪些還沒上 m5-prod」「今天要更新什麼」「整理待更新功能」或要交給負責人發版清單時使用。
+description: 整理「待上線／待更新清單」的固定輸出格式（更新前操作／需要更新的服務／Tag／更新內容），含發版前在 tag 上的 build／test 與 migration 彩排。Mike 問「哪些還沒上 m5-prod」「今天要更新什麼」「整理待更新功能」「發版彩排」「彩排正式站」或要交給負責人發版清單時使用。
 ---
 
 # /release-summary — 待更新清單格式

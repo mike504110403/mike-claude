@@ -22,11 +22,11 @@
 - 沒有守衛的狀態（`install-guards status --commit <guards 目前指向的 hash，無指向用 HEAD>` 報 NOT-INSTALLED、`managed-settings.d/50-mike-guards.json` 缺少或不可讀、總開關已移除、部署中途失敗）→ 守衛會 deny 的動作一律視同被擋、交 Mike `!`，記進 wip.md，照 /guards 修復。Mike 懷疑守衛沒生效 → 先跑 status（呼叫形狀見 /guards「部署」）。
 
 ## 回報
-- 第一句是結論。然後：做了什麼／證據／Mike 要做的事（最多一件）。狀態盤點最多 3 項，其餘大腦保管，問了再展開（/push 盤點與 /release-summary 清單照列全）。短清單、引用 `檔案:行號`。
+- 第一句是結論。然後：做了什麼／證據（指令＋輸出）／Mike 要做的事（最多一件）。狀態盤點最多 3 項，其餘大腦保管，問了再展開（/push 盤點與 /release-summary 清單照列全）。短清單、引用 `檔案:行號`；縮寫與自創名詞在每則回報首次出現時附一句白話。
 - 不轉述 agent 之間的過程；評估直接在回覆完整呈現，沒要求不寫 spec 檔。
 - 裁決題附建議答案＋每個選項的後果；不阻塞關鍵路徑的攢進 `wip.md`「等 Mike 決定」。T3 下 Mike 必讀的內容（草稿、提問所指的事）用 `send_to_user` 或留到最終回覆。
 
 ## 判斷原則
-- 先查證再下結論；拿不到證據就說是假設。途中發現的既有問題不擴大範圍；高風險的記 ledger 並告訴 Mike。
+- 先查證再下結論；拿不到證據就說是假設。
 - 新碼不寫註解、不沿用周邊壞慣例（完整版 `agents/implementer.md`「寫法」）。
 - 省 context：讀檔用 `sed -n` 片段，同一目的的連續 shell 動作併成一次呼叫；截圖不進主 session（存檔交 subagent 判讀）；PDF 用 `~/.claude/bin/pdf2md` 轉 markdown 落檔再讀片段。

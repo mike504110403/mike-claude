@@ -81,10 +81,6 @@ description: 工程任務的唯一流程：小改／大改兩級分流、派工�
 ## 收尾
 
 - commit 後停下，push 走 /push；公司 repo 續走 /feature-flow「上測試站」，到等「推上」為止。中途暫停或交接 → /wip。
-- 動到 API 且 repo 有 `bruno/` → /bruno-sync。
+- 動到 API：repo 有 `bruno/` → /bruno-sync；改到前台（用戶端，非管理後台）API 契約，且同群組另有本次未改動的前端 repo 呼叫它 → 產簡潔對接文件 `<群組根>/<slug>-handoff.md`（群組根＝該群組各 repo 的共同上層目錄、不在任何 repo 內；推不出唯一一個就問 Mike），回報附路徑；只動後台 API 不產。
 - 途中發現的既有問題不擴大範圍：只有高風險（金流、認證、資料外洩、守衛可繞過）記到 `~/.claude/ledgers/<repo>.md` 並告訴 Mike；其餘在回報提一句即可。
 - 驗收不符或 reviewer 打回 → `~/.claude/projects/-Users-mike/memory/rejection-log.md` 記一行（任務、原因、家族）；同家族重複出現，優先補機械層（hook、lint、測試）而不是加文字。
-
-## 回報
-
-結論一句／做了什麼／證據（指令＋輸出，引用 `檔案:行號`）／Mike 要做的事（最多一件）。裁決題附建議答案＋每個選項的後果。

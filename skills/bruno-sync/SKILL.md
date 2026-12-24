@@ -21,7 +21,7 @@ description: 把專案 API 整理成 Bruno collection。repo 沒有 bruno/ 時�
    - 跨組抽讀 .bru：method / 完整路徑（含 group 前綴）/ 認證 / body 欄位對 DTO
    - Secrets 掃描：拿 config 檔的實際憑證全文比對 collection，必須零命中
 4. 審查依 /work 分級（大改才跑 code-reviewer）；金流專案的 reviewer 另做 secrets 比對。
-5. Git flow：`feature/bruno-*` 分支，照 /feature-flow 階段四合回 dev（公司 repo 走「上測試站」）→ **停住不推**。
+5. Git flow：`feature/bruno-*` 分支，照 /feature-flow 階段四合回 dev → **停住不推**；公司 repo 走「上測試站」，到等「推上」為止。
 
 ## 規則集（原文放進工人 brief）
 

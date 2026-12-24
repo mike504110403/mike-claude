@@ -5,13 +5,13 @@ description: 工程任務的唯一流程：小改／大改兩級分流、派工�
 
 # /work — 工程任務
 
-原則：品質靠機械證據（測試、build、`verify-run`、`gate-evidence`）把關，不靠清單；能交給判斷的不寫死。Mike 只在三個時點被打斷：大改計畫卡點頭、說「推上」、不可逆動作（前端另有地端手測）。
+原則：品質靠機械證據（測試、build、`verify-run`、`gate-evidence`）把關，不靠清單；能交給判斷的不寫死。Mike 只在三個時點被打斷：大改計畫卡點頭、說「推上」、不可逆動作（前端版面或互動大改另有地端手測）。
 
 ## 分級
 
 第一句宣告「小改／大改：一句原因；改動面：後端／前端／前後端」。
 
-- **小改**：單一意圖、做法清楚、單一 repo。直接做 → commit → 證據（照「驗收」）→ 停。**不派 reviewer。**
+- **小改**：單一意圖、做法清楚、單一 repo。直接做 → commit → 證據（照「驗收」）→ 收尾。**不派 reviewer。**
 - **大改**：其他全部；碰金流、認證、DB migration、守衛、全域配置、nginx 設定、不可逆操作一律大改。動工前給 Mike ≤5 行計畫卡，點頭才做：
   ```
   目標：
@@ -47,8 +47,8 @@ description: 工程任務的唯一流程：小改／大改兩級分流、派工�
 - **工人回報的可重跑指令，大腦重跑一次，輸出對得上才算完成。** 另核 `git -C <worktree> rev-parse HEAD` 等於回報的 commit，`git -C <worktree> diff --stat <切自 commit>..HEAD` 沒有越出範圍。驗的是 commit 內容，不是工作區現況。
 - 證據依改動面：
   - **後端**：測試＋build。repo 有 `~/.claude/checks/<key>/verify.json` → `~/.claude/bin/verify-run --repo <worktree> --base <切自 commit> --record`（commit 後工作區乾淨時跑，一律背景執行；同 tree 同設定已 PASS 會秒回 `REUSED`：大腦重跑得 `REUSED` 即算對得上、判讀用印 `RECORDED` 那次的表，要自己的表加 `--fresh`），貼結果表與 `RESULT` 行，`NEW_FAIL`／`MISSING_ENV`／SKIP 非零逐項判讀；沒有 → 照 `~/.claude/PROJECTS.md` 該 repo 的驗證指令。PROJECTS.md 裡「碰到 X 才加跑」的條件指令（如帶 DSN 的整合測試）不在 verify-run 內，命中就另跑。
-  - **定點與背景**（repo 有 `~/.claude/checks/<key>/quick.json`）：開發、修正中先跑 `~/.claude/bin/verify-run --repo <worktree> --base <切自 commit> --config ~/.claude/checks/<key>/quick.json`，只測改到的部分、可帶未 commit 改動；定點已綠過一次後再修，前面加 `QUICK_BASE=<上次定點綠的 commit>` 只測之後的改動；它不是證據；`KNOWN_FAIL uncovered <檔>` 是它沒驗到的檔，自己補一個直接相關的測試或留給完整驗收，不必停。定點綠才 commit、把完整驗收放背景，等待時可接不相依的需求：`~/.claude/bin/verify-queue submit --repo <worktree> --base <切自 commit>`，再背景跑 `~/.claude/bin/verify-queue wait <id>`（timeout 給 2 小時；wait 中斷不影響驗收，同一個 id 再 wait）。它驗的是那顆 commit，原 worktree 可繼續改，同分支送出新內容會取代舊的；exit 0 即 `RESULT PASS` 且已記錄、1 是紅、2 是環境或設定壞（先修環境，不算紅）、3 是被取代（等新的那份）或被取消（要驗就重新 submit）；不要 `cd` 進 `~/.claude/verify-queue/trees/`，清理時會結束那裡的行程。submit 說沒列在 `homes.json` → 照上一條直接跑，同 repo 同時只跑一個、跑的期間不動該 worktree；說主場是別台 → 到主場驗。完整驗收紅了自行讀 log 回原 worktree 修 → 定點綠 → 新 commit → 重跑；同一需求的完整驗收連 3 次紅 → 停下回報 Mike（定點紅不計次）。`RESULT PASS` 前不說完成、不派 reviewer、不合併、不推（例外：彩票後端定點綠就能派 reviewer、等「推上」後推功能分支，合併與說完成仍要 `RESULT PASS`，見 /feature-flow「上測試站」）。
-  - **前端**：typecheck＋lint＋build＋**Mike 地端手測**（/local-stack 起棧；API 指向地端的判準見 /vue-dev）。通知 Mike 時附測試入口與重點路徑清單，畫面問題請他給截圖檔案路徑。
+  - **定點與背景**（repo 有 `~/.claude/checks/<key>/quick.json`）：開發、修正中先跑 `~/.claude/bin/verify-run --repo <worktree> --base <切自 commit> --config ~/.claude/checks/<key>/quick.json`，只測改到的部分、可帶未 commit 改動；定點已綠過一次後再修，前面加 `QUICK_BASE=<上次定點綠的 commit>` 只測之後的改動；它不是證據；`KNOWN_FAIL uncovered <檔>` 是它沒驗到的檔，自己補一個直接相關的測試或留給完整驗收，不必停。定點綠才 commit、把完整驗收放背景，等待時可接不相依的需求：`~/.claude/bin/verify-queue submit --repo <worktree> --base <切自 commit>`，再背景跑 `~/.claude/bin/verify-queue wait <id>`（timeout 給 2 小時；wait 中斷不影響驗收，同一個 id 再 wait）。它驗的是那顆 commit，原 worktree 可繼續改，同分支送出新內容會取代舊的；exit 0 即 `RESULT PASS` 且已記錄、1 是紅、2 是環境或設定壞（先修環境，不算紅）、3 是被取代（等新的那份）或被取消（要驗就重新 submit）；不要 `cd` 進 `~/.claude/verify-queue/trees/`，清理時會結束那裡的行程。submit 說沒列在 `homes.json` → 照上一條直接跑，同 repo 同時只跑一個、跑的期間不動該 worktree；說主場是別台 → 到主場驗。完整驗收紅了自行讀 log 回原 worktree 修 → 定點綠 → 新 commit → 重跑；同一需求的完整驗收連 3 次紅 → 停下回報 Mike（定點紅不計次）。`RESULT PASS` 前不說完成、不派 reviewer、不合併、不推（例外：彩票後端定點綠就能派 reviewer、推功能分支，合併與說完成仍要 `RESULT PASS`，見 /feature-flow「上測試站」）。
+  - **前端**：typecheck＋lint＋build＋**/auto-e2e 全過**（/local-stack 起棧；API 指向地端的判準見 /vue-dev），過了直接進審查，Mike 在測試站驗收。下列情況 e2e 過了仍先請 **Mike 地端手測**：新頁面、版面或操作流程大改；有 e2e 測不到的驗收點（觀感、真機、要真實三方）；沒有測試站的 repo。通知時附測試入口、重點路徑清單與 e2e 沒測到的項目，畫面問題請他給截圖檔案路徑。
   - **前後端**：兩者都要。
 - 環境起不來 → 降一階（地端全棧 → 只起後端 → 靜讀＋跨端對照），並在 `wip.md` 記驗證債：為何降、替代證據、未驗項目。
 - **不拿正式線 API 開測**：多個專案 `.env` 預設指正式線，dev server 一律明確覆蓋成地端。
@@ -62,7 +62,7 @@ description: 工程任務的唯一流程：小改／大改兩級分流、派工�
 - 預設 1 個 `code-reviewer`；碰金流、認證、守衛、secrets 加 `security-reviewer`；碰 schema 或 migration 加 `db-reviewer`；改到 nginx 設定，code-reviewer 的 prompt 加 server_name／upstream／TLS／proxy header／重導迴圈檢查。拿不準命中哪類可跑 `~/.claude/bin/diff-surface --repo <worktree> --base <切自 commit>` 參考。
 - 對照物是計畫卡（或 brief）＋實際 diff：prompt 附 worktree 絕對路徑、切自 commit、計畫卡或 brief 原文，並寫明「只跑要驗證的具體測試，不跑 router／DB 整合測試，不對測試庫下 SQL」。工作拆在多個 worktree 時寫明另一半在哪、哪些不要報。
 - PLAUSIBLE 處置：屬金流、認證、DB、資料遺失類 → 派工人寫失敗測試，紅了打回、綠了結案；其餘降為建議。放行不得用「不影響流程」當理由。
-- 改動面含前端：Mike 手測過才派 reviewer。
+- 改動面含前端：e2e 全過（要手測的，Mike 手測過）才派 reviewer。
 - 打回 → 修一輪後 SendMessage 原 reviewer 複審。**修正輪最多 1 輪**；第二次仍有 BLOCKER → 停下回報 Mike，不再重跑；只剩 major → 大腦修掉並自驗，回報列出，不再送審。
 - 通過且已 commit 後記 push 閘門證據：db-reviewer 通過 → `~/.claude/bin/gate-evidence record --repo <worktree> --kind db-review --note '<結論>'`；含 nginx 檢查項的 code-reviewer 通過 → 同上 `--kind code-review`。
 
@@ -80,7 +80,7 @@ description: 工程任務的唯一流程：小改／大改兩級分流、派工�
 
 ## 收尾
 
-- commit 後停下，push 走 /push；中途暫停或交接 → /wip。
+- commit 後停下，push 走 /push；公司 repo 續走 /feature-flow「上測試站」，到等「推上」為止。中途暫停或交接 → /wip。
 - 動到 API 且 repo 有 `bruno/` → /bruno-sync。
 - 途中發現的既有問題不擴大範圍：只有高風險（金流、認證、資料外洩、守衛可繞過）記到 `~/.claude/ledgers/<repo>.md` 並告訴 Mike；其餘在回報提一句即可。
 - 驗收不符或 reviewer 打回 → `~/.claude/projects/-Users-mike/memory/rejection-log.md` 記一行（任務、原因、家族）；同家族重複出現，優先補機械層（hook、lint、測試）而不是加文字。

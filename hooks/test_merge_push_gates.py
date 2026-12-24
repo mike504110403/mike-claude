@@ -72,7 +72,7 @@ MIKE_RUNS = "請 Mike 在輸入框執行：! "
 LINE_BREAKS = re.compile(r"\r\n|[\r\n\x0b\x0c\x1c-\x1e\x85\u2028\u2029]")
 
 
-def guard_tree(root, targets):
+def guard_tree(root, targets, policy=None):
     tree = os.path.join(root, "guard-tree")
     os.makedirs(os.path.join(tree, "hooks"))
     os.makedirs(os.path.join(tree, "bin"))
@@ -83,6 +83,11 @@ def guard_tree(root, targets):
     if targets is not None:
         with open(os.path.join(tree, "hooks", "prod_targets.json"), "w", encoding="utf-8") as f:
             f.write(targets)
+    if policy is None:
+        shutil.copy(os.path.join(ROOT, "hooks", "branch_policy.json"), os.path.join(tree, "hooks"))
+    else:
+        with open(os.path.join(tree, "hooks", "branch_policy.json"), "w", encoding="utf-8") as f:
+            f.write(policy)
     return os.path.join(tree, "hooks", "bash_guard.py")
 
 
@@ -1102,6 +1107,153 @@ class PushShapeCase(GateCase):
         self.extra_env = {"PATH": fake_bin + os.pathsep + os.environ["PATH"]}
 
 
+class TestSiteGate(FeatureBranchCase):
+    TARGETS = '{"branch_patterns": ["prod", "*-prod"], "remotes": {}}'
+
+    def setUp(self):
+        super().setUp()
+        self.write_config('{"commands":[{"name":"ok","cmd":"true"}],"protected_branches":["online","dev"]}')
+        git(self.repo, "checkout", "-q", "-b", "online")
+        self.commit(self.repo, "t.txt", "test site only")
+        git(self.repo, PUSH.split()[1], "-q", "origin", "online")
+        self.use_policy(self.policy(self.bare))
+
+    def policy(self, bare, test="online"):
+        return json.dumps({"repos": {local_remote_key(bare): {"test": test, "prod": "m5-prod", "forbidden_bases": [test]}}})
+
+    def use_policy(self, policy):
+        shutil.rmtree(os.path.join(self.tmp, "guard-tree"), ignore_errors=True)
+        self.guard = guard_tree(self.tmp, self.TARGETS, policy)
+
+    def merge_cmd(self, *flags):
+        return " ".join(["git", "-C", self.repo, "merge", *(flags or ("--no-ff",)), "-m", "msg", "feature/x"])
+
+    def push_cmd(self, dst="online", src=None):
+        return f"git -C {self.repo} {PUSH.split()[1]} origin {src or git(self.repo, 'rev-parse', 'HEAD')}:{dst}"
+
+    def merged(self):
+        self.record(self.wt)
+        git(self.repo, "merge", "-q", "--no-ff", "-m", "msg", "feature/x")
+
+    def assertAllowed(self, cmd):
+        self.assertEqual(self.hook(cmd, cwd=self.tmp), ("allow", ""), cmd)
+
+    def assertMergeAsks(self, cmd):
+        decision, reason = self.hook(cmd, cwd=self.tmp)
+        self.assertEqual(decision, "ask", (cmd, reason))
+
+    def assertDenied(self, cmd, *words):
+        decision, reason = self.bash_hook(cmd, guard=self.guard)
+        self.assertEqual(decision, "deny", (cmd, reason))
+        self.assertNotIn("核准碼", reason)
+        for word in words:
+            self.assertIn(word, reason, cmd)
+
+    def test_recorded_branch_merges_into_the_test_site_without_asking(self):
+        self.record(self.wt)
+        for flags in (("--no-ff",), ("--no-ff", "--no-edit"), ("--no-edit",)):
+            self.assertAllowed(self.merge_cmd(*flags))
+
+    def test_unrecorded_branch_still_cannot_merge_into_the_test_site(self):
+        self.assertDenied(self.merge_cmd(), "沒有 verify-run 通過紀錄")
+
+    def test_merge_commits_on_other_protected_branches_still_ask(self):
+        self.record(self.wt)
+        git(self.repo, "checkout", "-q", "-b", "dev")
+        for flag in ("--no-ff", "--no-edit"):
+            self.assertMergeAsks(self.merge_cmd(flag))
+
+    def test_merge_asks_when_the_policy_or_remote_cannot_be_read(self):
+        self.record(self.wt)
+        for policy in ("{", "{}", '{"repos": []}', '{"repos": {"h/x": {"prod": "p"}}}', '{"repos": {"h/x": {"test": 1}}}'):
+            self.use_policy(policy)
+            self.assertMergeAsks(self.merge_cmd())
+        os.remove(os.path.join(os.path.dirname(self.guard), "branch_policy.json"))
+        self.assertMergeAsks(self.merge_cmd())
+        self.use_policy(self.policy(self.bare))
+        git(self.repo, "remote", "remove", "origin")
+        self.assertMergeAsks(self.merge_cmd())
+
+    def test_merged_version_must_be_verified_before_it_reaches_the_test_site(self):
+        self.merged()
+        head = git(self.repo, "rev-parse", "HEAD")
+        self.assertDenied(self.push_cmd(), head, "online", "verify-run --repo", "--record", "請大腦先在要推的版本上跑完整驗收")
+        self.record(self.repo)
+        for src in (head, "online", "HEAD"):
+            self.assertAllowed(self.push_cmd(src=src))
+
+    def test_a_commit_added_after_verification_is_denied(self):
+        self.merged()
+        self.record(self.repo)
+        self.commit(self.repo, "late.txt", "late")
+        self.assertDenied(self.push_cmd(), "沒有 verify-run 通過紀錄")
+
+    def test_feature_branch_needs_no_record(self):
+        self.assertAllowed(self.push_cmd("feature/x", "feature/x"))
+
+    def test_test_site_is_matched_by_every_push_url_and_any_letter_case(self):
+        self.merged()
+        self.assertDenied(self.push_cmd("Online"), "測試站閘門")
+        other = os.path.join(self.tmp, "other.git")
+        subprocess.run(["git", "init", "-q", "--bare", other], check=True)
+        git(self.repo, "remote", "set-url", "--add", "--push", "origin", other)
+        self.assertAllowed(self.push_cmd())
+        git(self.repo, "remote", "set-url", "--add", "--push", "origin", self.bare)
+        self.assertDenied(self.push_cmd(), "測試站閘門")
+
+    def test_repo_without_verify_config_or_policy_is_not_checked(self):
+        self.merged()
+        self.use_policy(self.policy(os.path.join(self.tmp, "elsewhere.git")))
+        self.assertAllowed(self.push_cmd())
+        self.use_policy(self.policy(self.bare))
+        os.remove(self.config_path())
+        self.assertAllowed(self.push_cmd())
+
+    def test_unreadable_policy_or_record_denies(self):
+        self.merged()
+        self.record(self.repo)
+        self.use_policy("{")
+        self.assertDenied(self.push_cmd(), "測試站閘門無法判定")
+        self.use_policy(self.policy(self.bare))
+        with open(os.path.join(os.path.dirname(os.path.dirname(self.guard)), "bin", "verify-run"), "w") as f:
+            f.write("import sys\nsys.exit(2)\n")
+        self.assertDenied(self.push_cmd(), "測試站閘門無法判定")
+
+    def test_missing_migration_evidence_is_reported_with_the_missing_record(self):
+        os.makedirs(os.path.join(self.repo, "db", "migrations"))
+        self.commit(self.repo, "db/migrations/1.sql", "create table x")
+        self.assertDenied(self.push_cmd(), "db/migrations/1.sql", "測試站閘門", EVIDENCE_FIRST)
+
+    def test_other_push_shapes_need_the_record_before_offering_a_question(self):
+        self.merged()
+        head = git(self.repo, "rev-parse", "HEAD")
+        p = self.cli(PUSH_PLAN, "snapshot", "--repo", self.repo, "--branch", "online", "--no-fetch")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        in_repo, push = f"git -C {self.repo} {PUSH.split()[1]}", PUSH
+        commands = (f"{in_repo} origin online", f"{push} origin online", f"cd {self.repo} && {push} origin {head}:online",
+                    f"{in_repo} -u origin online:online", f"{push} origin HEAD", f"{push} origin",
+                    f"{in_repo} origin {head}:refs/heads/online")
+        for cmd in commands:
+            self.assertDenied(cmd, "測試站閘門", "請大腦先在要推的版本上跑完整驗收")
+        self.record(self.repo)
+        for cmd in commands:
+            decision, reason = self.bash_hook(cmd, guard=self.guard)
+            self.assertEqual(decision, "deny", (cmd, reason))
+            self.assertNotIn("測試站閘門", reason, cmd)
+        self.assertIn("核准碼", self.bash_hook(commands[0], guard=self.guard)[1])
+
+    def test_unreadable_policy_makes_production_pushes_unapprovable(self):
+        self.merged()
+        self.record(self.repo)
+        self.use_policy("{")
+        self.assertDenied(f"{PUSH} origin online", "測試站閘門無法判定")
+
+    def test_production_branch_is_not_loosened(self):
+        self.merged()
+        self.record(self.repo)
+        self.assertEqual(self.bash_hook(self.push_cmd("m5-prod"), guard=self.guard)[0], "deny")
+
+
 class ProductionPushGate(PushShapeCase):
     PERMISSIVE = '{"branch_patterns": [], "remotes": {}}'
     WEDDING = "github.com/mike504110403/wedding"
@@ -1603,7 +1755,7 @@ class OwnerReleaseGate(GateCase):
             f.write("#!/bin/sh\nexit 128\n")
         os.chmod(fake, 0o755)
         self.extra_env = {"PATH": fake_bin + os.pathsep + os.environ["PATH"]}
-        self.assertFalse(os.path.exists(os.path.join(os.path.dirname(self.guard), "branch_policy.json")))
+        os.remove(os.path.join(os.path.dirname(self.guard), "branch_policy.json"))
         self.assertApprovalOffered(self.tag_push())
         decision, reason = self.bash_hook(self.deletion(), guard=self.guard)
         self.assertEqual(decision, "deny", reason)

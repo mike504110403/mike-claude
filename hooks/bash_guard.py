@@ -119,7 +119,10 @@ glob、大括號、`~`、未展開的變數）、或解析出的目錄可能碰�
    branch_patterns 命中就判正式、不呼叫 git。remote.<remote>.url／pushurl 的值含控制字元、push.recurseSubmodules 或
    submodule.recurse 有設且值不是 no／false（不分大小寫）、push.pushOption 有設（任何值）→ 正式（與 remote.* 同一次
    `git config --get-regexp` 讀出）。
-   prod_targets.json 只從本檔所在目錄讀，缺檔、讀不到或格式錯、任何 git 呼叫失敗、URL 不合文法 → 正式。非正式路徑只跑 gate-evidence：證據齊 → 不擋，證據缺或無法判定 → deny、不可核准（gate-evidence 逾時或預算用完時下一步是稍後重跑）。其餘一律走正式路徑：證據齊且快照一致附快照的 hash 指令
+   prod_targets.json 只從本檔所在目錄讀，缺檔、讀不到或格式錯、任何 git 呼叫失敗、URL 不合文法 → 正式。非正式路徑跑測試站閘門與 gate-evidence：都過 → 不擋，任一缺或無法判定 → deny、不可核准（逾時或預算用完時下一步是稍後重跑）。
+   測試站閘門（test_site_phase，正式路徑也跑，缺或無法判定就不可核准）：branch_policy.json（只從本檔所在目錄讀）有 key 的 path 等於任一 push URL 的 path、且 `test` 等於
+   目的分支（不分大小寫）才檢查，`verify-run --check-record --repo <repo> --ref <src>` exit 0 或 3（repo 沒有 verify.json）→ 過，
+   1 → 缺，其他或對照表讀不到、格式錯 → 無法判定。其餘一律走正式路徑：證據齊且快照一致附快照的 hash 指令
    給 Mike 並可核准（指令不帶 push option）；快照後分支前進請大腦先回報差異；沒快照或無法判定請大腦先盤點；其餘請大腦先補證據。
    push option（without_push_options，push_target 與 nonprod_shape 共用）：只按位置剝 `-o <v>`（v 是緊接其後的那一個字）
    與 `--push-option=<v>` 這一個字，v 須 fullmatch MERGE_REQUEST_OPTION（`merge_request.create`、
@@ -190,11 +193,12 @@ MIN_SLICE 秒就無法判定。進 reason 的子行程輸出一律跳脫控制�
 <branch>`（不帶 `-c` 等覆寫）。形狀對但 repo 無法判定或不是目錄、operand 不是恰好一個或是 `-` → ask。<branch> 去掉
 refs/heads/、heads/ 前綴後須是本地分支，否則放行。`verify-run --check-record --repo <repo> --ref refs/heads/<branch>`：
 exit 3（無設定）放行；目前分支不在它印的 PROTECTED 清單放行；1 deny；其他非 0 → ask；0 但 operand 解析到的 commit 不是
-refs/heads/<branch> → ask；0 且帶 --no-ff → ask；0、沒帶 --ff-only 且 HEAD 不是 <branch> 的祖先 → ask；其餘放行。
+refs/heads/<branch> → ask；0 且會產生 merge commit（帶 --no-ff，或沒帶 --ff-only 且 HEAD 不是
+<branch> 的祖先）→ 目前分支是 origin 的測試站（is_test_site）就放行，合併結果由推送時的測試站閘門把關；不是或判不出 → ask；其餘放行。
 已知漏抓：非單純形式的 merge、--squash、remote-tracking ref 或 hash 當 <branch>、超長指令、git pull、rebase、reset、
 branch -f、checkout -B、cherry-pick、update-ref、`git fetch . x:dev`。
 
-push 閘門判定順序（正式路徑）：gate-evidence 先、push-plan 後，任一階段判缺就是「證據缺」。
+push 閘門判定順序（正式路徑）：測試站閘門、gate-evidence、push-plan，任一階段判缺就是「證據缺」。
 1. gate-evidence check（每個 src ref）：exit 1 且有輸出 → 證據缺；例外記為無法判定（附原因行），仍跑 push-plan。
 2. push-plan（每個 refspec；沒指定 remote → 無法判定）：目的端 HEAD 解析成目前分支、去掉 refs/heads/；其他 refs/ 或
    tag → 無法判定；沒有 refs/remotes/<remote>/<分支> → 無法判定；src 等於 remote 追蹤分支 → 跳過；stage: mvp → 跳過；
@@ -277,6 +281,7 @@ TIME_LIMIT = 7
 PUSH_HEADLINE = "Push 閘門：正式分支或判不出目的端的 push 由 Mike 執行或問卷核准（{}）"
 NONPROD_PUSH_HEADLINE = "Push 閘門：非正式分支的 push 證據未齊（{}）"
 PROD_TARGETS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "prod_targets.json")
+BRANCH_POLICY = os.path.join(os.path.dirname(os.path.abspath(__file__)), "branch_policy.json")
 TAG_PREFIX = "refs/tags/"
 HEX_OBJECT = re.compile(r"[0-9a-f]{4,40}")
 DELETE_FLAG = "--delete"
@@ -335,6 +340,7 @@ SNAPSHOT_FIRST = "請大腦先執行：{}（盤點並回報 Mike 後再判定；
 REPORT_DIFF_FIRST = "請大腦先把差異回報 Mike，經同意後才重跑 push-plan snapshot；Mike 不必執行"
 EVIDENCE_FIRST = ("請大腦先補證據（依下列閘門說明跑 gate-evidence record，或親跑 ~/.claude/bin/gate-evidence check 確認）"
                   "後再判定；Mike 不必執行")
+RECORD_FIRST = "請大腦先在要推的版本上跑完整驗收（依下列閘門說明），通過後原樣重跑；Mike 不必執行"
 GATE_TIMEOUT_RETRY = ("閘門子行程逾時（多半是機器忙），請大腦稍後以單獨一條指令原樣重跑（不要加 sleep 等前綴）；連續逾時就親跑 `~/.claude/bin/gate-evidence check` "
                       "量耗時並回報 Mike；Mike 不必執行")
 MIKE_REVIEW = "hook 未逐段判定此指令，不附可複製指令：請 Mike 檢視原指令後自行以 `!` 執行"
@@ -963,13 +969,18 @@ def merge_verdict(request, budget):
     verdict = recorded_merge_verdict(request, budget)
     if verdict.status is not Evidence.COMPLETE:
         return verdict
-    shown = one_line(request.branch)
+    cause = merge_commit_cause(request, budget)
+    if cause is None or is_test_site(request.repo, "origin", current_branch(request.repo, budget), budget):
+        return verdict
+    return MergeVerdict(Evidence.UNDECIDED, f"{cause}，合併結果沒有經過 verify-run 驗證")
+
+
+def merge_commit_cause(request, budget):
     if request.no_ff:
-        return MergeVerdict(Evidence.UNDECIDED, "--no-ff 會產生 merge commit，合併結果沒有經過 verify-run 驗證")
+        return "--no-ff 會產生 merge commit"
     if not request.ff_only and not is_ancestor(request.repo, "HEAD", f"refs/heads/{request.branch}", budget):
-        return MergeVerdict(Evidence.UNDECIDED,
-                            f"{shown} 不能 fast-forward，合併會產生 merge commit，合併結果沒有經過 verify-run 驗證")
-    return verdict
+        return f"{one_line(request.branch)} 不能 fast-forward，合併會產生 merge commit"
+    return None
 
 
 def recorded_merge_verdict(request, budget):
@@ -1122,7 +1133,7 @@ def is_string_list(value):
 def key_path(key):
     path = repo_identity(key.partition("/")[2])
     if not path:
-        raise ValueError(f"{PROD_TARGETS} 的 key 沒有 path：{key}")
+        raise ValueError(f"對照表的 key 沒有 path：{key}")
     return path
 
 
@@ -1177,6 +1188,13 @@ def push_urls(repo, remote, budget):
 
 def push_paths(repo, remote, budget):
     return {path for url in push_urls(repo, remote, budget) for path in remote_paths(url)}
+
+
+def is_test_site(repo, remote, branch, budget):
+    with open(BRANCH_POLICY, encoding="utf-8") as f:
+        listed = [(key_path(key), policy["test"].casefold()) for key, policy in json.load(f)["repos"].items()]
+    paths = push_paths(repo, remote, budget)
+    return any(path in paths and test == branch.casefold() for path, test in listed)
 
 
 def matches_any(branch, patterns):
@@ -1429,8 +1447,7 @@ def gate_evidence_phase(repo, remote, refs, budget, *, cap):
             unknown = unknown or p.returncode != 0
             notes += [out] if out else []
     except Exception as exc:
-        timed_out = isinstance(exc, (subprocess.TimeoutExpired, BudgetExhausted))
-        return PhaseResult(None, notes + [f"gate-evidence 無法判定（{error_summary(exc)}）"], True, timed_out=timed_out)
+        return PhaseResult(None, notes + [f"gate-evidence 無法判定（{error_summary(exc)}）"], True, timed_out=is_timeout(exc))
     return PhaseResult(None, notes, unknown)
 
 
@@ -1442,13 +1459,41 @@ class PushVerdict(NamedTuple):
     headline: str = PUSH_HEADLINE
 
 
-def nonprod_verdict(evidence):
-    if not evidence.denial and not evidence.unknown:
+def is_timeout(exc):
+    return isinstance(exc, (subprocess.TimeoutExpired, BudgetExhausted))
+
+
+def test_site_phase(target, budget):
+    """任何例外都落到 unknown。"""
+    try:
+        for src, dst in (target.pairs or [("HEAD", "HEAD")]) if target.remote else []:
+            branch = destination_branch(target.repo, dst, budget)
+            if not is_test_site(target.repo, target.remote, branch, budget):
+                continue
+            p = run_cli([sys.executable, "-I", VERIFY_RUN, "--check-record", "--repo", target.repo, "--ref", src], budget)
+            if p.returncode == 1:
+                return PhaseResult(f"測試站閘門：{one_line(src)} 沒有 verify-run 通過紀錄，不能推到測試站 {one_line(branch)}。"
+                                   "在這個版本的乾淨 checkout（不能有未追蹤檔，否則印 NOT_RECORDED）跑 "
+                                   "`verify-run --repo <checkout> --record`", [], False)
+            if p.returncode not in (0, 3):
+                return PhaseResult(None, [f"測試站閘門無法判定（verify-run exit {p.returncode}）：{cli_output(p)}"], True)
+        return PhaseResult(None, [], False)
+    except Exception as exc:
+        return PhaseResult(None, [f"測試站閘門無法判定（{error_summary(exc)}）"], True, timed_out=is_timeout(exc))
+
+
+def nonprod_verdict(evidence, record):
+    phases = [evidence, record]
+    denials = [phase.denial for phase in phases if phase.denial]
+    if not denials and not any(phase.unknown for phase in phases):
         return None
-    status = Evidence.MISSING if evidence.denial else Evidence.UNDECIDED
-    lines = [evidence.denial] if evidence.denial else []
-    next_step = GATE_TIMEOUT_RETRY if evidence.timed_out else EVIDENCE_FIRST
-    return PushVerdict(status, next_step, lines + list(dict.fromkeys(evidence.notes)), headline=NONPROD_PUSH_HEADLINE)
+    status = Evidence.MISSING if denials else Evidence.UNDECIDED
+    if not denials and any(phase.timed_out for phase in phases):
+        next_step = GATE_TIMEOUT_RETRY
+    else:
+        next_step = RECORD_FIRST if record.denial and not evidence.denial else EVIDENCE_FIRST
+    return PushVerdict(status, next_step, denials + list(dict.fromkeys(evidence.notes + record.notes)),
+                       headline=NONPROD_PUSH_HEADLINE)
 
 
 def main_checkout_of(repo, budget):
@@ -1510,15 +1555,18 @@ def refspec_push_gate(parsed, budget):
     tag_reason = None if production else tag_source_reason(nonprod_shape(parsed.cmd), budget)
     if tag_reason:
         return refused_push(TAG_SOURCE_DENIAL, mike_runs(mike_command(parsed.cmd, parsed.cwd)), tag_reason)
+    record = test_site_phase(target, budget)
     evidence = gate_evidence_phase(target.repo, target.remote, [src for src, _ in target.pairs], budget,
                                    cap=CLI_TIMEOUT if production else None)
     if not production:
-        return nonprod_verdict(evidence)
+        return nonprod_verdict(evidence, record)
     plan = push_plan_phase(target.repo, target.remote, target.pairs, budget)
-    denials = [d for d in (evidence.denial, plan.denial) if d]
-    status = Evidence.MISSING if denials else Evidence.UNDECIDED if evidence.unknown or plan.unknown \
+    denials = [d for d in (record.denial, evidence.denial, plan.denial) if d]
+    status = Evidence.MISSING if denials else Evidence.UNDECIDED if record.unknown or evidence.unknown or plan.unknown \
         else Evidence.COMPLETE
-    lines = denials + list(dict.fromkeys(evidence.notes + plan.notes))
+    lines = denials + list(dict.fromkeys(record.notes + evidence.notes + plan.notes))
+    if record.denial:
+        return PushVerdict(status, RECORD_FIRST, lines)
     if status is Evidence.COMPLETE:
         command = snapshot_push_command(target.repo, target.remote, target.pairs, budget)
         if command:

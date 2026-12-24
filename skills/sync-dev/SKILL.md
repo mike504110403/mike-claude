@@ -19,7 +19,7 @@ repo 在 `~/.claude/hooks/branch_policy.json` 內（雙站公司 repo）→ 下�
 4. **切到 dev**：`git checkout dev`；local 沒有 dev → `git checkout -b dev origin/dev`。
    - **local 和 origin 都沒有 dev**（部分 repo 主幹不叫 dev，而是 main / prod / online 等）→ **停下問 Mike** 這個 repo 以哪條分支為主幹，不自行猜；得到答案後本次以該分支代入「dev」執行,並建議在該專案 CLAUDE.md 記下主幹分支。
 5. **快轉更新**：`git merge --ff-only origin/dev`。
-   - ff 不了（local dev 有 origin 沒有的 commit）→ **停下**，回報分歧狀況（雙方各多幾個 commit、`git log --oneline` 摘要），等 Mike 決定。不自行 merge / rebase / reset。
+   - ff 不了（local dev 有 origin 沒有的 commit）→ 公司 repo 的測試站分支上只多了等「推上」的 merge 就不快轉、直接進第 6 步（見 /feature-flow「上測試站」）；其餘 **停下**，回報分歧狀況（雙方各多幾個 commit、`git log --oneline` 摘要），等 Mike 決定。不自行 merge / rebase / reset。
    - 主 checkout 為 `~/.claude` 時（主幹 `main`，守衛不放行 `checkout`）：第 3 步 `fetch` 照跑，第 4、5 步改成大腦跑 `git -C /Users/mike/.claude merge --ff-only origin/main`；merge 閘門缺紀錄被擋 → 交 Mike `!`；改到受保護檔被擋 → 問卷核准或 Mike `!`。
 6. **回報**：更新前後 hash、拉進幾個 commit、`git log --oneline <舊hash>..dev` 摘要；沒有新 commit 就說「已是最新」。
 7. **graft 圖同步**（repo 有 `graft/.graph/wiring.json` 才做）：拉進新 commit 後圖已過期 → `graft build --lsp --no-gitignore --no-ignore .`（增量、秒級），貼 `✓ wiring` 那行；沒有新 commit 跳過。

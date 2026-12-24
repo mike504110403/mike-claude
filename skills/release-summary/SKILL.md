@@ -16,7 +16,7 @@ description: 整理「待上線／待更新清單」的固定輸出格式（更�
    - 還沒進正式分支的：公司 repo（`~/.claude/hooks/branch_policy.json` 內或單站）以功能分支為單位：GitLab 開著、目標是 P 的 MR（`glab mr list --target-branch <P>`，唯讀）就是待上線清單；MR 對應的分支逐支取內容 `git log --oneline --no-merges origin/<P>..origin/<分支>`（`feature/*`、`hotfix/*`、`release/*`），清單外但 `origin/<P>..` 有內容的功能分支（例：MR 沒開成）一併列出。非 Draft 與 Draft 分開取（`cd <主checkout> && glab mr list --target-branch <P> --not-draft`／`--draft`，以 GitLab 的 draft 欄位為準）：非 Draft＝可發版，進下方三段；Draft＝還在測，不進三段。來源是 online、目標不是正式分支的 MR（例 online→dev）不是發版內容，看到就提醒 Mike 關掉。
    - 其他 repo：`git log --oneline --no-merges origin/<正式分支>..origin/<來源分支>`。
 4. 檢查正式分支上刻意擋下的 revert（`--grep='^Revert'`，扣掉已有 `Reapply` 的）；這些功能不會跟著合併上去，要在回覆末尾補一句。
-5. 取 tag：每個要更新的 repo 查正式分支 tip 有沒有上線 tag（`git -C <repo> tag --points-at origin/<P> 'prod-*'`）。已打寫 tag 名；還沒打就寫預定名稱（當天日期，`.N` 接在當天已有的流水號後面）並標「未打」。整理已上線的歷史時，以 tag 切分各段，每段標它的 tag 和打 tag 的人。
+5. 取 tag：每個要更新的 repo 查正式分支 tip 有沒有上線 tag（`git -C <repo> tag --points-at origin/<P> '*prod-*'`）。已打寫 tag 名；還沒打就寫預定名稱（當天日期，`.N` 接在當天已有的流水號後面）並標「未打」。整理已上線的歷史時，以 tag 切分各段，每段標它的 tag 和打 tag 的人。
 6. 部署前提、順序從各功能的 memory 和 repo 的 `.claude/wip.md` 取。wip 裡的唯讀前置檢查（撞號、row version、白名單、is_open 之類）由大腦在地端 prod 副本自己跑掉，不進運維清單；跑不了的列成「待 Mike 補驗」。伺服器版本或設定類前提，先找正式分支已在線上跑的同類用法當旁證（例：已用 `ROW_NUMBER()` ⇒ MySQL ≥ 8.0.2），旁證不了才交 Mike，並寫明為何副本驗不到。
 7. Mike 說要排除的項目（例如開獎中心）不列。
 
@@ -42,7 +42,7 @@ description: 整理「待上線／待更新清單」的固定輸出格式（更�
 
 需要更新的服務：repo-a → repo-b → repo-c、repo-d
 
-Tag：repo-a prod-YYYY-MM-DD.N、repo-b prod-YYYY-MM-DD.N（已打／未打）
+Tag：repo-a <tag>、repo-b <tag>（已打／未打）
 
 優化：
 1. …
@@ -61,7 +61,7 @@ Tag：repo-a prod-YYYY-MM-DD.N、repo-b prod-YYYY-MM-DD.N（已打／未打）
   - **手動 DDL 貼原文**，運維可直接貼上執行；附上鎖等待（`SET SESSION lock_wait_timeout = 5;`）與重跑判讀（例：報 Duplicate column 就跳過、鎖逾時就重跑）。
   - **要調整環境變數一律寫明確**：哪台機器、哪個檔案或容器、變數名稱＝值，不寫「補上設定」這種模糊說法。彩票 m5-prod 四服務讀伺服器掛載的 `/opt/m5-backend-prod/configs/<svc>/config-prod.yml`，git 版不生效：新增設定鍵一律列進更新前操作。
 - **需要更新的服務**：一行內寫完，用 repo 名稱和 `→` 表示順序，順序不拘的用 `、` 並列。不加括號或任何說明。
-- **Tag**：一定要寫，緊接在需要更新的服務後面。各 repo 的 tag 相同時寫一個就好；不同時逐 repo 列。是別人打的 tag，要註明打 tag 的人；新 tag 涵蓋前一個未部署 tag 時註明（例：含 jack kuo 的 prod-…）。
+- **Tag**：一定要寫，緊接在需要更新的服務後面。格式：P 是 m5-prod 的彩票 repo 為 `m5-prod-YYYY-MM-DD.N`、`m8-prod-YYYY-MM-DD.N`，其他為 `prod-YYYY-MM-DD.N`；兩站都上時一站一份清單，M8 的 MR 狀態照樣取目標 m5-prod 的（另加目標 m8-prod 的），內容差異改取 `origin/m8-prod..origin/<分支>`。各 repo 的 tag 相同時寫一個就好；不同時逐 repo 列。是別人打的 tag，要註明打 tag 的人；新 tag 涵蓋前一個未部署 tag 時註明（例：含 jack kuo 的 prod-…）。
 - **優化／功能調整**：**就算 tag 都已打好也一定要條列**，不能只給 tag。給產品與營運看，分兩段、各自編號，沒有就省略該段。**優化**＝使用者看不到新東西、但更穩更快更安全（修 bug、防重複、權限收緊、效能、自動重連、元件升級）；**功能調整**＝使用者／營運看得到的新功能或行為改變（新設定頁、新欄位、報表口徑改變、操作流程改變）。一點一句，約 20 字內，只寫改了什麼，不寫原因或效果，不寫 commit hash、檔名、API、表名、程式名詞，也不寫 test／docs／bruno／純部署設定這類不影響功能的 commit。
 - **上線後確認**：部署後要人去看的事（例：三方回調 IP 白名單、要通知營運的限額），沒有就省略。
 - code block 之外最多再加幾行：發版前驗證結果（一行）、被刻意擋下的功能、待 Mike 補驗／裁示的事項，然後結尾說明下一步。公司 repo：Draft MR 另列一行「還在測」；只有 Mike 點名這次要上的 Draft MR，才列連結請 Mike 取消 Draft。彩票群的 release 分支、MR、tag 操作見 /feature-flow「上正式站」。其他 repo：說「上線」我就走 /push。

@@ -21,10 +21,9 @@ description: 彩票群的地端 prod 資料副本——查生產環境資料、l
 
 ## 副本血統(判斷時效用)
 
-- 來源:`slave-wx-prod-rds...ap-east-1.rds.amazonaws.com` 的 `m5_prod`,**2026-08-20 11:59** mysqldump(no-locks 模式,跨表可能有秒級錯位;dump 檔 5.9GB)。
-- **這次是全量匯出**:1,242 張表,含分區/備份表與 `crawler_sync_task`、`crawler_sync_member`、`game_recommendations`(帶真資料,不再是空表)——因此刷新程序第 4 步③的 migration 記錄刪除**這輪不需要**,只有 dump 排除那三表時才做。
-- user_rebate 50,655 列、users 2,489 列;migration ledger 隨副本帶入(匯入時 169 筆=prod 真實帳)。
-- 快照時 prod 已知狀態:GA 自助綁定開關=開、zimu808 停用+佔位密鑰、跨合營商髒帳號(裁示:不修資料程式適用)、超額鏈存在。
+- 來源:`slave-wx-prod-rds...ap-east-1.rds.amazonaws.com` 的 `m5_prod`,**2026-12-24 09:51 起、10:38 完成** mysqldump `--single-transaction`(InnoDB 同一時間點一致;dump 檔 17.7GB,匯入 51 分鐘)。
+- 全量匯出:1,668 張表、23.4GB,含分區/備份表;無 view／routine／definer。users 85,463 列、user_rebate 1,710,175 列;migration ledger 隨副本帶入=prod 真實帳。
+- 前一版(2026-08-20)快照時 prod 已知狀態:GA 自助綁定開關=開、zimu808 停用+佔位密鑰、跨合營商髒帳號(裁示:不修資料程式適用)、超額鏈存在——12-24 版未重查。
 - **superAdmin 密碼是 prod 真密碼**(seed migration 只在帳號不存在時建立,不覆蓋)——地端要用 `168wxadmin888` 登入需手動重設:用 repo 的 `utils.BcryptHash("168wxadmin888")` 產 hash 後 `UPDATE admin SET password=... WHERE username='superAdmin';`(2026-08-20 已做)。GA 未綁(ga_secret 空)不擋登入。
 
 ## 環境等價性(與 prod 的已知差異)
@@ -36,10 +35,10 @@ description: 彩票群的地端 prod 資料副本——查生產環境資料、l
 
 ## 重新整備(副本過期要刷新時)
 
-1. Mike 用 DBeaver dump(Local Client=`/opt/homebrew/Cellar/mysql-client/9.7.1`,Execution=Normal no locks)或 `docker run --rm mysql:8.4 mysqldump -h <slave RDS> ...` 出檔到 `~/Documents/kabo/lottery/`。
-2. 停四服務(platform/forever/game-hub-v2/game-core,pid 檔在 `localstack/run/pids/`)。
-3. `DROP DATABASE lottery; CREATE DATABASE lottery DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;` → nohup 脫離式匯入(4.7GB 約 6 分鐘;**不可**用會被 10 分鐘上限砍掉的前景/背景殼)。
-4. **必做善後**:①`SET GLOBAL sql_mode='NO_ENGINE_SUBSTITUTION'`;②**de-fang**:`UPDATE providers SET status=0 WHERE status=1;`(prod 資料帶真第三方商,不關會對外拉單);③**僅當 dump 有排除表時**——匯出排除表的 migration 記錄刪掉讓程式重建(先 grep dump 的 CREATE TABLE 清單確認,全量 dump 跳過此步):`DELETE FROM migration_record WHERE version IN ('20260709_init_crawler_sync','20260709_add_crawler_sync_task_status_index','20260710_add_crawler_sync_task_fresh','20260813_add_crawler_sync_task_site_id','20260717_add_sync_member_fail_reason','20260810_add_m6_bank_sync','20260709_add_game_recommendations','20260720_add_game_recommendation_interval_group_status');`
+1. dump 由 Mike 在終端機跑(守衛擋大腦連 RDS)。帳號 `mike` 只有 `SELECT ON m5_prod.*`、slave `read_only=1`;密碼 Mike 不記得,從 DBeaver `credentials-config.json` 解密(AES-128-CBC、key `babb4a9f774ab853c96c2d653dfe544a`、丟前 16 bytes)寫進 `mktemp` 的 `--defaults-extra-file`,跑完 trap 刪除,密碼不進對話。用 Homebrew `mysql-client/9.7.1` 的 mysqldump:`--ssl-mode=VERIFY_IDENTITY --ssl-ca=~/.config/cmux/certs/rds-global-bundle.pem --single-transaction --quick --no-tablespaces --set-gtid-purged=OFF --skip-masking-policies --hex-blob --default-character-set=utf8mb4 --compression-algorithms=zstd,uncompressed --max-allowed-packet=1G --result-file=~/Documents/kabo/lottery/dump-m5_prod-<時間>.sql m5_prod`(9.x 不加 `--skip-masking-policies` 會因讀不到 `column_masking_policy` 失敗;約 47 分鐘)。檔尾 `-- Dump completed` 才算完整。
+2. 停四服務:`docker stop lottery-platform lottery-forever lottery-game-hub-v2 lottery-game-core`(`fo138-platform` 用 `lottery_fo138`,不必停)。
+3. `DROP DATABASE lottery; CREATE DATABASE lottery DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;` → nohup 脫離式 `docker exec -i lottery_mysql_dev mysql ... lottery < dump`(17.7GB 約 51 分鐘;**不可**用會被 10 分鐘上限砍掉的前景/背景殼)。
+4. **必做善後**:①`SET GLOBAL sql_mode='NO_ENGINE_SUBSTITUTION'`;②**de-fang**:`UPDATE providers SET status=0 WHERE status=1;` 並照 `localstack/up.sh` 的 `DEFANG_PROVIDER_URL` 段把 api_endpoint／additional_data 網址改成 `http://127.0.0.1:1`,查殘留網址 0 筆(prod 資料帶真第三方商,不關會對外拉單)。
 5. `localstack/up.sh` 起棧(它會再跑一次 de-fang,冪等)。
 6. **密鑰清洗（2026-09-09 起，system-ga 案 db-review）**：`TRUNCATE TABLE system_ga;`——prod 的系統級 TOTP secret 是明文，副本帶回地端等於把 prod 的第二因子交給任何拿到副本的人；地端用不到，清掉後走「尚未設定」路徑即可（表不存在時跳過，表由 migration `20260909_add_system_ga` 建）。
 
@@ -50,4 +49,4 @@ description: 彩票群的地端 prod 資料副本——查生產環境資料、l
 - **三方外溢**:`status=0` 擋不住一鍵回收(停用廠商照樣轉出)。刷副本或起棧後、觸發三方轉帳或查餘額前,確認 `providers` 的 api_endpoint 與 additional_data 內 URL 已改成 `http://127.0.0.1:1`,不含真站 host。
 - 效能結論不可從 3312 外推 prod(缺第二批索引),要在 3311 驗;查詢慢先懷疑 prepared statement 計畫翻轉,用 PREPARE/EXECUTE 重現。
 - 3310 與 dc-m5 雙棧同跑會撐爆 Docker 記憶體。
-- dump 檔用完可刪(佔 4.7GB);刷新程序以本 skill 為準。
+- dump 檔用完可刪(12-24 版佔 17.7GB);刷新程序以本 skill 為準。

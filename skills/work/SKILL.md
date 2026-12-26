@@ -46,14 +46,13 @@ description: 工程任務的唯一流程：小改／大改兩級分流、派工�
 
 - **工人回報的可重跑指令，大腦重跑一次，輸出對得上才算完成。** 另核 `git -C <worktree> rev-parse HEAD` 等於回報的 commit，`git -C <worktree> diff --stat <切自 commit>..HEAD` 沒有越出範圍。驗的是 commit 內容，不是工作區現況。
 - 證據依改動面：
-  - **後端**：測試＋build。repo 有 `~/.claude/checks/<key>/verify.json` → `~/.claude/bin/verify-run --repo <worktree> --base <切自 commit> --record`（commit 後工作區乾淨時跑，一律背景執行；同 tree 同設定已 PASS 會秒回 `REUSED`：大腦重跑得 `REUSED` 即算對得上、判讀用印 `RECORDED` 那次的表，要自己的表加 `--fresh`），貼結果表與 `RESULT` 行，`NEW_FAIL`／`MISSING_ENV`／SKIP 非零逐項判讀；沒有 → 照 `~/.claude/PROJECTS.md` 該 repo 的驗證指令。PROJECTS.md 裡「碰到 X 才加跑」的條件指令（如帶 DSN 的整合測試）不在 verify-run 內，命中就另跑。
+  - **後端**：測試＋build。repo 有 `~/.claude/checks/<key>/verify.json` → `~/.claude/bin/verify-run --repo <worktree> --base <切自 commit> --record`（commit 後工作區乾淨時跑，一律背景執行；同 tree 同設定已 PASS 會秒回 `REUSED`：大腦重跑得 `REUSED` 即算對得上、判讀用印 `RECORDED` 那次的表，要自己的表加 `--fresh`），貼結果表與 `RESULT` 行，`NEW_FAIL`／`MISSING_ENV`／SKIP 非零逐項判讀；沒有 → 先建（見下方「驗證指令」）。PROJECTS.md 裡「碰到 X 才加跑」的條件指令（如帶 DSN 的整合測試）不在 verify-run 內，命中就另跑。
   - **定點與背景**（repo 有 `~/.claude/checks/<key>/quick.json`）：開發、修正中先跑 `~/.claude/bin/verify-run --repo <worktree> --base <切自 commit> --config ~/.claude/checks/<key>/quick.json`，只測改到的部分、可帶未 commit 改動；定點已綠過一次後再修，前面加 `QUICK_BASE=<上次定點綠的 commit>` 只測之後的改動；它不是證據；`KNOWN_FAIL uncovered <檔>` 是它沒驗到的檔，自己補一個直接相關的測試或留給完整驗收，不必停。定點綠才 commit、把完整驗收放背景，等待時可接不相依的需求：`~/.claude/bin/verify-queue submit --repo <worktree> --base <切自 commit>`，再背景跑 `~/.claude/bin/verify-queue wait <id>`（timeout 給 2 小時；wait 中斷不影響驗收，同一個 id 再 wait）。它驗的是那顆 commit，原 worktree 可繼續改，同分支送出新內容會取代舊的；exit 0 即 `RESULT PASS` 且已記錄、1 是紅、2 是環境或設定壞（先修環境，不算紅）、3 是被取代（等新的那份）或被取消（要驗就重新 submit）；不要 `cd` 進 `~/.claude/verify-queue/trees/`，清理時會結束那裡的行程。submit 說沒列在 `homes.json` → 照上一條直接跑，同 repo 同時只跑一個、跑的期間不動該 worktree；說主場是別台 → 到主場驗。完整驗收紅了自行讀 log 回原 worktree 修 → 定點綠 → 新 commit → 重跑；同一需求的完整驗收連 3 次紅 → 停下回報 Mike（定點紅不計次）。`RESULT PASS` 前不說完成、不派 reviewer、不合併、不推（例外：彩票後端定點綠就能派 reviewer、推功能分支，合併與說完成仍要 `RESULT PASS`，見 /feature-flow「上測試站」）。
-  - **前端**：typecheck＋lint＋build＋**/auto-e2e 全過**（/local-stack 起棧；API 指向地端的判準見 /vue-dev），過了直接進審查，Mike 在測試站驗收。下列情況 e2e 過了仍先請 **Mike 地端手測**：新頁面、版面或操作流程大改；有 e2e 測不到的驗收點（觀感、真機、要真實三方）；沒有測試站的 repo。通知時附測試入口、重點路徑清單與 e2e 沒測到的項目，畫面問題請他給截圖檔案路徑。
+  - **前端**：`verify-run --record`（typecheck＋lint＋build 都在 verify.json）＋**/auto-e2e 全過並以 `e2e-run` 留紀錄**（/local-stack 起棧；API 指向地端的判準見 /vue-dev；改到畫面而沒有紀錄，合併閘門會擋），過了直接進審查，Mike 在測試站驗收。下列情況 e2e 過了仍先請 **Mike 地端手測**：新頁面、版面或操作流程大改；有 e2e 測不到的驗收點（觀感、真機、要真實三方）；沒有測試站的 repo。通知時附測試入口、重點路徑清單與 e2e 沒測到的項目，畫面問題請他給截圖檔案路徑。
   - **前後端**：兩者都要。
-- 環境起不來 → 降一階（地端全棧 → 只起後端 → 靜讀＋跨端對照），並在 `wip.md` 記驗證債：為何降、替代證據、未驗項目。
+- 環境起不來 → 降一階（地端全棧 → 只起後端 → 靜讀＋跨端對照），`e2e-run --waive '<原因>'` 留紀錄，並在 `wip.md` 記驗證債：為何降、替代證據、未驗項目；回報列出每筆 waive。
 - **不拿正式線 API 開測**：多個專案 `.env` 預設指正式線，dev server 一律明確覆蓋成地端。
-- **Go**（沒有 verify.json 時；有則以 verify-run 為準，直接 `go test` 會讓 DSN 測試靜默 SKIP）：`go build ./...`、`go test ./...`（回報附 SKIP 數，非 0 先查缺的環境變數）、`go vet ./...`；repo 有 `.golangci.*` 加 `golangci-lint run`。修 bug 一律留回歸測試。
-- **Vue**：照 /vue-dev（不寫測試檔，typecheck＋lint＋瀏覽器實測）。
+- **驗證指令只寫在 `verify.json`**，其他文件不抄。repo 還沒有 → 先建：Go 為 `go build ./...`、`go test -v ./...`（SKIP 逐條查缺的環境變數）、`go vet ./...`，有 `.golangci.*` 加 `golangci-lint run`；Vue 為 typecheck、lint、build，加 `e2e_paths`。修 bug 一律留回歸測試（Vue 不寫測試檔，見 /vue-dev）。
 - **CI 與部署檔**（`.gitlab-ci*`、Dockerfile、compose、`deploy/**`、部署腳本）：動手前載入 /gitlab-ci，證據含它的 `ci_check.py check` 結果。
 - 驗收指令與 merge 分開下：測試印 FAILED 但 exit 0 時 `&&` 擋不住。
 

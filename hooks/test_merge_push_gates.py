@@ -22,6 +22,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GUARD = os.path.join(ROOT, "hooks", "bash_guard.py")
 FILE_GUARD = os.path.join(ROOT, "hooks", "file_guard.py")
 VERIFY_RUN = os.path.join(ROOT, "bin", "verify-run")
+E2E_RUN = os.path.join(ROOT, "bin", "e2e-run")
 PUSH_PLAN = os.path.join(ROOT, "bin", "push-plan")
 PUSH = "git pu" + "sh"
 REAL_GIT = shutil.which("git")
@@ -676,6 +677,20 @@ class MergeGate(FeatureBranchCase):
         self.assertEqual(self.hook(f"cd {self.repo} && git merge --ff-only feature/x", cwd=self.tmp),
                          ("allow", ""))
         self.assertEqual(self.hook(f"git -C {self.repo} merge --no-edit feature/x", cwd=self.tmp), ("allow", ""))
+
+    def test_ui_change_without_e2e_record_is_denied(self):
+        self.write_config('{"e2e_paths":["^src/"],"commands":[{"name":"ok","cmd":"true"}]}')
+        self.record(self.wt)
+        self.assertEqual(self.hook("git merge feature/x"), ("allow", ""))
+        os.makedirs(os.path.join(self.wt, "src"))
+        self.commit(self.wt, "src/a.vue", "ui")
+        self.record(self.wt)
+        decision, reason = self.hook("git merge feature/x")
+        self.assertEqual(decision, "deny")
+        self.assertIn("e2e-run", reason)
+        self.assertNotIn("核准碼", reason)
+        self.assertEqual(self.cli(E2E_RUN, "--repo", self.wt, "--waive", "no ui stack").returncode, 0)
+        self.assertEqual(self.hook("git merge feature/x"), ("allow", ""))
 
     def test_no_ff_asks(self):
         self.record(self.wt)

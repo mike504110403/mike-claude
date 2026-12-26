@@ -191,8 +191,8 @@ MIN_SLICE 秒就無法判定。進 reason 的子行程輸出一律跳脫控制�
 
 合併閘門（任何 repo，含 ~/.claude 主 checkout，後者另受 3a 約束）：只認 `[cd <path> &&] git [-C <path>] merge [--ff-only|--no-ff|--no-edit|-m <msg>]...
 <branch>`（不帶 `-c` 等覆寫）。形狀對但 repo 無法判定或不是目錄、operand 不是恰好一個或是 `-` → ask。<branch> 去掉
-refs/heads/、heads/ 前綴後須是本地分支，否則放行。`verify-run --check-record --repo <repo> --ref refs/heads/<branch>`：
-exit 3（無設定）放行；目前分支不在它印的 PROTECTED 清單放行；1 deny；其他非 0 → ask；0 但 operand 解析到的 commit 不是
+refs/heads/、heads/ 前綴後須是本地分支，否則放行。`verify-run --check-record --repo <repo> --ref refs/heads/<branch> --into HEAD`：
+exit 3（無設定）放行；目前分支不在它印的 PROTECTED 清單放行；1（缺驗收紀錄）、4（改到畫面而缺 e2e 紀錄）deny；其他非 0 → ask；0 但 operand 解析到的 commit 不是
 refs/heads/<branch> → ask；0 且會產生 merge commit（帶 --no-ff，或沒帶 --ff-only 且 HEAD 不是
 <branch> 的祖先）→ 目前分支是 origin 的測試站（is_test_site）就放行，合併結果由推送時的測試站閘門把關；不是或判不出 → ask；其餘放行。
 已知漏抓：非單純形式的 merge、--squash、remote-tracking ref 或 hash 當 <branch>、超長指令、git pull、rebase、reset、
@@ -531,6 +531,17 @@ WORKTREE_ADD_VALUE_OPTIONS = frozenset({"-b", "-B", "--reason"})
 WRITE_IN_CODE = re.compile(r"open\s*\(|\.write|writeFile|appendFile|shutil\.|"
                            r"os\.(?:rename|replace|remove|unlink|chmod|symlink|link|truncate)\b|"
                            r"\.(?:unlink|rename|replace|chmod|touch|symlink_to)\s*\(")
+PYTHON_READ = re.compile(r"""(?<![\w.])open\(\s*(?:'[^'\\\n]*'|"[^"\\\n]*"|\w+)"""
+                         r"""(?:\s*,\s*(?:mode\s*=\s*)?(?:'r[bt]?'|"r[bt]?"))?"""
+                         r"""(?:\s*,\s*encoding\s*=\s*(?:'[\w-]+'|"[\w-]+"))?\s*(?=\))""")
+PYTHON_IMPORT = re.compile(r"\bfrom\s+([\w.]+)\s+import\b|\bimport\s+([^\n;]+)")
+PYTHON_READING_MODULES = frozenset({"json", "sys", "re", "os", "os.path", "collections", "itertools", "functools", "glob", "pathlib",
+                                    "datetime", "time", "hashlib", "math", "csv", "ast", "textwrap", "pprint", "difflib",
+                                    "statistics", "string", "typing"})
+PYTHON_MAY_WRITE = re.compile(
+    r"\b(?:subprocess|system|popen|exec\w*|eval|spawn\w*|getattr|globals|locals|vars|__\w+__|pty|ctypes)\b|\bfrom\s+os\s+import\b|"
+    r"\bos\.(?!(?:path|environ|getcwd|getenv|listdir|walk|scandir|stat|sep|fspath)\b)|\bopen\b(?!\s*\()|"
+    r"\.(?:unlink|rename|touch|chmod|symlink_to|mkdir|rmdir|hardlink_to|link_to|lchmod|write_text|write_bytes)\b")
 NAMES_RE = "|".join(re.escape(name) for name in PROTECTED_NAMES)
 PROTECTED_TEXT = re.compile(rf"\.claude/+(?:{NAMES_RE})(?![\w.-])", re.IGNORECASE)
 CLAUDE_ROOT_TEXT = re.compile(r"\.claude/*\.?(?=$|[\s\"';&|)`\\])")
@@ -591,6 +602,8 @@ CONTAINER_VIEWS = frozenset({"logs", "ps", "inspect", "images", "stats", "top", 
                              "history"})
 COMPOSE_VIEWS = frozenset({"logs", "ps", "config", "images", "top", "port", "version", "ls"})
 KUBECTL_VIEWS = frozenset({"logs", "get", "describe", "top", "explain", "version", "api-resources", "cluster-info"})
+E2E_MISSING_EXIT = 4
+SHELL_OPERATOR = re.compile(r"&&|\|\||[<>]\(|&>{1,2}[|&]?|<>|<{1,3}&?|>{1,2}[&|]{0,2}|[();|&\n]")
 PIPE_OPERATOR = re.compile(r"(?<!\|)\|(?!\|)")
 READONLY_SQL_START = re.compile(r"(?:SELECT|SHOW|DESCRIBE|DESC|EXPLAIN|WITH)\b", re.IGNORECASE)
 CTE_MODIFIES = re.compile(r"\b(?:INSERT|UPDATE|DELETE|MERGE|REPLACE|ALTER|CREATE|DROP|TRUNCATE|RENAME|GRANT|REVOKE|"
@@ -674,13 +687,16 @@ class Forwarder(NamedTuple):
     runs_here: bool = True
     subcommands: frozenset = frozenset()
     split_options: frozenset = frozenset()
+    abbreviates: bool = False
+    dash_is_option: bool = False
 
 
 FORWARDERS = {
     "sudo": Forwarder(frozenset({"-u", "-g", "-h", "-p", "-C", "-D", "--chdir", "-r", "-t", "-U", "-T"}),
                       chdir_options=frozenset({"-D", "--chdir"})),
     "env": Forwarder(frozenset({"-u", "--unset", "-C", "--chdir", "-P", "-S", "--split-string"}),
-                     chdir_options=frozenset({"-C", "--chdir"}), split_options=frozenset({"-S", "--split-string"})),
+                     chdir_options=frozenset({"-C", "--chdir"}), split_options=frozenset({"-S", "--split-string"}),
+                     abbreviates=True, dash_is_option=True),
     "nice": Forwarder(frozenset({"-n", "--adjustment"})),
     "timeout": Forwarder(frozenset({"-s", "--signal", "-k", "--kill-after"}), positionals=1),
     "xargs": Forwarder(frozenset({"-I", "-J", "-n", "-L", "-P", "-s", "-d", "-E", "-a"}), runs_here=False),
@@ -727,6 +743,8 @@ FORWARDERS = {
     "builtin": Forwarder(),
     "noglob": Forwarder(),
     "nocorrect": Forwarder(),
+    "coproc": Forwarder(),
+    "repeat": Forwarder(positionals=1),
     "-": Forwarder(),
     "xcrun": Forwarder(frozenset({"-sdk", "--sdk", "-toolchain", "--toolchain"})),
     "arch": Forwarder(frozenset({"-arch", "-e", "-d"})),
@@ -997,8 +1015,8 @@ def probe_merge_record(request, budget):
     repo, branch = request.repo, request.branch
     if not ref_exists(repo, f"refs/heads/{branch}", budget):
         return MergeVerdict(Evidence.SKIPPED, f"{one_line(branch)} 不是本地分支")
-    p = run_cli([sys.executable, "-I", VERIFY_RUN, "--check-record", "--repo", repo, "--ref", f"refs/heads/{branch}"],
-                budget)
+    p = run_cli([sys.executable, "-I", VERIFY_RUN, "--check-record", "--repo", repo, "--ref", f"refs/heads/{branch}",
+                 "--into", "HEAD"], budget)
     if p.returncode == 3:
         return MergeVerdict(Evidence.SKIPPED, "repo 沒有 verify-run 設定")
     protected = protected_branches(p.stdout)
@@ -1010,6 +1028,10 @@ def probe_merge_record(request, budget):
     if p.returncode == 1:
         return MergeVerdict(Evidence.MISSING, f"合併閘門：{shown} 沒有 verify-run 通過紀錄（tree 須與 {shown} 相符）。"
                                               f"合併前先在 {shown} 的 worktree 跑 `verify-run --repo <wt> --record`")
+    if p.returncode == E2E_MISSING_EXIT:
+        return MergeVerdict(Evidence.MISSING, f"合併閘門：{shown} 改到畫面但沒有 e2e 紀錄（tree 須與 {shown} 相符）。合併前先在 {shown} 的 "
+                                              "worktree 跑 `e2e-run --repo <wt> --spec <目錄> --base-url <地端>`；"
+                                              "環境起不來才用 `e2e-run --repo <wt> --waive '<原因>'` 並在回報列出")
     if p.returncode != 0:
         return MergeVerdict(Evidence.UNDECIDED, cli_output(p))
     if resolve_commit(repo, request.operand, budget) != resolve_commit(repo, f"refs/heads/{branch}", budget):
@@ -1916,18 +1938,27 @@ class Options(NamedTuple):
     rest: list
 
 
-def split_options(words, value_options):
+def option_of(word, spec):
+    """(選項名, 有沒有黏著值, 值)。短選項照 getopt 逐字看：第一個要值的字母之後都是它的值。"""
+    if word.startswith("--"):
+        name, has_value, value = word.partition("=")
+        full = [option for option in spec.value_options if option.startswith(name)] if spec.abbreviates else []
+        return full[0] if name not in spec.value_options and len(full) == 1 else name, bool(has_value), value
+    if word in spec.value_options:
+        return word, False, ""
+    taking = next((i for i, letter in enumerate(word[1:], 1) if "-" + letter in spec.value_options), None)
+    if taking is None:
+        return word, False, ""
+    return "-" + word[taking], len(word) > taking + 1, word[taking + 1:]
+
+
+def split_options(words, spec):
     found, i = [], 0
-    while i < len(words) and words[i].startswith("-") and words[i] != "-":
-        word = words[i]
-        if word == "--":
+    while i < len(words) and words[i].startswith("-") and (words[i] != "-" or spec.dash_is_option):
+        if words[i] == "--":
             return Options(found, words[i + 1:])
-        name, has_value, value = word.partition("=") if word.startswith("--") else (word, "", "")
-        if not word.startswith("--") and word[:2] in value_options and len(word) > 2:
-            name, has_value, value = word[:2], "=", word[2:]
-        elif not word.startswith("--") and len(word) > 2 and "-" + word[-1] in value_options:
-            name = "-" + word[-1]
-        if not has_value and name in value_options:
+        name, has_value, value = option_of(words[i], spec)
+        if not has_value and name in spec.value_options:
             value, i = (words[i + 1] if i + 1 < len(words) else ""), i + 1
         found.append((name, value))
         i += 1
@@ -1962,12 +1993,12 @@ def unwrap(words, cwd):
         spec = FORWARDERS.get(command_name(words[0]))
         if spec is None:
             break
-        options = split_options(words[1:], spec.value_options)
+        options = split_options(words[1:], spec)
         found, rest = options.found, options.rest
         if spec.subcommands:
             if rest[:1] not in [[name] for name in spec.subcommands]:
                 break
-            after = split_options(rest[1:], spec.value_options)
+            after = split_options(rest[1:], spec)
             found, rest = found + after.found, after.rest
         split = []
         for name, value in found:
@@ -1980,7 +2011,8 @@ def unwrap(words, cwd):
                 split += tokens if tokens is not None else []
                 forwarded = forwarded if tokens is not None else value
         words = rest[spec.positionals:]
-        words = split + (words[1:] if words[:1] == ["--"] else words)
+        words = words[1:] if words[:1] == ["--"] else words
+        words = [forwarder] + split + words if split else words
         runs_here = runs_here and spec.runs_here and forwarder in FORWARDERS
         wrapped = True
         if spec.command_flag and words[:1] == [spec.command_flag]:
@@ -2054,6 +2086,19 @@ def is_separator(token):
     return bool(token) and set(token) <= set("();|&\n")
 
 
+def split_operators(token):
+    """shlex 把相鄰的運算子併成一個 token（`;>`、`&&<`、換行接 `>&`）；拆回分隔字與重導，連續的分隔字仍併在一起。"""
+    if not set(token) & set("<>") or not set(token) <= set("();<>|&\n"):
+        return [token]
+    parts = []
+    for operator in SHELL_OPERATOR.findall(token):
+        if parts and is_separator(parts[-1]) and is_separator(operator):
+            parts[-1] += operator
+        else:
+            parts.append(operator)
+    return parts
+
+
 def is_statement_separator(token):
     return token == "||" or (bool(token) and set(token) <= set(";&\n"))
 
@@ -2070,7 +2115,7 @@ def split_segments(cmd, cwd, separator=is_separator, cdpath=False):
         return None
     here = resolve_word(cwd, None) if cwd else None
     segments, separators, current = [], [], []
-    for token in tokens + [";"]:
+    for token in [part for token in tokens for part in split_operators(token)] + [";"]:
         if not separator(token):
             current.append(token)
             continue
@@ -2285,6 +2330,8 @@ def nested_scripts(segment):
     scripts = [Script(segment.forwarded, segment.cwd, False)] if segment.forwarded else []
     if head == "eval":
         scripts.append(Script(" ".join(args), segment.cwd, segment.runs_here))
+    if head == "trap":
+        scripts += [Script(text, segment.cwd, segment.runs_here) for text in [arg for arg in args if arg != "--"][:1]]
     if head in SHELLS:
         scripts += [Script(args[i + 1], segment.cwd, segment.runs_here)
                     for i, arg in enumerate(args[:-1]) if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", arg)]
@@ -3579,8 +3626,16 @@ def awk_program(segment):
     return found[0] if found else None
 
 
-def writes_in_code(code, cwd, refers):
-    return refers(code, cwd) and bool(WRITE_IN_CODE.search(code))
+def python_only_reads(code):
+    """只 import 讀取類模組、沒有其他寫檔或間接執行的途徑，才能把唯讀的 `open(…)` 當讀檔。"""
+    modules = [name.strip() for source, names in PYTHON_IMPORT.findall(code) for name in (source or names).split(",")]
+    return PYTHON_READING_MODULES.issuperset(modules) and not PYTHON_MAY_WRITE.search(code)
+
+
+def writes_in_code(name, code, cwd, refers):
+    """python 的 `open(路徑)`、`open(路徑, "r")` 只讀檔，不算寫入字樣；模式不是字面唯讀、或碼裡另有寫檔途徑的照判。"""
+    text = PYTHON_READ.sub("read(", code) if name == "python" and python_only_reads(code) else code
+    return refers(code, cwd) and bool(WRITE_IN_CODE.search(text))
 
 
 def writes_in_awk(program, cwd, refers):
@@ -3611,11 +3666,13 @@ def write_hit(parsed, rule):
         if kind:
             return Hit(kind, segment)
         cwds = segment.cwds or (segment.cwd,)
-        if any(writes_in_code(code, cwd, rule.refers) for code in inline_code(segment) for cwd in cwds) or \
+        language = interpreter_name(head_of(segment))
+        if any(writes_in_code(language, code, cwd, rule.refers) for code in inline_code(segment) for cwd in cwds) or \
                 any(writes_in_awk(awk_program(segment), cwd, rule.refers) for cwd in cwds):
             return Hit(rule.headline, segment)
-    fed_code = [doc.body for doc in parsed.heredocs.fed if interpreter_name(doc.receiver)]
-    return Hit(rule.headline, None) if any(writes_in_code(code, parsed.cwd, rule.refers) for code in fed_code) else None
+    fed_code = [(interpreter_name(doc.receiver), doc.body) for doc in parsed.heredocs.fed if interpreter_name(doc.receiver)]
+    return Hit(rule.headline, None) if any(writes_in_code(name, code, parsed.cwd, rule.refers)
+                                           for name, code in fed_code) else None
 
 
 def segment_text(segment):

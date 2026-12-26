@@ -746,6 +746,30 @@ CASES = [
     (f"python3 {H}/state/test_bash_guard.py --write-report", "allow"),
     ("perl -e 'open(F, \">\", \"$ENV{HOME}/.claude/bin/install-guards\")'", "deny"),
     ("ruby -e 'File.open(Dir.home + \"/.claude/settings.json\", \"w\")'", "deny"),
+    *[(f"python3 -c \"{code}\"", "allow") for code in (
+        f"print(open('{H}/settings.json').read())", f"p='{H}/settings.json'; print(open(p).read())",
+        f"open('{H}/settings.json', 'r', encoding='utf-8')", f"open('{H}/settings.json', mode='rb').read()")],
+    *[(f"python3 -c \"{code}\"", "deny") for code in (
+        f"open('{H}/settings.json','w')", f"open('{H}/settings.json','r+')", f"open('{H}/settings.json', m)",
+        f"open('{H}/settings.json', mode='a')", f"import os; os.open('{H}/settings.json', 1)",
+        f"open('{H}/settings.json').read(); open('{H}/settings.json','w')", f"open(p('{H}/settings.json'))",
+        f"import io; io.open('{H}/settings.json','w')", f"import subprocess; open('{H}/settings.json'); subprocess.run(x)",
+        f"open=f; open('{H}/settings.json')", *(f"{setup}; open('{H}/settings.json'); {write}" for setup, write in (
+            ("from shutil import copy2", f"copy2('/tmp/a','{H}/settings.json')"), ("import shutil as s", "s.copy(a, b)"),
+            ("from os import replace", "replace(a, b)"), ("import os", "os.renames(a, b)"), ("import os", "os.makedirs(d)"),
+            ("import os as o", "o.renames(a, b)"), ("import logging", "logging.basicConfig(filename=p)"),
+            ("import json, fileinput", "fileinput.input(p, inplace=True)"), ("from io import FileIO", "FileIO(p,'w')"),
+            ("import urllib.request", "urllib.request.urlretrieve(u, p)"), ("import zipfile", "zipfile.ZipFile(a).extractall(d)"),
+            ("from functools import partial", "partial(open, mode='w')(p)"), ("o=open", "o(p,'w')"),
+            ("import pathlib", "pathlib.Path(p).mkdir()"),
+            ("from pathlib import Path", "list(map(Path.unlink, Path(d).glob('*')))"))))],
+    (f"python3 -c \"import os,json,sys\nfor f in os.listdir('{H}/projects/x'): print(json.load(open(f)), os.stat(f), os.environ.get('X'))\"",
+     "allow"),
+    (f"python3 - <<'EOF'\nfrom collections import Counter\nimport glob, json, re\nfor p in glob.glob('{H}/projects/*/*.jsonl'):\n"
+     "    print(Counter(json.loads(l)['type'] for l in open(p, encoding='utf-8')))\nEOF", "allow"),
+    (f"python3 - <<'EOF'\nprint(open('{H}/settings.json').read())\nEOF", "allow"),
+    (f"python3 - <<'EOF'\nopen('{H}/settings.json', 'w')\nEOF", "deny"),
+    (f"ruby -e 'open(\"{H}/settings.json\")'", "deny"),
     # migration：go 工具鏈碰 migrate 路徑放行
     ("go test ./internal/migrate/...", "allow"),
     ("go build ./cmd/migration", "allow"),
@@ -910,6 +934,18 @@ CASES = [
     ("GLAB mr merge 1", "deny"),
     ("sh -c 'glab mr merge 1'", "deny"),
     ("echo $(glab mr merge 1)", "deny"),
+    *[(cmd, "deny") for cmd in (
+        "true;>/dev/stderr glab mr merge 1", "true |>/dev/stderr glab mr merge 1", "true &&>/dev/stderr glab mr merge 1",
+        "true ||>/dev/stderr glab mr merge 1", "true\n>&2 glab mr merge 1", "cd /tmp &&</dev/null glab api -X POST x",
+        "(true)>/dev/null;>&2 glab mr merge 1", "trap 'glab mr merge 1' EXIT", "trap -- 'glab mr merge 1' EXIT",
+        "env - -S 'glab mr merge 1'", "env - glab mr merge 1", "env --split='glab mr merge 1'",
+        "env -S '-i glab mr merge 1'", "env -S '-S \"glab mr merge 1\"'", "env -S 'A=1 glab mr merge 1'", "env -S glab mr merge 1",
+        "env -iS 'glab mr merge 1'", "env -iS'glab mr merge 1'", "repeat 1 glab mr merge 1", "coproc glab mr merge 1")],
+    *[(cmd, "allow") for cmd in (
+        "true;>/dev/stderr glab mr list", "ls &>/tmp/x", "ls &>>/tmp/x", "ls >&/tmp/x", "ls >>&/tmp/x", "ls >|/tmp/x",
+        "ls 2>&1|cat", "diff <(ls) <(ls)", "trap - EXIT", "trap 'rm -f /tmp/x.lock' EXIT", "env - ls", "repeat 2 ls")],
+    (f"ls >>&{H}/settings.json", "deny"),
+    (f"true;>{H}/settings.json", "deny"),
     ("glab mr list | grep x", "allow"),
     *[(f"glab {sub}", "allow") for sub in (
         "auth status", "mr view 1", "mr list", "mr diff 1", "ci status", "ci view", "ci list", "repo view",

@@ -17,6 +17,8 @@ description: 瀏覽器自動化實測：產 Playwright 腳本 headless 實跑。
   cd ~/.claude/e2e && BASE_URL=<地端前端位址> ./node_modules/.bin/playwright test <repo>-<需求slug>
   ```
 
+  上面是開發中試跑；**驗收證據一律用** `~/.claude/bin/e2e-run --repo <worktree> --spec <repo>-<需求slug> --base-url <地端前端位址>`，commit 後工作區乾淨時跑，印 `RECORDED` 才算（有 skip、flaky 不算；規則見檔頭）。
+
   trace 已在 config 全域開啟（`trace: 'on'`）；證據在 `test-results/`。
 
 ## 步驟

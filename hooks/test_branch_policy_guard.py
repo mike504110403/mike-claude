@@ -388,6 +388,7 @@ def policy_cases():
          "online", "m5-prod", {"online", "dev"}),
         (["kabo/lottory/drawing-center/api", "kabo/lottory/drawing-center/backend",
           "kabo/lottory/backend/m6-member-scraper"], "online", "main", {"online", "dev"}),
+        (["kabo/lottory/backend/auto-bet"], "online", "m5-prod", {"online", "dev", "main"}),
         (["gold-price/gold-price", "gold-price/frontend/gold_frontend", "gold-price/frontend/gold_backend",
           "gold-price/academy/academy-api", "gold-price/academy/academy-frontend", "gold-price/activity/activity-api",
           "gold-price/activity/activity-backend", "gold-price/activity/activity-frontend"], "dev", "prod", {"dev"}),
@@ -397,8 +398,8 @@ def policy_cases():
         (["kabo/lottory/line-entry", "secretcard/backend/secret-card-system"], "dev", "main", {"dev"}),
     ]
     expected = {f"{HOST}/{path}": (test, prod, forbidden) for paths, test, prod, forbidden in groups for path in paths}
-    check(len(expected) == 24, "policy table lists 24 repos")
-    check(set(repos) == set(expected), "policy keys equal the 24 repos")
+    check(len(expected) == 25, "policy table lists 25 repos")
+    check(set(repos) == set(expected), "policy keys equal the 25 repos")
     for key, entry in repos.items():
         path = key.partition("/")[2]
         check(key == f"{HOST}/{module.network_path(f'git@{HOST}:{path}.git')}", f"policy key normalized: {key}")

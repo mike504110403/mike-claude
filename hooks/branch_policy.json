@@ -8,6 +8,7 @@
   "git.dnspod8.com/kabo/lottory/drawing-center/api": {"test": "online", "prod": "main", "forbidden_bases": ["online", "dev"]},
   "git.dnspod8.com/kabo/lottory/drawing-center/backend": {"test": "online", "prod": "main", "forbidden_bases": ["online", "dev"]},
   "git.dnspod8.com/kabo/lottory/backend/m6-member-scraper": {"test": "online", "prod": "main", "forbidden_bases": ["online", "dev"]},
+  "git.dnspod8.com/kabo/lottory/backend/auto-bet": {"test": "online", "prod": "m5-prod", "forbidden_bases": ["online", "dev", "main"]},
   "git.dnspod8.com/gold-price/gold-price": {"test": "dev", "prod": "prod", "forbidden_bases": ["dev"]},
   "git.dnspod8.com/gold-price/frontend/gold_frontend": {"test": "dev", "prod": "prod", "forbidden_bases": ["dev"]},
   "git.dnspod8.com/gold-price/frontend/gold_backend": {"test": "dev", "prod": "prod", "forbidden_bases": ["dev"]},

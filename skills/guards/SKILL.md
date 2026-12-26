@@ -47,7 +47,7 @@ managed 守衛連同 `hooks/approval.py`、`hooks/push_command.py`、`hooks/prod
 
 ## 證據閘門
 
-- **合併前 verify-run**：任何 repo 合到受保護分支而 `verify-run` 紀錄缺 → deny、不可核准，先在 feature worktree 補 `verify-run --record`；只認 `[cd X &&] git [-C X] merge [--ff-only|--no-ff|--no-edit|-m <msg>]... <branch>`。會產生 merge commit 的：在公司 repo 測試站（`hooks/branch_policy.json` 的 `test`）放行，由下一條把關；其他受保護分支 ask。
+- **合併前 verify-run**：任何 repo 合到受保護分支而 `verify-run` 紀錄缺 → deny、不可核准，先在 feature worktree 補 `verify-run --record`；verify.json 有 `e2e_paths` 且分支改到，缺 `e2e-run` 紀錄同樣 deny；只認 `[cd X &&] git [-C X] merge [--ff-only|--no-ff|--no-edit|-m <msg>]... <branch>`。會產生 merge commit 的：在公司 repo 測試站（`hooks/branch_policy.json` 的 `test`）放行，由下一條把關；其他受保護分支 ask。
 - **push 前 gate-evidence**：非正式路徑（恰為 `[cd <tok> && ]git -C <絕對路徑> push <remote> <src>:<dst>`、dst 不命中 `hooks/prod_targets.json`）跑 `gate-evidence check`，dst 是公司 repo 測試站時另要求 src 有 `verify-run` 通過紀錄（沒有 verify.json 的 repo 不檢查）；都齊放行、缺或判不出 deny 不可核准；其他形狀走正式路徑（目的端是測試站時同樣要紀錄，缺了不可核准），reason 附證據判定，照 /push 處理。只是字面提到 push 不擋。
 
 ## 問卷核准

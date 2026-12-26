@@ -4,7 +4,7 @@
 Usage:
   verify-run --repo <path> [--key <name>] [--config <file>] [--only <name>[,<name>]]
              [--base <ref>] [--baseline-ref <ref>] [--out <dir>] [--jobs <n>] [--record [--fresh]]
-  verify-run --check-record --repo <path> --ref <branch|hash> [--key <name>] [--config <file>]
+  verify-run --check-record --repo <path> --ref <branch|hash> [--into <ref>] [--key <name>] [--config <file>]
 
 Config file (JSON), default ${VERIFY_RUN_CHECKS:-$HOME/.claude/checks}/<key>/verify.json.
 <key> defaults to the main checkout's basename without a leading "." (worktrees resolve to
@@ -143,7 +143,16 @@ record), then look for a ledger line whose tree equals <ref>^{tree} and whose co
 config_sha256 equal the config resolved now (path and current content), so a record made with
 another VERIFY_RUN_CHECKS or before the config changed does not count.
 Exit codes: 0 found; 1 not found (or no ledger); 2 error (bad ref, bad config, bad ledger line,
-usage); 3 the repo has no verify config (nothing to enforce, nothing printed).
+usage); 3 the repo has no verify config (nothing to enforce, nothing printed); 4 the verify record is
+there but the e2e record is missing.
+--into <ref> (only with --check-record) also enforces the config's optional "e2e_paths", a list of
+regexes matched with re.search against the repo-relative paths touched by the non-merge commits in
+<into>..<ref> (renames count as both paths). Merge commits are left out so that work already released
+by others is not charged to <ref>; a path edited only inside a merge commit is therefore not seen, and one
+changed and then reverted still counts.
+When any path matches, a line of
+<evidence>/<key>/e2e.jsonl (written by bin/e2e-run) whose tree equals <ref>^{tree} is required;
+without one it prints E2E_MISSING <first matching path> and exits 4.
 """
 import argparse
 import hashlib
@@ -310,9 +319,9 @@ def config_path(args: argparse.Namespace, key: str) -> Path:
     return Path(root) / key / "verify.json"
 
 
-def ledger_path(key: str) -> Path:
+def ledger_path(key: str, name: str = "verify-run.jsonl") -> Path:
     root = os.environ.get("VERIFY_RUN_EVIDENCE") or os.path.join(os.path.expanduser("~"), ".claude", "evidence")
-    return Path(root) / key / "verify-run.jsonl"
+    return Path(root) / key / name
 
 
 @dataclass(frozen=True)
@@ -371,8 +380,8 @@ def verifier_digest() -> str:
     return hashlib.sha256(Path(__file__).resolve().read_bytes()).hexdigest()
 
 
-def ledger_rows(key: str) -> list:
-    path = ledger_path(key)
+def ledger_rows(key: str, name: str = "verify-run.jsonl") -> list:
+    path = ledger_path(key, name)
     if not path.is_file():
         return []
     rows = []
@@ -503,6 +512,7 @@ def parse_command(raw: object) -> Command:
 class Config:
     commands: List[Command]
     protected_branches: List[str]
+    e2e_paths: List[re.Pattern]
 
 
 def parse_protected_branches(data: dict, path: Path) -> List[str]:
@@ -510,6 +520,13 @@ def parse_protected_branches(data: dict, path: Path) -> List[str]:
     if not isinstance(branches, list) or not all(isinstance(b, str) and b for b in branches):
         raise UsageError("%s: protected_branches must be a list of non-empty strings" % path)
     return branches
+
+
+def parse_e2e_paths(data: dict, path: Path) -> List[re.Pattern]:
+    raw = data.get("e2e_paths", [])
+    if not isinstance(raw, list):
+        raise UsageError("%s: e2e_paths must be a list of regexes" % path)
+    return [compile_regex(source, "%s: e2e_paths" % path) for source in raw]
 
 
 def load_config(path: Path) -> Config:
@@ -527,7 +544,7 @@ def load_config(path: Path) -> Config:
     names = [c.name.casefold() for c in commands]
     if len(set(names)) != len(names):
         raise UsageError("duplicate command names in %s (names differing only in case share a log file)" % path)
-    return Config(commands, parse_protected_branches(data, path))
+    return Config(commands, parse_protected_branches(data, path), parse_e2e_paths(data, path))
 
 
 def select(commands: List[Command], only: Optional[str]) -> List[Command]:
@@ -949,6 +966,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--fresh", action="store_true")
     parser.add_argument("--check-record", action="store_true")
     parser.add_argument("--ref")
+    parser.add_argument("--into")
     return parser
 
 
@@ -957,6 +975,8 @@ def validate_mode(args: argparse.Namespace) -> None:
         raise UsageError("--check-record needs --ref and cannot be combined with --record")
     if args.ref is not None and args.ref.startswith("-"):
         raise UsageError("--ref must not start with '-': %r" % args.ref)
+    if args.into is not None and (not args.check_record or not args.into or args.into.startswith("-")):
+        raise UsageError("--into needs --check-record and a ref: %r" % args.into)
     if not args.check_record and args.ref is not None:
         raise UsageError("--ref is only valid with --check-record")
     if args.baseline_ref is not None:
@@ -1025,15 +1045,30 @@ def run(args: argparse.Namespace) -> int:
     return 0 if passed else 1
 
 
+def path_needing_e2e(repo: Path, into: str, ref: str, patterns: List[re.Pattern]) -> Optional[str]:
+    if not patterns:
+        return None
+    touched = git_output(repo, "log", "--no-merges", "--format=", "--name-only", "--no-renames", "--no-ext-diff", "--no-relative",
+                         "-z", "%s..%s" % (into, ref), "--").split("\0")
+    return next((path for path in touched if path and any(p.search(path) for p in patterns)), None)
+
+
 def check_record(args: argparse.Namespace) -> int:
     repo = Path(args.repo).resolve()
     key = args.key or default_key(repo)
     config = config_path(args, key)
     if not config.is_file():
         return 3
-    print("PROTECTED %s" % ",".join(load_config(config).protected_branches))
+    loaded = load_config(config)
+    print("PROTECTED %s" % ",".join(loaded.protected_branches))
     tree = git_output(repo, "rev-parse", "--verify", "%s^{tree}" % args.ref).strip()
-    return 0 if tree in recorded_trees(key, config) else 1
+    if tree not in recorded_trees(key, config):
+        return 1
+    untested = path_needing_e2e(repo, args.into, args.ref, loaded.e2e_paths) if args.into else None
+    if untested and tree not in {row["tree"] for row in ledger_rows(key, "e2e.jsonl")}:
+        print("E2E_MISSING %s" % untested)
+        return 4
+    return 0
 
 
 def main() -> int:

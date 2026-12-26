@@ -47,7 +47,7 @@ git worktree add ../<repo名>-wt-<task-slug> -b wt/<需求slug>/<task-slug> feat
 
 1. **壓成一顆**：`git -C <feature worktree> status` 乾淨 → `git -C <feature worktree> reset --soft $(git -C <feature worktree> merge-base HEAD dev)` → `git -C <feature worktree> commit`，訊息依下方規則。
 2. dev 自切出後前進過 → `git -C <feature worktree> rebase dev`（衝突解法同階段三第 2 步）。
-3. **合併閘門證據**（repo 有 `~/.claude/checks/<key>/verify.json`）：在 feature worktree 跑 `~/.claude/bin/verify-run --repo <feature worktree> --record`，要 `RESULT PASS` 且印 `RECORDED` 或 `REUSED`（壓顆後 tree 沒變即沿用 /work 驗收的紀錄，不重跑）。
+3. **合併閘門證據**（repo 有 `~/.claude/checks/<key>/verify.json`）：在 feature worktree 跑 `~/.claude/bin/verify-run --repo <feature worktree> --record`，要 `RESULT PASS` 且印 `RECORDED` 或 `REUSED`（壓顆後 tree 沒變即沿用 /work 驗收的紀錄，不重跑）。設定有 `e2e_paths` 而本分支改到，另要同 tree 的 `e2e-run` 紀錄。
 4. 主 checkout 確認在 dev → `git -C <主checkout> merge --ff-only feature/<需求slug>`（不能 ff 就停下查）。`~/.claude` 必須是 `git -C /Users/mike/.claude merge --ff-only feature/<需求slug>` 單段形狀；缺第 3 步紀錄被 deny → 先補；改到守衛或 settings 要核准（/guards）。
 5. **合併後重驗**：dev 前進過 → 在主 checkout 重跑本需求改動面的整套驗收（/work「驗收」；`verify-run --check-record --repo <主checkout> --ref HEAD` exit 0 時 verify-run 部分已驗、不重跑），主 checkout 有 `graft/` 先 `graft build --lsp --no-gitignore --no-ignore .`。失敗 → 不刪 feature 分支，`git revert <該顆>` 或掛待修回報。`~/.claude` 改到守衛檔 → 照 /guards「部署」重裝並探針，不通過不進第 6 步。
 6. 通過 → `git branch -d feature/<需求slug>` ＋ 清 feature worktree（三步同階段三第 3 步）。
@@ -67,4 +67,4 @@ git worktree add ../<repo名>-wt-<task-slug> -b wt/<需求slug>/<task-slug> feat
 - 繼承來的未完成工作，第一次驗收通過就先 commit 當基準點。
 - 暫停／交接 → /wip，不做清理。工人被退件 → 沿用同一 worktree 重派；任務作廢才清（先確認內容不要）。
 - git 一律 `git -C <絕對路徑>`；reset／merge／branch 前先 `git branch --show-current`。清 worktree 前先 `git status`（工人說乾淨不一定準）；清理只用 `-d`／`remove`。
-- 改 `~/.claude/settings.json`：新版寫到 scratchpad、貼 diff，由 Mike `! cp <scratchpad 檔> ~/.claude/settings.json`。
+- 改 `~/.claude/settings.json`：先貼 diff，大腦以 Edit／Write 寫入，被 deny 後走問卷核准（/guards）。

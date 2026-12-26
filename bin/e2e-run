@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""e2e-run：對地端跑一組 Playwright spec，全過就替這個 git tree 留 e2e 紀錄，供合併閘門（verify-run --check-record --into）查。
+
+用法：
+  e2e-run --repo <worktree> --spec <e2e/specs 下的目錄名> --base-url <地端前端位址>
+  e2e-run --repo <worktree> --waive '<原因>'
+
+紀錄寫在 ${VERIFY_RUN_EVIDENCE:-~/.claude/evidence}/<key>/e2e.jsonl，一行一筆 {"tree","head","branch","kind","detail","time"}，
+kind 是 run 或 waived。waive 給環境起不來、或改動沒有畫面可測的情況：閘門照樣放行，原因留在紀錄裡，回報時要列出。
+run 只在下列全部成立才寫：至少一個測試通過、沒有失敗、沒有 flaky、沒有 skip；跑之前與之後 worktree 都乾淨、HEAD 沒變。
+--base-url 的主機只收 localhost（含 *.localhost）與 loopback／私有 IP。
+
+已知限制，跑之前自己確認：base-url 上的 dev server 是從這個 worktree 起的；它的 API 代理指向地端（判準見 /vue-dev）；
+spec 用的是 BASE_URL，沒有寫死其他位址。紀錄檔可寫，不防偽造。
+
+exit 0＝已記錄；1＝測試沒過或不符合記錄條件；2＝用法錯或環境壞。
+"""
+import argparse
+import importlib.machinery
+import importlib.util
+import ipaddress
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import urlsplit
+
+RUNNER = Path(os.environ.get("E2E_RUNNER_DIR") or Path.home() / ".claude" / "e2e")
+SPEC_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
+TIMEOUT_SECONDS = 1800
+
+
+def load_verify_run():
+    path = str(Path(__file__).resolve().parent / "verify-run")
+    loader = importlib.machinery.SourceFileLoader("verify_run", path)
+    spec = importlib.util.spec_from_loader("verify_run", loader)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["verify_run"] = module
+    sys.dont_write_bytecode = True
+    loader.exec_module(module)
+    return module
+
+
+verify_run = load_verify_run()
+UsageError = verify_run.UsageError
+
+
+def require_local(url):
+    parts = urlsplit(url)
+    host = parts.hostname
+    if parts.scheme not in ("http", "https") or not host or "\\" in url:
+        raise UsageError("--base-url 要是 http(s) 網址：%r" % url)
+    if host == "localhost" or host.endswith(".localhost"):
+        return
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        raise UsageError("--base-url 只收 localhost 或 loopback／私有 IP：%s" % host)
+    address = getattr(address, "ipv4_mapped", None) or address
+    if not (address.is_loopback or address.is_private) or address.is_unspecified:
+        raise UsageError("--base-url 不是地端位址：%s" % host)
+
+
+def spec_directory(name):
+    if not SPEC_NAME.fullmatch(name):
+        raise UsageError("--spec 要是 specs 下的單一目錄名：%r" % name)
+    directory = RUNNER / "specs" / name
+    if not directory.is_dir():
+        raise UsageError("找不到 spec 目錄：%s" % directory)
+    return directory
+
+
+def append_row(key, state, kind, detail):
+    path = verify_run.ledger_path(key, "e2e.jsonl")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    row = {"tree": state.tree, "head": state.head, "branch": state.branch, "kind": kind, "detail": detail,
+           "time": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+    unterminated = path.is_file() and path.read_bytes()[-1:] not in (b"", b"\n")
+    with open(path, "a", encoding="utf-8") as sink:
+        sink.write(("\n" if unterminated else "") + json.dumps(row, ensure_ascii=False) + "\n")
+    print("RECORDED %s %s" % (kind, state.tree))
+
+
+def run_specs(directory, base_url):
+    """回 (exit code, stats)；playwright 沒寫出報告時 stats 是 None。"""
+    binary = RUNNER / "node_modules" / ".bin" / "playwright"
+    if not binary.is_file():
+        raise UsageError("runner 沒裝好：%s" % binary)
+    with tempfile.TemporaryDirectory(prefix="e2e-run-") as out:
+        report = Path(out) / "report.json"
+        env = dict(os.environ, BASE_URL=base_url, PLAYWRIGHT_JSON_OUTPUT_NAME=str(report))
+        process = subprocess.Popen([str(binary), "test", re.escape("specs/%s/" % directory.name), "--reporter=list,json"],
+                                   cwd=str(RUNNER), env=env, stdin=subprocess.DEVNULL, start_new_session=True)
+        try:
+            code = process.wait(timeout=TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            raise UsageError("playwright 超過 %d 秒，已停掉" % TIMEOUT_SECONDS)
+        finally:
+            verify_run.kill_group(process.pid)
+            process.wait()
+        if not report.is_file():
+            return code, None
+        return code, json.loads(report.read_text(encoding="utf-8")).get("stats")
+
+
+def failure_of(code, stats):
+    if stats is None:
+        return "playwright 沒有產出報告（exit %d）" % code
+    counts = {name: stats.get(name, 0) for name in ("expected", "unexpected", "flaky", "skipped")}
+    if code != 0 or counts["unexpected"] or counts["flaky"] or counts["skipped"] or not counts["expected"]:
+        return "playwright exit %d，%s" % (code, " ".join("%s=%d" % pair for pair in counts.items()))
+    return None
+
+
+def record_run(repo, key, args):
+    require_local(args.base_url)
+    directory = spec_directory(args.spec)
+    before, dirty = verify_run.tree_state(repo), verify_run.worktree_dirty(repo, "all")
+    code, stats = run_specs(directory, args.base_url)
+    failure = failure_of(code, stats) or \
+        verify_run.unrecordable_reason(True, dirty, verify_run.worktree_dirty(repo, "no"), before, verify_run.tree_state(repo))
+    if failure:
+        print("NOT_RECORDED %s" % failure)
+        return 1
+    append_row(key, before, "run", "%s %s expected=%d" % (args.spec, args.base_url, stats["expected"]))
+    return 0
+
+
+def record_waiver(repo, key, reason):
+    if not reason.strip():
+        raise UsageError("--waive 要寫原因")
+    if verify_run.worktree_dirty(repo, "all"):
+        print("NOT_RECORDED worktree 有未 commit 改動")
+        return 1
+    append_row(key, verify_run.tree_state(repo), "waived", " ".join(reason.split()))
+    return 0
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(prog="e2e-run", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--repo", required=True)
+    parser.add_argument("--spec")
+    parser.add_argument("--base-url")
+    parser.add_argument("--waive")
+    args = parser.parse_args()
+    if (args.waive is None) == (args.spec is None) or (args.spec is None) != (args.base_url is None):
+        parser.error("--spec 與 --base-url 一起給，或只給 --waive")
+    return args
+
+
+def main():
+    args = parse_args()
+    for signum in verify_run.EXIT_SIGNALS:
+        signal.signal(signum, verify_run.exit_on_signal)
+    try:
+        repo = Path(args.repo).resolve()
+        key = verify_run.default_key(repo)
+        verify_run.ledger_rows(key, "e2e.jsonl")
+        return record_run(repo, key, args) if args.waive is None else record_waiver(repo, key, args.waive)
+    except UsageError as exc:
+        print("e2e-run: %s" % exc, file=sys.stderr)
+    except Exception as exc:
+        print("e2e-run: 未預期例外：%s: %s" % (type(exc).__name__, exc), file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

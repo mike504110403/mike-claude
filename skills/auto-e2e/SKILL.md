@@ -10,7 +10,7 @@ description: 瀏覽器自動化實測：產 Playwright 腳本 headless 實跑。
 ## Runner（共用，零專案污染）
 
 - Runner＝`~/.claude/e2e/`（package.json＋`@playwright/test`＋playwright.config.ts，已建好），**專案 repo 不裝依賴、不動 package.json**。
-- spec 存 `~/.claude/e2e/specs/<repo>-<需求slug>/`（testDir 的子目錄，模組解析靠 runner 的 node_modules），**不進 git**；需求三清（/feature-flow 階段四）時一併刪目錄。
+- spec 存 `~/.claude/e2e/specs/<repo>-<需求slug>/`（testDir 的子目錄，模組解析靠 runner 的 node_modules），**不進 git**；需求三清（/feature-flow 階段四）時一併刪目錄（`*-regression` 是長期回歸組，不刪；需求改掉它測的畫面就同步改它）。
 - 跑法（positional 參數是相對 testDir 的過濾字串，不是路徑；禁裸 npx，hook 也會擋）：
 
   ```

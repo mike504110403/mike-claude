@@ -5,6 +5,7 @@ export default defineConfig({
   testDir: "./specs",
   timeout: 30_000,
   retries: 0,
+  workers: process.env.E2E_WORKERS ? Number(process.env.E2E_WORKERS) : undefined,
   reporter: [["list"]],
   use: {
     baseURL: process.env.BASE_URL,

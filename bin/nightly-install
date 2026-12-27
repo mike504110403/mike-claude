@@ -16,6 +16,8 @@ from pathlib import Path
 
 LABEL = "com.mike.nightly"
 BIN = Path(__file__).resolve().parent
+MANAGED = Path.home() / ".local" / "share" / "python-default" / "bin" / "python3"
+PYTHON = str(MANAGED) if MANAGED.exists() else "/usr/bin/python3"
 PLIST = Path.home() / "Library" / "LaunchAgents" / f"{LABEL}.plist"
 LOG = Path.home() / ".claude" / "nightly" / "launchd.log"
 DOMAIN = f"gui/{os.getuid()}"
@@ -26,7 +28,7 @@ BOOTSTRAP = ["launchctl", "bootstrap", DOMAIN, str(PLIST)]
 def plist():
     return plistlib.dumps({
         "Label": LABEL,
-        "ProgramArguments": ["/usr/bin/caffeinate", "-i", "/usr/bin/python3", "-I", str(BIN / "nightly")],
+        "ProgramArguments": ["/usr/bin/caffeinate", "-i", PYTHON, "-I", str(BIN / "nightly")],
         "StartCalendarInterval": [{"Hour": 4, "Minute": 0}, {"Hour": 12, "Minute": 0}],
         "StandardOutPath": str(LOG),
         "StandardErrorPath": str(LOG),

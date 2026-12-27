@@ -618,6 +618,14 @@ class TestInstall(unittest.TestCase):
         self.assertIn("launchctl bootout gui/%d/com.mike.rules-ttl" % uid, out)
         self.assertIn("launchctl bootstrap gui/%d %s" % (uid, os.path.join(self.home, "Library", "LaunchAgents", "com.mike.rules-ttl.plist")), out)
 
+    def test_install_prefers_the_managed_python_when_present(self):
+        managed = os.path.join(self.home, ".local", "share", "python-default", "bin", "python3")
+        os.makedirs(os.path.dirname(managed))
+        os.symlink(sys.executable, managed)
+        out = self.run_install(self.main, "install", "--dry-run").stdout
+        plist = plistlib.loads(out[out.index("<?xml"):out.index("</plist>") + len("</plist>")].encode())
+        self.assertEqual(plist["ProgramArguments"][0], managed)
+
     def test_dry_run_writes_nothing_and_runs_nothing(self):
         for action in ("install", "uninstall"):
             proc = self.run_install(self.main, action, "--dry-run")

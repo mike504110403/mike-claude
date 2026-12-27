@@ -326,6 +326,11 @@ class Install(unittest.TestCase):
             done = subprocess.run(call, cwd=repo, env=env, capture_output=True, text=True)
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertIn("<integer>4</integer>", done.stdout)
+            self.assertIn("<string>/usr/bin/python3</string>", done.stdout)
+            managed = Path(top, ".local", "share", "python-default", "bin", "python3")
+            managed.parent.mkdir(parents=True)
+            managed.symlink_to(sys.executable)
+            self.assertIn(f"<string>{managed}</string>", subprocess.run(call, cwd=repo, env=env, capture_output=True, text=True).stdout)
             self.assertFalse(Path(top, "Library", "LaunchAgents").exists())
 
 

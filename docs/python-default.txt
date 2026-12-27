@@ -1,0 +1,14 @@
+# 預設 Python（macOS）的套件。建立或重建：
+#   uv venv --python 3.12 --seed --clear ~/.local/share/python-default
+#   uv pip install --python ~/.local/share/python-default/bin/python3 -r ~/.claude/docs/python-default.txt
+# ~/.zprofile 在 brew shellenv 之後加兩行，重開 T3 與終端機生效：
+#   export PATH="$HOME/.local/share/python-default/bin:$PATH"
+#   export PYTHONPYCACHEPREFIX="$HOME/Library/Caches/python-default"
+# 排程：~/.claude/bin/nightly-install install。安全更新：uv python upgrade 3.12
+# 退回系統 3.9：刪掉那兩行、移走 python-default 目錄、重跑 nightly-install install（只移目錄不重裝，夜跑會停）
+msgpack==1.2.4
+opencc-python-reimplemented==0.1.7
+pillow==13.0.0
+pymysql==1.2.4
+pyyaml==6.0.5
+websockets==17.4

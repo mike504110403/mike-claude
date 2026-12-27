@@ -1734,9 +1734,12 @@ def gate_fixture(tmp):
     return home, repo
 
 
+USER_SITE_PYTHON = os.path.realpath(sys.executable)
+
+
 def user_site_probe(home, marker):
     env = dict(os.environ, HOME=home)
-    site = subprocess.run([sys.executable, "-c", "import site; print(site.getusersitepackages())"],
+    site = subprocess.run([USER_SITE_PYTHON, "-c", "import site; print(site.getusersitepackages())"],
                           env=env, capture_output=True, text=True, check=True).stdout.strip()
     os.makedirs(site)
     with open(os.path.join(site, "probe.pth"), "w") as f:
@@ -1764,7 +1767,7 @@ def child_user_site_case(case):
         marker = os.path.join(tmp, "marker")
         user_site_probe(home, marker)
         payload = json.dumps({"tool_input": {"command": case.command}, "cwd": repo})
-        out = subprocess.run([sys.executable, GUARD], input=payload, capture_output=True, text=True,
+        out = subprocess.run([USER_SITE_PYTHON, GUARD], input=payload, capture_output=True, text=True,
                              env=dict(os.environ, HOME=home, PUSH_PLAN_STATE=os.path.join(tmp, "push-plan")),
                              timeout=30).stdout
         reason = json.loads(out)["hookSpecificOutput"]["permissionDecisionReason"] if out else ""

@@ -36,7 +36,6 @@ e2e/*
 # Windows 原生版腳本與設定（2026-10-11 分流，見 windows/README.md）
 !windows/
 !windows/**
-windows/**/__pycache__/
 # Codex 原生工作流來源；安裝後的帳號、會話、備份不是來源資產
 !codex/
 !codex/**
@@ -59,3 +58,4 @@ skills/aws-*/
 skills/amazon-bedrock/
 skills/launch-with-aws/
 skills/signing-in-to-aws/
+__pycache__/

@@ -19,13 +19,15 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 SCAN_SCRIPT = os.path.join(HERE, "rules-ttl")
 PROPOSALS = os.path.expanduser("~/.claude/proposals")
 PLIST_PATH = os.path.expanduser("~/Library/LaunchAgents/%s.plist" % LABEL)
+MANAGED = os.path.expanduser("~/.local/share/python-default/bin/python3")
+PYTHON = MANAGED if os.path.exists(MANAGED) else "/usr/bin/python3"
 LOG_PATH = os.path.join(PROPOSALS, "rules-ttl.log")
 
 
 def plist_bytes():
     return plistlib.dumps({
         "Label": LABEL,
-        "ProgramArguments": ["/usr/bin/python3", "-I", SCAN_SCRIPT, "scan"],
+        "ProgramArguments": [PYTHON, "-I", SCAN_SCRIPT, "scan"],
         "StartCalendarInterval": {"Weekday": 1, "Hour": 9, "Minute": 0},
         "StandardOutPath": LOG_PATH,
         "StandardErrorPath": LOG_PATH,

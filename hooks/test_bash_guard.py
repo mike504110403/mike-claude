@@ -1621,6 +1621,7 @@ DATA_NOT_EXECUTION = [
         "for s in migrate seed; do curl -X POST http://localhost:3000/api/$s; done", "for p in docs database/migrations; do ls $p; done",
         *[f"python3 - <<'E'\nopen('{name}','w').write('goose up')\nE\n{run}" for name, run in (
             (".husky/pre-commit", "git commit -m x"), (".githooks/pre-commit", "git commit -m x"), ("lefthook.yml", "git commit -m x"),
+            ("githooks/post-commit", "git commit -m x"), ("bin/test", "chmod +x bin/test && bin/test"), ("date", "./date"),
             ("/tmp/b/ls", "PATH=/tmp/b:$PATH; ls"), ("/tmp/b/ls", "export PATH=/tmp/b; ls"), ("a_test.go", "go test ./..."),
             ("eslint.config.js", "eslint ."), ("/tmp/r.sh", "git bisect run /tmp/r.sh"), ("/tmp/r.command", "open /tmp/r.command"),
             ("/tmp/r.sh", "rg --pre /tmp/r.sh x ."), ("/tmp/r.py", "python3 /tmp/r.py"), ("/tmp/l", "awk '{print | \"sh\"}' /tmp/l"),

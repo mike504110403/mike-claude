@@ -173,11 +173,11 @@ ClaudeCode）只在整條或內層切不開、或有段會換掉本 shell 目錄
    指令頭含變數時，該變數在整條指令裡的賦值也照拆字判。shell／eval／source／直譯器跑的腳本（第一個運算元；shell 帶
    `-c` 類旗標、直譯器帶 `-c`／`-e` 時不看）與 stdin 重導向來源：檔名照拆字判，目錄含 migrat 也算（測試檔形狀除外）。inline code（`python -c`
    等）、awk 程式與餵進直譯器的 heredoc：含 MIGRATION_TOOL_IN_CODE（alembic、flyway、goose、`db:migrate`、
-   `call_command('migrate'`、`migrate(`、`.migrate.<名>(` 等）、supabase 變更字樣，或同時提到 migrat 且有執行程式字樣（CODE_RUNS_PROGRAMS）才算。
+   `call_command('migrate'`、`migrate(`、`.migrate.<名>(` 等）、supabase 變更字樣，或同時提到 migrat 且有執行程式字樣（CODE_RUNS_PROGRAMS）才算；
+   餵給 python 的 heredoc 在 only_moves_text 成立時當資料。
    SQL 客戶端（psql／mysql／mariadb）：沒有 inline SQL、inline SQL 有以 source、`\.`、`\i`、`\ir`、`\include` 開頭的句子、
    有 `<` 重導向、任一管線收件者不豁免（輸出會被執行）、該段在巢狀
-   展開裡（輸出可能被命令替換接走），或它的管線下游有任一段不是 TEXT_CONSUMERS（head、tail、grep、sort、uniq、wc、cut、
-   column、jq、less、cat；不得帶賦值、轉交、寫檔重導向，cat 不得有任何重導向，sort 不得帶 `-o`）→ 整條指令
+   展開裡（輸出可能被命令替換接走），或它的管線下游有任一段不是 TEXT_CONSUMERS（不得帶賦值、轉交、寫檔重導向，cat 不得有任何重導向，sort 不得帶 `-o`）→ 整條指令
    各段的字、工作目錄、切不開的內層、會判定的 heredoc 內文含 migrat 即算；否則只看非唯讀的 `-e`／`-c` 值：含 migrat，或
    含 `$`／反引號且整條字面含 migrat 才算。唯讀＝以 `;` 切開的每句都以 SELECT／SHOW／DESCRIBE／DESC／EXPLAIN／WITH 開頭、
    EXPLAIN 類不接 `(` 也不帶 ANALYZE／ANALYSE、WITH 不帶寫入動詞（CTE_MODIFIES），且整個值不含反斜線、整字 source／INTO、
@@ -560,7 +560,8 @@ INERT_GIT = frozenset({"status", "diff", "log", "show", "add", "commit", "merge"
                        "restore", "reset", "worktree", "branch", "tag", "rev-parse", "rev-list", "ls-files", "ls-remote",
                        "ls-tree", "merge-base", "cat-file", "grep", "apply", "rm", "mv", "cherry-pick", "revert", "describe",
                        "for-each-ref", "blame", "shortlog", "remote", "stash", "check-ignore", "symbolic-ref"})
-GIT_HOOK_PATH = re.compile(r"(?<!\w)\.git(?:hooks|config)?(?![\w.-])|\.husky|lefthook|pre-commit")
+GIT_HOOK_PATH = re.compile(r"(?<!\w)\.git(?:hooks|config)?(?![\w.-])|\.husky|githooks|lefthook|pre-commit")
+SYSTEM_PROGRAM_DIRS = frozenset({"/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"})
 SWAPS_PROGRAMS = re.compile(r"\w*PATH|IFS|PS4|PROMPT_COMMAND|SHELL")
 PYTHON_CHECK_MODULES = frozenset({"py_compile", "json.tool"})
 PYTHON_EDITING_MODULES = PYTHON_READING_MODULES | {"io", "shutil", "unicodedata", "copy", "uuid", "base64", "argparse",
@@ -4232,8 +4233,10 @@ def inert(segment, parsed):
     head, args = head_of(segment) if segment.words else "", segment.words[1:]
     if segment.forwarded is not None or changes_what_runs(segment, head, args):
         return False
-    if not segment.words:
+    if not segment.words or records_gate_evidence(segment.words):
         return True
+    if "/" in segment.words[0] and os.path.dirname(segment.words[0]) not in SYSTEM_PROGRAM_DIRS:
+        return False
     if interpreter_name(head) == "python":
         return python_segment_inert(segment, parsed)
     if head in INERT_HEADS or gate_evidence_by_variable(segment, parsed):

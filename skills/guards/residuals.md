@@ -19,6 +19,6 @@
 - (m) `settings.json` 註冊的 PostToolUse hook、`checks/` 設定與 launchd `com.mike.rules-ttl` 會以 mike 身分自動執行可寫的程式。
 - (n) 刪 `checks/<key>/verify.json` 讓合併閘門不適用，直接寫 `evidence/` 可偽造證據——正式 push 仍需核准，影響有限。
 - (o) b0cd5ba 起既有、不在本次範圍的漏抓：外部 repo 設 `core.worktree` 指向 `~/.claude`；`checkout-index --prefix`、`merge-file`、`bundle create`、`apply --directory` 寫入任意路徑；`gh repo sync`、`gh api` 改遠端 ref；`git worktree move` 的目的端不算寫入目標（只能在受保護目錄下新增目錄，無法覆蓋既有檔）。
-- (p) 判不出目標只在可能碰到主 checkout 時擋：cwd 在 `~/.claude` 外時，經 shell 啟動檔、`source`、變數組出的 cd（`C=cd; $C …`）、改寫 `HOME` 間接換到主 checkout 的動作看不到；`${x:=…}` 改過的變數仍照字面賦值展開；單行 `function f { …; }` 的內文看不到。
-- (q) migration 只擋真正執行的形狀：含空白的字當文字不拆字（shell 與直譯器的腳本運算元除外）、容器 CLI 不認得的轉交形狀、不經 subprocess 的 inline code（`db.upgrade()`）、用 python 改完程式碼再 `go run`／`go test`／`npm run dev` 時自動套用的看不到。
+- (p) 判不出目標只在可能碰到主 checkout 時擋：cwd 在 `~/.claude` 外時，經 shell 啟動檔、`source`、變數組出的 cd（`C=cd; $C …`）、改寫 `HOME` 間接換到主 checkout 的動作看不到；`${x:=…}` 改過的變數仍照字面賦值展開；單行或 `if` 內的 `function f { …; }` 的內文看不到。
+- (q) migration 只擋真正執行的形狀：含空白的字當文字不拆字（shell 與直譯器的腳本運算元除外）、容器 CLI 不認得的轉交形狀、不經 subprocess 的 inline code（`db.upgrade()`）看不到。
 - (r) Codex：`write_stdin` 不經 hook，除了常見的直接開 shell 會擋，換身分、多工器、容器或 ssh 內的 shell 與其他從 stdin 讀指令執行的程式看不到；JS REPL 只擋 `child_process`、`/.claude`、`nginx` 字面，拼字串擋不到；`exec_command` 的 `shell` 參數不在 payload；其他使用者層 hook 回 `updatedInput` 會在判定後改寫指令；審查角色沒有唯讀沙箱。

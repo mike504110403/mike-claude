@@ -70,6 +70,18 @@ class StateSync(Sandbox):
         self.assertEqual(self.saved(), {"checks/app/verify.json", "ledgers/app.md", "devices/homes.json",
                                         "projects/-Users-mike/memory/MEMORY.md"})
 
+    def test_only_the_lasting_regression_specs_are_saved(self):
+        for name in ("_regression/lib.ts", "app-regression/walk.spec.ts", "app-feature/a.spec.ts"):
+            self.put("e2e/specs/" + name, "x")
+        self.tool("state-sync", "save")
+        specs = {"e2e/specs/_regression/lib.ts", "e2e/specs/app-regression/walk.spec.ts"}
+        self.assertEqual({name for name in self.saved() if name.startswith("e2e/")}, specs)
+        for name in specs:
+            (self.home / name).unlink()
+            (self.home / name).parent.rmdir()
+        self.assertEqual(self.tool("state-sync", "save").returncode, 0)
+        self.assertEqual({name for name in self.saved() if name.startswith("e2e/")}, set())
+
     def test_edits_and_deletions_are_saved_once(self):
         self.tool("state-sync", "save")
         self.put("checks/app/verify.json", "{\"a\": 1}")
@@ -170,10 +182,29 @@ class Nightly(Sandbox):
         self.tool("nightly", "app")
         self.commit("red")
         self.assertEqual(self.tool("nightly", "app").returncode, 1)
-        self.assertIn("NOTIFY app 夜跑紅了 | 1 項：NEW_FAIL t broken", self.calls())
+        self.assertIn("NOTIFY app 夜跑紅了 | 測試失敗 1 項：t broken", self.calls())
         self.assertClean()
         self.assertEqual(self.tool("nightly", "app").returncode, 1)
         self.assertEqual(self.runs(), 3)
+
+    def nested(self, *lines):
+        printed = "; ".join(f"echo '{line}'" for line in lines)
+        self.config("true", commands=[{"name": "full", "cmd": f"{printed}; exit 1",
+                                       "fail_pattern": r"^((?:NEW_FAIL|SKIP_FAIL|UNPARSED_FAIL|NO_VERBOSE)\s+.*)$"}])
+        return self.tool("nightly", "app")
+
+    def test_notice_tells_skipped_from_failed(self):
+        self.assertEqual(self.nested("SKIP_FAIL db TestA", "SKIP_FAIL db TestB", "SKIP_FAIL_TOTAL 2", "NEW_FAIL db TestC").returncode, 1)
+        self.assertIn("NOTIFY app 夜跑紅了 | 沒跑到 2 項：db TestA、db TestB；測試失敗 1 項：db TestC", self.calls())
+
+    def test_notice_names_unfinished_and_quiet_commands(self):
+        self.assertEqual(self.nested("UNPARSED_FAIL db killed exit=1", "NO_VERBOSE db").returncode, 1)
+        self.assertIn("夜跑紅了 | 沒跑完 1 項：db killed exit=1；沒跑到 1 項：db", self.calls())
+
+    def test_broken_environment_is_an_error_even_when_nested(self):
+        self.assertEqual(self.nested("ENV_FAIL db docker 沒開", "RESULT ENV").returncode, 2)
+        self.assertIn("NOTIFY app 夜跑沒跑成 | NightlyError：環境壞 1 項：full db docker 沒開", self.calls())
+        self.assertClean()
 
     def test_changed_config_runs_again(self):
         self.tool("nightly", "app")

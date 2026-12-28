@@ -122,7 +122,8 @@ glob、大括號、`~`、未展開的變數）、或解析出的目錄可能碰�
    prod_targets.json 只從本檔所在目錄讀，缺檔、讀不到或格式錯、任何 git 呼叫失敗、URL 不合文法 → 正式。非正式路徑跑測試站閘門與 gate-evidence：都過 → 不擋，任一缺或無法判定 → deny、不可核准（逾時或預算用完時下一步是稍後重跑）。
    測試站閘門（test_site_phase，正式路徑也跑，缺或無法判定就不可核准）：branch_policy.json（只從本檔所在目錄讀）有 key 的 path 等於任一 push URL 的 path、且 `test` 等於
    目的分支（不分大小寫）才檢查，`verify-run --check-record --repo <repo> --ref <src>` exit 0 或 3（repo 沒有 verify.json）→ 過，
-   1 → 缺，其他或對照表讀不到、格式錯 → 無法判定。其餘一律走正式路徑：證據齊且快照一致附快照的 hash 指令
+   1 → 缺，其他或對照表讀不到、格式錯 → 無法判定。該 key 有 `regression`（e2e 回歸組目錄名）→ 加帶 `--regression <名>`，
+   3 與 4（這個 tree 沒有該組的 e2e-run 通過或 waive 紀錄）→ 缺。其餘一律走正式路徑：證據齊且快照一致附快照的 hash 指令
    給 Mike 並可核准（指令不帶 push option）；快照後分支前進請大腦先回報差異；沒快照或無法判定請大腦先盤點；其餘請大腦先補證據。
    push option（without_push_options，push_target 與 nonprod_shape 共用）：只按位置剝 `-o <v>`（v 是緊接其後的那一個字）
    與 `--push-option=<v>` 這一個字，v 須 fullmatch MERGE_REQUEST_OPTION（`merge_request.create`、
@@ -1212,11 +1213,15 @@ def push_paths(repo, remote, budget):
     return {path for url in push_urls(repo, remote, budget) for path in remote_paths(url)}
 
 
-def is_test_site(repo, remote, branch, budget):
+def test_site_policies(repo, remote, branch, budget):
     with open(BRANCH_POLICY, encoding="utf-8") as f:
-        listed = [(key_path(key), policy["test"].casefold()) for key, policy in json.load(f)["repos"].items()]
+        listed = [(key_path(key), policy["test"].casefold(), policy) for key, policy in json.load(f)["repos"].items()]
     paths = push_paths(repo, remote, budget)
-    return any(path in paths and test == branch.casefold() for path, test in listed)
+    return [policy for path, test, policy in listed if path in paths and test == branch.casefold()]
+
+
+def is_test_site(repo, remote, branch, budget):
+    return bool(test_site_policies(repo, remote, branch, budget))
 
 
 def matches_any(branch, patterns):
@@ -1485,20 +1490,35 @@ def is_timeout(exc):
     return isinstance(exc, (subprocess.TimeoutExpired, BudgetExhausted))
 
 
+def test_site_record(repo, src, branch, policy, budget):
+    """紀錄齊全回 None。policy 有 regression 才查回歸組，值不是字串會在組指令時丟例外。"""
+    wanted = ["--regression", policy["regression"]] if "regression" in policy else []
+    p = run_cli([sys.executable, "-I", VERIFY_RUN, "--check-record", "--repo", repo, "--ref", src, *wanted], budget)
+    if p.returncode == 1:
+        return PhaseResult(f"測試站閘門：{one_line(src)} 沒有 verify-run 通過紀錄，不能推到測試站 {one_line(branch)}。"
+                           "在這個版本的乾淨 checkout（不能有未追蹤檔，否則印 NOT_RECORDED）跑 "
+                           "`verify-run --repo <checkout> --record`", [], False)
+    if p.returncode == E2E_MISSING_EXIT:
+        return PhaseResult(f"測試站閘門：{one_line(src)} 沒有回歸組 {one_line(wanted[-1])} 的通過紀錄，不能推到測試站 {one_line(branch)}。"
+                           f"在這個版本的乾淨 checkout 跑 `e2e-run --repo <checkout> --spec {one_line(wanted[-1])} --base-url <地端>`；"
+                           "環境起不來才用 `e2e-run --repo <checkout> --waive '<原因>'` 並在回報列出", [], False)
+    if p.returncode == 3 and wanted:
+        return PhaseResult(f"測試站閘門：{one_line(branch)} 要求回歸組 {one_line(wanted[-1])}，但找不到這個 repo 的 verify.json"
+                           "（key 取自主 checkout 資料夾名），查不了紀錄", [], False)
+    if p.returncode not in (0, 3):
+        return PhaseResult(None, [f"測試站閘門無法判定（verify-run exit {p.returncode}）：{cli_output(p)}"], True)
+    return None
+
+
 def test_site_phase(target, budget):
     """任何例外都落到 unknown。"""
     try:
         for src, dst in (target.pairs or [("HEAD", "HEAD")]) if target.remote else []:
             branch = destination_branch(target.repo, dst, budget)
-            if not is_test_site(target.repo, target.remote, branch, budget):
-                continue
-            p = run_cli([sys.executable, "-I", VERIFY_RUN, "--check-record", "--repo", target.repo, "--ref", src], budget)
-            if p.returncode == 1:
-                return PhaseResult(f"測試站閘門：{one_line(src)} 沒有 verify-run 通過紀錄，不能推到測試站 {one_line(branch)}。"
-                                   "在這個版本的乾淨 checkout（不能有未追蹤檔，否則印 NOT_RECORDED）跑 "
-                                   "`verify-run --repo <checkout> --record`", [], False)
-            if p.returncode not in (0, 3):
-                return PhaseResult(None, [f"測試站閘門無法判定（verify-run exit {p.returncode}）：{cli_output(p)}"], True)
+            for policy in test_site_policies(target.repo, target.remote, branch, budget):
+                result = test_site_record(target.repo, src, branch, policy, budget)
+                if result:
+                    return result
         return PhaseResult(None, [], False)
     except Exception as exc:
         return PhaseResult(None, [f"測試站閘門無法判定（{error_summary(exc)}）"], True, timed_out=is_timeout(exc))

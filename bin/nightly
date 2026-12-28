@@ -11,7 +11,8 @@ nightly.json 是 verify-run 的設定檔（commands 依序一條一條跑）再�
                      容器名是 nightly-<key>-<name>，跑前跑後都刪；ready 是 docker exec 的就緒檢查
 網路與 Docker 最多等 10 分鐘。上次被中途殺掉（沒留下結果）→ 這次先發通知再照跑。
 程式碼、設定、verify-run 都和上次通過時相同，而且是同一週，就不重跑。每個 repo 印一行 `NIGHTLY <key> <pass|fail|error|unchanged> <commit> <log 目錄>`，
-同時記進 <狀態目錄>/history.jsonl。exit 0＝全部 pass 或 unchanged；1＝有 fail；2＝有 error。
+同時記進 <狀態目錄>/history.jsonl。通知分四類：測試失敗、沒跑到（被略過）、沒跑完（逾時、崩潰）、環境壞；只有環境壞算 error。
+指令本身又呼叫 verify-run 時，fail_pattern 的 group 1 要連 NEW_FAIL 等字頭一起抓，才分得出類別。exit 0＝全部 pass 或 unchanged；1＝有 fail；2＝有 error。
 狀態目錄 ${NIGHTLY_DIR:-~/.claude/nightly}，其中 trees/ 歸本程式所有，移除前會殺掉工作目錄在裡面的行程；設定 ${VERIFY_RUN_CHECKS:-~/.claude/checks}。只用 Python 3.9 標準庫。
 """
 import fcntl
@@ -20,6 +21,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -40,9 +42,11 @@ WAIT_SECONDS = int(os.environ.get("NIGHTLY_WAIT_SECONDS", "600"))
 WAIT_STEP = 15
 KEEP_LOGS = 14
 OUTCOMES = {0: "pass", 1: "fail"}
+ENV_BROKEN = 2
 TITLES = {"fail": "夜跑紅了", "error": "夜跑沒跑成"}
 NOTIFY_SCRIPT = "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run"
-BLOCKING = ("NEW_FAIL ", "SKIP_FAIL ", "UNPARSED_FAIL ", "NO_VERBOSE")
+BLOCKING = re.compile(r"(?:NEW_FAIL \S+ )?(NEW_FAIL|SKIP_FAIL|UNPARSED_FAIL|NO_VERBOSE|ENV_FAIL)\s+(.*)")
+KINDS = {"NEW_FAIL": "測試失敗", "SKIP_FAIL": "沒跑到", "NO_VERBOSE": "沒跑到", "UNPARSED_FAIL": "沒跑完", "ENV_FAIL": "環境壞"}
 
 
 class NightlyError(Exception):
@@ -176,6 +180,8 @@ def verify(key, config, path, mirror, commit, logs):
     finally:
         drop_services(key, services)
         queue.remove_tree(job, tree)
+    if code == ENV_BROKEN and failures(logs):
+        raise NightlyError(summary(logs))
     if code not in OUTCOMES:
         raise NightlyError(f"verify-run exit {code}")
     return OUTCOMES[code]
@@ -192,7 +198,14 @@ def notify(key, outcome, detail):
 
 def failures(logs):
     lines = (logs / "verify-run.log").read_text(encoding="utf-8", errors="replace").splitlines()
-    return [line for line in lines if line.startswith(BLOCKING)]
+    found = {}
+    for hit in filter(None, map(BLOCKING.fullmatch, lines)):
+        found.setdefault(KINDS[hit.group(1)], []).append(hit.group(2))
+    return found
+
+
+def summary(logs):
+    return "；".join(f"{kind} {len(items)} 項：{'、'.join(items[:2])}" for kind, items in failures(logs).items())
 
 
 def nightly(key):
@@ -216,8 +229,7 @@ def nightly(key):
         else:
             row["outcome"] = verify(key, config, path, mirror, row["commit"], logs)
         if row["outcome"] == "fail":
-            found = failures(logs)
-            detail = f"{len(found)} 項：{'、'.join(found[:2])}"
+            detail = summary(logs) or "verify-run 沒列出原因"
     except Exception as exc:
         row["outcome"] = "error"
         detail = f"{type(exc).__name__}：{exc}"

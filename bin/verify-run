@@ -80,14 +80,22 @@ expired) or UNPARSED_FAIL <name> baseline exit=<n> log=<path> (see --baseline-re
 SKIP (go "--- SKIP:" matched by skip_allow) / SKIP_FAIL (go "--- SKIP:" not matched: blocks) / NO_VERBOSE (go output is not
 "go test -v" output: no "=== RUN" line at all (unless allow_no_tests), or an ok/FAIL package block without one, except
 "?", "[no tests to run]" and build/setup-failed blocks; counts as UNPARSED and fails the
-command) / MISSING_ENV.
+command) / ENV_FAIL <name> <reason> / MISSING_ENV.
+ENV_FAIL: a command that exits non-zero and printed a line "ENV_FAIL <reason>" (test-database wrappers do this
+when Docker or the database is broken) did not test anything; it blocks like UNPARSED and cannot be absorbed by
+known_fail, but is not counted as a red test. The line is ignored when the command exits 0, times out or dies of a
+signal (128 or more included). Only a wrapper that stops before running anything may print it: a generic command that prints it and then
+fails without a matching failed item is reported as ENV_FAIL.
 MISSING_ENV (only with --base, which scans the committed range <base>...HEAD only, from the
 git toplevel): a *_test.go next to a changed file has a string literal NAME ending in _DSN,
 _URL or _ADDR that neither any command's env nor the current environment provides; reported,
 never blocking.
 Except for a reused --record (below), the last lines are a result table, one row per command
-"name | exit | NEW n | KNOWN n | UNPARSED n | SKIP n | log", and RESULT PASS or RESULT FAIL.
-When any SKIP_FAIL was printed, one line "SKIP_FAIL_TOTAL <n>" precedes the table.
+"name | exit | NEW n | KNOWN n | UNPARSED n | SKIP n | log", and RESULT PASS, RESULT FAIL or RESULT ENV (every
+blocking item is an ENV_FAIL or a "baseline environment" fault).
+When any SKIP_FAIL was printed, one line "SKIP_FAIL_TOTAL <n>" precedes the table. Unless the run passes, one line
+"FAIL_SUMMARY 測試失敗 a｜沒跑到 b｜沒跑完 c｜環境壞 d" (NEW_FAIL｜SKIP_FAIL and NO_VERBOSE｜UNPARSED_FAIL｜ENV_FAIL and
+"baseline environment") does too.
 
 --baseline-ref <ref>: run the same commands once in a temporary detached worktree of <ref>
 (git worktree add --detach; always removed afterwards, also when the run fails) and treat head
@@ -113,7 +121,7 @@ baseline-relative PASS can be told apart from a plain one.
 Independent of --base (MISSING_ENV). Cannot be combined with --record or --check-record: a
 baseline-relative PASS is not merge-gate evidence.
 
-Exit codes: 0 all commands pass, or REUSED; 1 any command fails (SKIP_FAIL and timeouts included); 2 missing/invalid config, a bad
+Exit codes: 0 all commands pass, or REUSED; 1 any command fails (SKIP_FAIL and timeouts included); 2 RESULT ENV, missing/invalid config, a bad
 ledger line under --check-record or under --record on a clean worktree without --fresh, or unexpected error.
 
 --record: HEAD, HEAD^{tree} and `git status --porcelain --untracked-files=all
@@ -153,6 +161,8 @@ changed and then reverted still counts.
 When any path matches, a line of
 <evidence>/<key>/e2e.jsonl (written by bin/e2e-run) whose tree equals <ref>^{tree} is required;
 without one it prints E2E_MISSING <first matching path> and exits 4.
+--regression <spec> (only with --check-record) requires a line of that file with the same tree that is either a run of
+<spec> or a waiver; without one it prints REGRESSION_MISSING <spec> and exits 4.
 """
 import argparse
 import hashlib
@@ -180,9 +190,11 @@ DEFAULT_JOBS = 5
 EXIT_SIGNALS = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
 CATCH_ALL = re.compile(r".*")
 NODE_MODULES_DOT_ALLOW = (".bin", ".pnpm", ".modules.yaml", ".package-lock.json")
+EXIT_CODES = {"PASS": 0, "FAIL": 1, "ENV": 2}
 PROBE_TEST_NAMES = ("TestVerifyRunProbe7f3a9c", "TestZqProbe/sub_42", "ExampleProbe9b1")
 NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
 DEFAULT_FAIL_PATTERN = r"^\[FAIL\]\s*(.*)"
+ENV_FAIL_RE = re.compile(r"^ENV_FAIL (.*\S)", re.MULTILINE)
 ENV_NAME_LITERAL_RE = re.compile(r'"([A-Z0-9_]+_(?:DSN|URL|ADDR))"')
 GO_SKIP_RE = re.compile(r"^\s*--- SKIP: (\S+)", re.M)
 GO_RUN_RE = re.compile(r"^=== RUN\s+(\S+)")
@@ -207,6 +219,7 @@ class Unparsed(Enum):
     CWD_MISSING = "cwd_missing"
     NO_VERBOSE = "no_verbose"
     NODE_MODULES = "node_modules"
+    ENV = "environment"
 
 
 @dataclass(eq=False)
@@ -283,6 +296,7 @@ class Outcome:
     skips: List[str] = field(default_factory=list)
     skip_fails: List[str] = field(default_factory=list)
     unparsed: Optional[Unparsed] = None
+    env_reason: str = ""
     no_verbose: bool = False
     timed_out: bool = False
     baseline_fault: Optional[Baseline] = None
@@ -290,6 +304,11 @@ class Outcome:
     @property
     def unparsed_count(self) -> int:
         return int(self.unparsed is not None) + int(self.no_verbose) + int(self.baseline_fault is not None)
+
+    @property
+    def env_count(self) -> int:
+        baseline = self.baseline_fault is not None and self.baseline_fault.reason is Unparsed.ENV
+        return int(self.unparsed is Unparsed.ENV) + int(baseline)
 
     @property
     def blocking(self) -> int:
@@ -769,6 +788,12 @@ def evaluate(command: Command, run: Execution, rules: List[KnownRule], baseline:
             outcome.unparsed = Unparsed.NO_ITEMS
         elif outcome.known and not completed(command, text):
             outcome.unparsed = Unparsed.INCOMPLETE
+        broken = ENV_FAIL_RE.search(text)
+        if broken and not run.timed_out and 0 <= run.exit_code < 128:
+            outcome.unparsed, outcome.env_reason = Unparsed.ENV, broken.group(1)
+            if command.kind == "go" and not any(map(GO_RUN_RE.match, text.splitlines())):
+                outcome.new = [item for item in outcome.new if not item.name.endswith(" [no package result]")]
+                outcome.no_verbose = False
     return outcome
 
 
@@ -909,6 +934,24 @@ def missing_env(repo: Path, base: str, provided: set) -> List[str]:
     return lines
 
 
+def fail_counts(outcomes: List[Outcome]) -> Dict[str, int]:
+    env = sum(o.env_count for o in outcomes)
+    lacking_verbose = sum(o.no_verbose for o in outcomes)
+    return {
+        "測試失敗": sum(len(o.new) for o in outcomes),
+        "沒跑到": sum(len(o.skip_fails) for o in outcomes) + lacking_verbose,
+        "沒跑完": sum(o.unparsed_count for o in outcomes) - lacking_verbose - env,
+        "環境壞": env,
+    }
+
+
+def result_of(outcomes: List[Outcome]) -> str:
+    if not any(o.blocking for o in outcomes):
+        return "PASS"
+    only_env = all(o.blocking == o.env_count for o in outcomes)
+    return "ENV" if only_env else "FAIL"
+
+
 def report(outcomes: List[Outcome], baseline_line: Optional[str] = None) -> None:
     for o in outcomes:
         name = o.command.name
@@ -922,7 +965,9 @@ def report(outcomes: List[Outcome], baseline_line: Optional[str] = None) -> None
             print("KNOWN_FAIL %s %s" % (name, item.name))
         for item in o.new:
             print("NEW_FAIL %s %s" % (name, item.name))
-        if o.unparsed is Unparsed.NO_ITEMS:
+        if o.unparsed is Unparsed.ENV:
+            print("ENV_FAIL %s %s" % (name, o.env_reason))
+        elif o.unparsed is Unparsed.NO_ITEMS:
             print("UNPARSED_FAIL %s %s exit=%d log=%s" % (name, o.unparsed.value, o.exit_code, o.log))
         elif o.unparsed is Unparsed.KILLED:
             limit = " timeout=%ds" % o.command.timeout if o.timed_out else ""
@@ -936,12 +981,15 @@ def report(outcomes: List[Outcome], baseline_line: Optional[str] = None) -> None
     skip_fail_total = sum(len(o.skip_fails) for o in outcomes)
     if skip_fail_total:
         print("SKIP_FAIL_TOTAL %d" % skip_fail_total)
+    result = result_of(outcomes)
+    if result != "PASS":
+        print("FAIL_SUMMARY %s" % "｜".join("%s %d" % pair for pair in fail_counts(outcomes).items()))
     if baseline_line:
         print(baseline_line)
     for o in outcomes:
         print("%s | %d | NEW %d | KNOWN %d | UNPARSED %d | SKIP %d | %s" % (
             o.command.name, o.exit_code, len(o.new), len(o.known), o.unparsed_count, len(o.skips), o.log))
-    print("RESULT FAIL" if any(o.blocking for o in outcomes) else "RESULT PASS")
+    print("RESULT %s" % result)
 
 
 def positive_int(text: str) -> int:
@@ -967,6 +1015,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--check-record", action="store_true")
     parser.add_argument("--ref")
     parser.add_argument("--into")
+    parser.add_argument("--regression")
     return parser
 
 
@@ -977,6 +1026,8 @@ def validate_mode(args: argparse.Namespace) -> None:
         raise UsageError("--ref must not start with '-': %r" % args.ref)
     if args.into is not None and (not args.check_record or not args.into or args.into.startswith("-")):
         raise UsageError("--into needs --check-record and a ref: %r" % args.into)
+    if args.regression is not None and (not args.check_record or not NAME_RE.fullmatch(args.regression)):
+        raise UsageError("--regression needs --check-record and a spec directory name: %r" % args.regression)
     if not args.check_record and args.ref is not None:
         raise UsageError("--ref is only valid with --check-record")
     if args.baseline_ref is not None:
@@ -1042,7 +1093,7 @@ def run(args: argparse.Namespace) -> int:
         else:
             append_record(key, before, config)
             print("RECORDED %s" % before.tree)
-    return 0 if passed else 1
+    return EXIT_CODES[result_of(outcomes)]
 
 
 def path_needing_e2e(repo: Path, into: str, ref: str, patterns: List[re.Pattern]) -> Optional[str]:
@@ -1051,6 +1102,11 @@ def path_needing_e2e(repo: Path, into: str, ref: str, patterns: List[re.Pattern]
     touched = git_output(repo, "log", "--no-merges", "--format=", "--name-only", "--no-renames", "--no-ext-diff", "--no-relative",
                          "-z", "%s..%s" % (into, ref), "--").split("\0")
     return next((path for path in touched if path and any(p.search(path) for p in patterns)), None)
+
+
+def regression_trees(key: str, spec: str) -> set:
+    return {row["tree"] for row in ledger_rows(key, "e2e.jsonl")
+            if row.get("kind") == "waived" or str(row.get("detail", "")).split(" ")[0] == spec}
 
 
 def check_record(args: argparse.Namespace) -> int:
@@ -1067,6 +1123,9 @@ def check_record(args: argparse.Namespace) -> int:
     untested = path_needing_e2e(repo, args.into, args.ref, loaded.e2e_paths) if args.into else None
     if untested and tree not in {row["tree"] for row in ledger_rows(key, "e2e.jsonl")}:
         print("E2E_MISSING %s" % untested)
+        return 4
+    if args.regression and tree not in regression_trees(key, args.regression):
+        print("REGRESSION_MISSING %s" % args.regression)
         return 4
     return 0
 

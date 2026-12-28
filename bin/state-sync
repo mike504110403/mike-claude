@@ -6,7 +6,7 @@
   state-sync status   列出還沒存的變更
 
 git 目錄是 ${STATE_SYNC_GIT:-~/.claude-state.git}，工作目錄是 ${STATE_SYNC_HOME:-~/.claude}。內容含漏洞紀錄與地端密碼：
-只在 Mike 的兩台機器之間同步，不推第三方服務，本程式也不推送。收錄範圍見 INCLUDED；備份檔、各機自己的鎖與執行期紀錄（.slots、.state）、
+只在 Mike 的兩台機器之間同步，不推第三方服務，本程式也不推送。收錄範圍見 INCLUDED 與 REGRESSION_SPECS（e2e 長期回歸組，其餘 spec 隨需求清掉、不收）；備份檔、各機自己的鎖與執行期紀錄（.slots、.state）、
 本機身分 devices/self 不收。
 exit 0＝成功；2＝錯誤。只用 Python 3.9 標準庫。
 """
@@ -20,6 +20,7 @@ from pathlib import Path
 GIT_DIR = Path(os.environ.get("STATE_SYNC_GIT") or Path.home() / ".claude-state.git")
 HOME = Path(os.environ.get("STATE_SYNC_HOME") or Path.home() / ".claude")
 INCLUDED = ("checks", "ledgers", "maps", "projects/-Users-mike/memory", "PROJECTS.md", "devices/homes.json")
+REGRESSION_SPECS = "e2e/specs/*regression"
 EXCLUDED = (":(exclude,glob)**/*.bak", ":(exclude,glob)**/*.bak-*", ":(exclude,glob)**/.DS_Store", ":(exclude,glob)**/__pycache__/**",
             ":(exclude,glob)**/.slots/**", ":(exclude,glob)**/.state/**")
 
@@ -46,7 +47,9 @@ def ensure_repo():
 
 def stage():
     tracked = git("ls-files", "-z").split("\0")
-    present = [name for name in INCLUDED
+    specs = {str(path.relative_to(HOME)) for path in HOME.glob(REGRESSION_SPECS)} | \
+        {"/".join(each.split("/")[:3]) for each in tracked if each.startswith("e2e/specs/")}
+    present = [name for name in (*INCLUDED, *sorted(specs))
                if (HOME / name).exists() or any(each == name or each.startswith(name + "/") for each in tracked)]
     if not present:
         raise SyncError(f"{HOME} 裡沒有任何要收的檔")

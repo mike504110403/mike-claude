@@ -178,6 +178,29 @@ class GateCase(E2eCase):
         self.record()
         self.assertEqual(self.check("--into", "main")[0], 4)
 
+    def test_regression_wants_that_spec_on_this_tree(self):
+        self.commit("docs/a.md", "doc")
+        self.assertEqual(self.check("--regression", "app-regression")[0], 1)
+        self.record()
+        os.makedirs(os.path.join(self.runner, "specs", "app-regression"))
+        self.assertEqual(self.e2e()[0], 0)
+        code, out = self.check("--regression", "app-regression")
+        self.assertEqual(code, 4, out)
+        self.assertIn("REGRESSION_MISSING app-regression", out)
+        self.assertEqual(self.e2e(spec="app-regression")[0], 0)
+        self.assertEqual(self.check("--regression", "app-regression")[0], 0)
+        self.commit("docs/a.md", "more")
+        self.record()
+        self.assertEqual(self.check("--regression", "app-regression")[0], 4)
+        self.assertEqual(self.cli(E2E_RUN, "--waive", "地端起不來")[0], 0)
+        self.assertEqual(self.check("--regression", "app-regression")[0], 0)
+
+    def test_regression_usage(self):
+        self.record()
+        for bad in ("", "../x", "a b"):
+            self.assertEqual(self.check("--regression", bad)[0], 2, bad)
+        self.assertEqual(self.cli(VERIFY_RUN, "--regression", "x")[0], 2)
+
     def test_other_paths_and_repos_without_e2e_paths_are_exempt(self):
         self.commit("docs/a.md", "doc")
         self.record()

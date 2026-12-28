@@ -321,6 +321,67 @@ assert_eq "unparsed: exit 1" 1 "$RC"
 assert_contains "unparsed: UNPARSED_FAIL no_items" "$OUT" "UNPARSED_FAIL u no_items exit=3"
 assert_contains "unparsed: 表 UNPARSED 1" "$OUT" "u | 3 | NEW 0 | KNOWN 0 | UNPARSED 1 | SKIP 0 | "
 assert_line "unparsed: RESULT FAIL" "$OUT" "RESULT FAIL"
+assert_line "unparsed: 摘要歸沒跑完" "$OUT" "FAIL_SUMMARY 測試失敗 0｜沒跑到 0｜沒跑完 1｜環境壞 0"
+
+# ---------- 3a. 環境壞掉不算測試紅 ----------
+script env_down.sh <<'SH'
+echo "gate-slot: ERROR"
+echo "ENV_FAIL docker 沒開"
+exit "${1:-2}"
+SH
+cfg env <<EOF
+{"commands":[{"name":"g","cmd":"bash $FX/env_down.sh","kind":"go"},{"name":"n","cmd":"bash $FX/env_down.sh 1","kind":"generic","known_fail":[".*"]},
+             {"name":"ok","cmd":"bash $FX/env_down.sh 0"}]}
+EOF
+vr --repo "$REPO" --config "$TMP/cfg_env.json" --out "$TMP/out3env"
+assert_eq "env: 只有環境壞 → exit 2" 2 "$RC"
+assert_line "env: 印原因" "$OUT" "ENV_FAIL g docker 沒開"
+assert_not_contains "env: exit 0 的指令不算" "$OUT" "ENV_FAIL ok"
+assert_line "env: 摘要" "$OUT" "FAIL_SUMMARY 測試失敗 0｜沒跑到 0｜沒跑完 0｜環境壞 2"
+assert_line "env: RESULT ENV" "$OUT" "RESULT ENV"
+cfg envmix <<EOF
+{"commands":[{"name":"g","cmd":"bash $FX/env_down.sh","kind":"go"},{"name":"a","cmd":"bash $FX/fail_a.sh","kind":"generic"}]}
+EOF
+vr --repo "$REPO" --config "$TMP/cfg_envmix.json" --out "$TMP/out3mix"
+assert_eq "env: 同時有測試紅 → exit 1" 1 "$RC"
+assert_line "env: 同時有測試紅 → RESULT FAIL" "$OUT" "RESULT FAIL"
+assert_line "env: 混合摘要" "$OUT" "FAIL_SUMMARY 測試失敗 1｜沒跑到 0｜沒跑完 0｜環境壞 1"
+script env_after_run.sh <<'SH'
+echo "=== RUN   TestA"
+echo "ENV_FAIL docker 斷線"
+exit 2
+SH
+cfg envrun <<EOF
+{"commands":[{"name":"g","cmd":"bash $FX/env_after_run.sh","kind":"go"}]}
+EOF
+vr --repo "$REPO" --config "$TMP/cfg_envrun.json" --out "$TMP/out3run"
+assert_eq "env: 測試已開跑才壞 → 仍算紅" 1 "$RC"
+script env_real_fail.sh <<'SH'
+echo "ENV_FAIL docker 沒開"
+printf -- "$1"
+exit 1
+SH
+for real in '--- FAIL: TestReal (0.00s)\nFAIL\tpkg/a\t0.1s\n' 'FAIL\tpkg/a [build failed]\n'; do
+  cfg envreal <<EOF
+{"commands":[{"name":"g","cmd":"bash $FX/env_real_fail.sh \"\$REAL\"","kind":"go"}]}
+EOF
+  export REAL="$real"
+  vr --repo "$REPO" --config "$TMP/cfg_envreal.json" --out "$TMP/out3real"
+  assert_eq "env: 真的紅不被蓋掉（${real}）" 1 "$RC"
+  assert_contains "env: 仍列出紅的項目（${real}）" "$OUT" "NEW_FAIL g "
+done
+unset REAL
+cfg envslow <<EOF
+{"commands":[{"name":"g","cmd":"echo ENV_FAIL early; sleep 20","kind":"generic","timeout":1}]}
+EOF
+vr --repo "$REPO" --config "$TMP/cfg_envslow.json" --out "$TMP/out3slow"
+assert_eq "env: 逾時不算環境壞" 1 "$RC"
+assert_contains "env: 逾時照印 killed" "$OUT" "UNPARSED_FAIL g killed"
+cfg envsig <<EOF
+{"commands":[{"name":"g","cmd":"bash $FX/env_down.sh 137","kind":"generic"}]}
+EOF
+vr --repo "$REPO" --config "$TMP/cfg_envsig.json" --out "$TMP/out3sig"
+assert_eq "env: 被 signal 殺掉（137）不算環境壞" 1 "$RC"
 
 # ---------- 3b. generic fail_pattern ----------
 cfg pat <<EOF
@@ -880,6 +941,7 @@ vr --repo "$REPO" --config "$TMP/cfg_skipgo.json" --out "$TMP/out11a"
 assert_eq "skip: go SKIP 無 allow → exit 1" 1 "$RC"
 assert_line "skip: SKIP_FAIL 行" "$OUT" "SKIP_FAIL g TestSkippy"
 assert_line "skip: SKIP_FAIL_TOTAL 摘要" "$OUT" "SKIP_FAIL_TOTAL 1"
+assert_line "skip: 摘要歸沒跑到" "$OUT" "FAIL_SUMMARY 測試失敗 0｜沒跑到 1｜沒跑完 0｜環境壞 0"
 assert_line "skip: RESULT FAIL" "$OUT" "RESULT FAIL"
 assert_contains "skip: 結果表欄位格式不變" "$OUT" "g | 0 | NEW 0 | KNOWN 0 | UNPARSED 0 | SKIP 0 | $TMP/out11a/g.log"
 
@@ -1121,6 +1183,12 @@ vr --repo "$BR" --config "$TMP/cfg_brgen.json" --out "$TMP/out13e" --baseline-re
 assert_eq "baseline: base 跑不出失敗項 → exit 1" 1 "$RC"
 assert_contains "baseline: base UNPARSED 帶原因" "$OUT" "UNPARSED_FAIL br baseline no_items exit=3"
 assert_not_contains "baseline: base UNPARSED 時不吸收" "$OUT" "KNOWN_FAIL"
+cfg brenv <<EOF
+{"commands":[{"name":"br","cmd":"bash $FX/env_down.sh","kind":"generic",$DONE}]}
+EOF
+vr --repo "$BR" --config "$TMP/cfg_brenv.json" --baseline-ref v_boom --out "$TMP/outbrenv"
+assert_eq "baseline: 兩邊都環境壞 → exit 2" 2 "$RC"
+assert_line "baseline: 兩邊都環境壞的摘要" "$OUT" "FAIL_SUMMARY 測試失敗 0｜沒跑到 0｜沒跑完 0｜環境壞 2"
 vr --repo "$BR" --config "$TMP/cfg_brgen.json" --out "$TMP/out13f" --baseline-ref v_noend
 assert_contains "baseline: base 缺完成標記 → 原因 incomplete" "$OUT" "UNPARSED_FAIL br baseline incomplete"
 vr --repo "$BR" --config "$TMP/cfg_brgen.json" --out "$TMP/out13g" --baseline-ref v_killed

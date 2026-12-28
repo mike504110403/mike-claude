@@ -1133,8 +1133,40 @@ class TestSiteGate(FeatureBranchCase):
         git(self.repo, PUSH.split()[1], "-q", "origin", "online")
         self.use_policy(self.policy(self.bare))
 
-    def policy(self, bare, test="online"):
-        return json.dumps({"repos": {local_remote_key(bare): {"test": test, "prod": "m5-prod", "forbidden_bases": [test]}}})
+    def policy(self, bare, test="online", **extra):
+        return json.dumps({"repos": {local_remote_key(bare): {"test": test, "prod": "m5-prod", "forbidden_bases": [test], **extra}}})
+
+    def e2e_row(self, tree_of, kind, detail):
+        folder = os.path.join(self.tmp, "evidence", os.path.basename(self.repo))
+        with open(os.path.join(folder, "e2e.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps({"tree": git(self.repo, "rev-parse", tree_of + "^{tree}"), "kind": kind, "detail": detail}) + "\n")
+
+    def test_test_site_with_a_regression_group_needs_its_run(self):
+        self.merged()
+        self.use_policy(self.policy(self.bare, regression="app-regression"))
+        self.assertDenied(self.push_cmd(), "沒有 verify-run 通過紀錄")
+        self.record(self.repo)
+        self.assertDenied(self.push_cmd(), "沒有回歸組 app-regression 的通過紀錄", "e2e-run --repo")
+        self.assertDenied(f"{PUSH} origin online", "沒有回歸組 app-regression 的通過紀錄")
+        self.e2e_row("HEAD", "run", "app-other http://127.0.0.1 expected=1")
+        self.e2e_row("HEAD~1", "run", "app-regression http://127.0.0.1 expected=1")
+        self.assertDenied(self.push_cmd(), "沒有回歸組")
+        self.e2e_row("HEAD", "run", "app-regression http://127.0.0.1 expected=1")
+        self.assertAllowed(self.push_cmd())
+        self.assertAllowed(self.push_cmd("feature/x", "feature/x"))
+
+    def test_regression_without_a_verify_config_denies(self):
+        self.merged()
+        self.use_policy(self.policy(self.bare, regression="app-regression"))
+        os.remove(self.config_path())
+        self.assertDenied(self.push_cmd(), "要求回歸組 app-regression", "找不到這個 repo 的 verify.json")
+
+    def test_malformed_regression_name_denies(self):
+        self.merged()
+        self.record(self.repo)
+        for name in ("", "../x", 1, ["x"], None):
+            self.use_policy(self.policy(self.bare, regression=name))
+            self.assertDenied(self.push_cmd(), "測試站閘門無法判定")
 
     def use_policy(self, policy):
         shutil.rmtree(os.path.join(self.tmp, "guard-tree"), ignore_errors=True)

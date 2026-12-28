@@ -33,7 +33,7 @@ hosts、codex 另加 /usr/sbin/chown -h、/bin/chmod -h；不執行 repo 裡的�
   install-guards [--prefix DIR] [--codex-dir DIR] codex [--staging DIR]
       Codex 的受管 hook：把 requirements.toml（釘住 hooks 開啟、掛 codex_guard 與寫檔後轉接層）寫到 staging，印已部署版的
       diff 與 root 指令（最後一行），安裝成 <codex-dir>/requirements.toml（root:wheel、0644）。守衛程式共用 guards/ 指向的
-      版本，所以要先裝好含 hooks/codex_guard.py 的版本；掛載指令以 `|| exit 2` 收尾，守衛檔不在時 Codex 的工具一律被擋。
+      版本，所以要先裝好含 hooks/codex_guard.py 的版本；守衛那條設 onFailure = "block"，守衛檔不在或故障時 Codex 的工具一律被擋。
       status 另印一行 `codex: UP-TO-DATE｜STALE <原因…>｜MISSING`，不影響 status 的 exit code
 
 其他錯誤（含 object hash 不符、commit 裡的守衛檔不是一般檔）exit 3。
@@ -315,16 +315,17 @@ def toml_string(text):
     return json.dumps(text, ensure_ascii=False)
 
 
-def codex_hook(event, matcher, command, timeout):
+def codex_hook(event, matcher, command, timeout, *extra):
     return [f"[[hooks.{event}]]", f"matcher = {toml_string(matcher)}", f"[[hooks.{event}.hooks]]", 'type = "command"',
-            f"command = {toml_string(command)}", f"timeout = {timeout}", ""]
+            f"command = {toml_string(command)}", f"timeout = {timeout}", *extra, ""]
 
 
 def codex_text(layout):
     guard, user_hooks = CODEX_GUARD_HOOK, os.path.expanduser(USER_HOOKS)
     lines = ["[features]", "hooks = true", "", "[hooks]",
              f"managed_dir = {toml_string(os.path.join(layout.guards, 'hooks'))}", ""]
-    lines += codex_hook("PreToolUse", guard.matcher, hook_command(layout, guard.script) + " || exit 2", guard.timeout)
+    lines += codex_hook("PreToolUse", guard.matcher, hook_command(layout, guard.script) + " || exit 2", guard.timeout,
+                        'onFailure = "block"')
     for event, hook in CODEX_USER_HOOKS:
         command = f"{HOOK_PYTHON} -B {shell_quoted(os.path.join(user_hooks, hook.script))}"
         lines += codex_hook(event, hook.matcher, command, hook.timeout)
@@ -660,7 +661,8 @@ def codex(layout, staging_root):
 def codex_state(layout, owner_uid):
     if not os.path.lexists(layout.codex):
         return "MISSING"
-    problems = deployed_file_problems(layout.codex, CODEX_NAME, owner_uid)
+    problems = permission_problems("codex-dir", os.stat(layout.codex_dir), owner_uid, READ_EXEC)
+    problems += deployed_file_problems(layout.codex, CODEX_NAME, owner_uid)
     problems = problems or content_problems(CODEX_NAME, read_regular(layout.codex), codex_text(layout).encode())
     return f"STALE {printable(' '.join(problems))}" if problems else "UP-TO-DATE"
 
@@ -699,6 +701,9 @@ def rollback(layout):
         return EXIT_NO_PREVIOUS
     steps = drop_in_steps(layout, layout.version_drop_in(previous)) + [
         f"/bin/ln -sfh {shell_quoted(layout.link_target(previous))} {shell_quoted(layout.guards)}"]
+    if os.path.lexists(layout.codex) and not os.path.isfile(os.path.join(layout.version(previous), "hooks", CODEX_GUARD)):
+        steps.append(f"/bin/rm -f {shell_quoted(layout.codex)}")
+        print(f"注意：前一版沒有 {CODEX_GUARD}，下面的指令會一起移除 {layout.codex}；之後 Codex 沒有守衛，修好後重跑 codex 子命令\n")
     sys.stdout.writelines(terminal_instructions(steps))
     return 0
 

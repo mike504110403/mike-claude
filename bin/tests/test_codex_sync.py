@@ -29,10 +29,12 @@ class CodexSync(unittest.TestCase):
             shutil.copy(ROOT / "skills" / name / "SKILL.md", self.source / "skills" / name)
         self.home.mkdir()
         self.skills.mkdir()
+        self.requirements = base / "requirements.toml"
+        self.requirements.write_text("codex_guard.py")
 
     def run_tool(self, command):
         proc = subprocess.run([sys.executable, str(TOOL), command, "--source", str(self.source), "--codex-home", str(self.home),
-                               "--skills-dir", str(self.skills)], capture_output=True, text=True)
+                               "--skills-dir", str(self.skills), "--requirements", str(self.requirements)], capture_output=True, text=True)
         return proc.returncode, proc.stdout + proc.stderr
 
     def apply(self):
@@ -50,6 +52,29 @@ class CodexSync(unittest.TestCase):
         self.assertTrue(text.startswith((self.source / "CLAUDE.md").read_text().rstrip("\n")))
         self.assertIn("在 Codex 執行時的對照", text)
         self.assertEqual((self.skills / "work").resolve(), self.source / "skills/work")
+
+    def test_refuses_until_the_guard_is_mounted(self):
+        (self.home / "hooks.json").write_text("{}")
+        for prepare in (self.requirements.unlink, lambda: self.requirements.write_text("[features]")):
+            prepare()
+            for command in ("check", "apply"):
+                code, out = self.run_tool(command)
+                self.assertEqual(code, 1)
+                self.assertIn("codex_guard", out)
+            self.assertEqual([p.name for p in self.home.iterdir()], ["hooks.json"])
+
+    def test_rerun_after_a_partial_failure_keeps_other_hooks(self):
+        hooks = {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "node other.cjs"}]}],
+                           "PreToolUse": [{"hooks": [{"type": "command", "command": f"python3 {self.home}/hooks/bash_guard.py"}]}]}}
+        (self.home / "hooks.json").write_text(json.dumps(hooks))
+        (self.skills / "feature").mkdir()
+        self.skills.chmod(0o555)
+        try:
+            self.assertNotEqual(self.run_tool("apply")[0], 0)
+        finally:
+            self.skills.chmod(0o755)
+        self.apply()
+        self.assertEqual(json.loads((self.home / "hooks.json").read_text()), {"hooks": {"Stop": hooks["hooks"]["Stop"]}})
 
     def test_check_does_not_write(self):
         self.run_tool("check")

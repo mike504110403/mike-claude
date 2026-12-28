@@ -12,7 +12,9 @@
 | `trust-dir` | 略過 |
 | 專案的 `CLAUDE.md` | Codex 不會自動載入：動工前自己讀 repo 根與改動目錄的 `CLAUDE.md` |
 
-- **守衛核准**：Codex 沒有問卷核准。「守衛核准」段的 `核准` 題目不適用；被擋的動作一律把指令交 Mike 在終端機執行，Mike 在對話裡說「可以」也不重試。
-- **ask 等於擋**：nginx、`reset --hard`、`checkout --`、遞迴刪除、測試站以外會產生 merge commit 的合併，在 Codex 會直接被擋，同樣交 Mike。
+- **守衛核准**：Codex 沒有問卷核准。「守衛核准」段的 `核准` 題目不適用；擋下的原因寫「請大腦先…」「改用…」就照做後重跑；寫「交 Mike」「請 Mike」就把指令交 Mike 在終端機執行，Mike 在對話裡說「可以」也不重試。
+- **ask 等於擋**：nginx、`reset --hard`、`checkout --`／`restore`、遞迴刪除、`find -delete`、名稱含 push／deploy／release／publish 的 script、測試站以外會產生 merge commit 的合併，在 Codex 會直接被擋，同樣交 Mike。
+- **守衛不在**（`git push --force /nonexistent/x HEAD:probe` 沒被 hook 擋）→ 上列動作一律不做、交 Mike，並請他照 /guards 修。連 `git status` 都被擋，多半是這個對話的起始目錄（worktree）已被刪，換新對話。
+- 沙箱是 workspace-write 時，寫 `~/.claude/evidence`、`~/.claude/state` 與主 checkout 的 `.git` 要先申請提權，不改寫到別處。
 - 不開互動 shell，不從 JS REPL 執行系統指令；每個動作用一條完整指令，讓守衛看得到。
 - 計畫卡、驗收、審查、`verify-run`、`lane`、需求檔、`wip.md`、`ledgers` 與 Claude 共用同一份，不另存 `~/.codex/ledgers`。

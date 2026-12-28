@@ -936,9 +936,14 @@ def codex_cases(root):
     check(proc.returncode == 2, f"守衛檔不在 → exit 2 擋下（got {proc.returncode}）")
     check(box.install(box.first), "裝守衛")
     proc = shell_hook(hook, payload)
-    check(proc.returncode == 0 and force_push_denied(proc), f"裝好後 force push 被擋（got {proc.returncode} {proc.stdout!r}）")
+    check(proc.returncode == 2 and DENY_REASON in proc.stderr, f"裝好後 force push 被擋（got {proc.returncode} {proc.stderr!r}）")
+    check(text.count('onFailure = "block"') == 1 and text.index("codex_guard.py") < text.index("onFailure") < text.index("branch_policy_guard.py"),
+          "只有守衛那條設 onFailure = block")
     check("先貼 stage" not in box.run("codex", "--staging", box.staging).stdout, "守衛已裝就不再提醒")
 
+    os.chmod(box.codex_dir, 0o777)
+    check("codex-dir:group/other可寫" in codex_line(box, box.first), "目錄可被改寫 → STALE")
+    os.chmod(box.codex_dir, 0o755)
     os.chmod(installed, 0o666)
     check("group/other可寫" in codex_line(box, box.first), "已部署檔可被改寫 → STALE")
     os.chmod(installed, 0o644)
@@ -947,6 +952,23 @@ def codex_cases(root):
     os.remove(installed)
     os.symlink("/dev/null", installed)
     check(codex_line(box, box.first) == "codex: STALE requirements.toml:symlink", "symlink → STALE")
+
+
+def codex_rollback(root):
+    box = Sandbox(root)
+    installed = os.path.join(box.codex_dir, "requirements.toml")
+    check(box.install(box.first), "裝第一版")
+    git(box.repo, "commit", "-q", "--allow-empty", "-m", "v2")
+    second = git(box.repo, "rev-parse", "HEAD")
+    check(box.install(second), "裝第二版")
+    run_as_user(without_chown(root_command(box.run("codex", "--staging", box.staging).stdout)))
+    check(installed not in box.run("rollback").stdout, "前一版有 codex_guard → rollback 不動 Codex 設定")
+    old_hooks = box.version(box.first)
+    os.chmod(os.path.join(old_hooks, "hooks"), 0o755)
+    os.remove(os.path.join(old_hooks, "hooks", "codex_guard.py"))
+    p = box.run("rollback")
+    check("Codex 沒有守衛" in p.stdout and run_as_user(root_command(p.stdout)).returncode == 0 and not os.path.exists(installed),
+          "前一版沒有 codex_guard → 提醒並一起移除 Codex 設定，Codex 不會整個被擋")
 
 
 def vm_list_path_shared_with_remote_guard():
@@ -962,6 +984,7 @@ def main():
         vm_list_path_shared_with_remote_guard()
         hosts_cases(os.path.join(root, "hosts"))
         codex_cases(os.path.join(root, "codex"))
+        codex_rollback(os.path.join(root, "codex-rollback"))
         box = Sandbox(os.path.join(root, "main"))
         first_install(box)
         restage_upgrade_rollback(box)

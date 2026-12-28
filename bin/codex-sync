@@ -2,8 +2,9 @@
 """codex-sync — 讓這台機器的 Codex 使用 ~/.claude 的規則、skill 與角色。
 
   codex-sync check [--source DIR]   比對，不同步逐條印 DRIFT 並 exit 1；一致印 IN-SYNC
-  codex-sync apply [--source DIR]   套用；被換掉的檔案先移到 <codex-home>/backups/claude-align-<時間>/
+  codex-sync apply [--source DIR]   套用；被換掉的檔案先備份到 <codex-home>/backups/claude-align-<時間>/，中途失敗可直接重跑
 
+- 受管守衛（--requirements，預設 /etc/codex/requirements.toml）沒掛上時 check 報 DRIFT、apply 直接拒絕：舊守衛不能先拆。
 - AGENTS.md：CLAUDE.md 接 codex/claude-adapter.md，超過 32 KiB（Codex 讀專案文件的預設上限）就拒絕。
 - skill：<skills-dir>/<名稱> 連到 <source>/skills/<名稱>；RETIRED_SKILLS 移除；其他來源的 skill 不碰。
 - 角色：agents/*.md 轉成 agents/<名稱>.toml；RETIRED_AGENTS 移除；其他角色不碰。
@@ -16,12 +17,12 @@ import os
 import re
 import shutil
 import sys
-import time
+import tempfile
 from pathlib import Path
 
 MAX_AGENTS_BYTES = 32 * 1024
-RETIRED_SKILLS = ("brief", "bug", "code-review", "diagnosing-bugs", "feature", "mega", "quick", "review-chain", "ship", "solo",
-                  "tdd", "verify")
+RETIRED_SKILLS = ("brief", "bug", "code-review", "diagnosing-bugs", "feature", "mega", "pdf", "quick", "review-chain", "ship",
+                  "solo", "statusline-switch", "tdd", "verify")
 RETIRED_AGENTS = ("brief-reviewer", "janitor", "scout-read", "scout-trace", "ui-reviewer")
 RETIRED_HOOK_EVENTS = ("PreToolUse", "SubagentStart")
 FRONTMATTER = re.compile(r"\A---\n(.*?)\n---\n(.*)\Z", re.S)
@@ -95,21 +96,35 @@ class Plan:
                 [f"DRIFT {p} 應移除" for p in self.removals])
 
 
+def guarded(requirements):
+    return requirements.is_file() and "codex_guard.py" in requirements.read_text()
+
+
 def apply(plan, home, skills):
-    backup = home / "backups" / time.strftime("claude-align-%Y%m%d-%H%M%S")
-    for path in [*plan.files, *plan.links, *plan.removals]:
-        if os.path.lexists(path):
-            inside = path.relative_to(skills) if skills in path.parents else path.relative_to(home)
-            kept = backup / ("skills" if skills in path.parents else "codex-home") / inside
-            kept.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(path), str(kept))
+    (home / "backups").mkdir(parents=True, exist_ok=True)
+    backup = Path(tempfile.mkdtemp(prefix="claude-align-", dir=home / "backups"))
+    print(f"備份：{backup}", flush=True)
+
+    def kept(path):
+        inside = path.relative_to(skills) if skills in path.parents else path.relative_to(home)
+        target = backup / ("skills" if skills in path.parents else "codex-home") / inside
+        target.parent.mkdir(parents=True, exist_ok=True)
+        return target
+
     for path, text in plan.files.items():
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text)
+        if os.path.lexists(path):
+            shutil.copy2(path, kept(path), follow_symlinks=False)
+        fresh = path.with_name(path.name + ".codex-sync")
+        fresh.write_text(text)
+        os.replace(fresh, path)
+    for path in plan.removals:
+        shutil.move(str(path), str(kept(path)))
     for path, target in plan.links.items():
         path.parent.mkdir(parents=True, exist_ok=True)
+        if os.path.lexists(path):
+            shutil.move(str(path), str(kept(path)))
         path.symlink_to(target)
-    return backup
 
 
 def main():
@@ -118,8 +133,12 @@ def main():
     parser.add_argument("--source", default="~/.claude")
     parser.add_argument("--codex-home", default=os.environ.get("CODEX_HOME") or "~/.codex")
     parser.add_argument("--skills-dir", default="~/.agents/skills")
+    parser.add_argument("--requirements", default="/etc/codex/requirements.toml")
     args = parser.parse_args()
     source, home, skills = (Path(os.path.abspath(os.path.expanduser(p))) for p in (args.source, args.codex_home, args.skills_dir))
+    if not guarded(Path(args.requirements)):
+        print(f"DRIFT {args.requirements} 沒有掛 codex_guard：先照 /guards「部署」裝好守衛再同步")
+        return 1
     drift = Plan(source, home, skills).drift()
     if not drift:
         print("IN-SYNC")
@@ -128,9 +147,8 @@ def main():
     if args.command == "check":
         print("請跑 codex-sync apply")
         return 1
-    backup = apply(Plan(source, home, skills), home, skills)
+    apply(Plan(source, home, skills), home, skills)
     left = Plan(source, home, skills).drift()
-    print(f"備份：{backup}")
     print("\n".join(left) if left else "APPLIED，IN-SYNC")
     return 1 if left else 0
 

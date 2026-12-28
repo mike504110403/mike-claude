@@ -4,7 +4,7 @@ Claude Code + tmux 的個人工作流設定：lane 化派工流程（direct/disp
 
 ## Codex
 
-macOS 上的 Codex 與 Claude 共用同一份規則、skills 與守衛：`bin/codex-sync check` 看差異、`apply` 套用，守衛由 `bin/install-guards codex` 部署。以下是 Windows 用的獨立版本，來源放在 [`codex/`](codex/README.md)，在同一個 repo 版控。它使用 Codex 原生 subagents、受管理的 worktree、diff review 與 sandbox/approval，保留任務範圍、驗收與 push 授權紀律；五條 lane 的細節按 Codex 執行方式編寫。
+macOS 上的 Codex 與 Claude 共用同一份規則、skills 與守衛：先由 `bin/install-guards codex` 部署守衛，再用 `bin/codex-sync check` 看差異、`apply` 套用。以下是 Windows 用的獨立版本，來源放在 [`codex/`](codex/README.md)，在同一個 repo 版控。它使用 Codex 原生 subagents、受管理的 worktree、diff review 與 sandbox/approval，保留任務範圍、驗收與 push 授權紀律；五條 lane 的細節按 Codex 執行方式編寫。
 
 ```bash
 # 先檢查預計部署內容（不寫檔）

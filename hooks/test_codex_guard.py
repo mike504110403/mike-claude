@@ -23,14 +23,19 @@ def run(data, directory=HERE, script="codex_guard.py", env=None):
     raw = data if isinstance(data, bytes) else json.dumps(data).encode()
     proc = subprocess.run([sys.executable, "-I", "-S", "-B", os.path.join(directory, script)], input=raw,
                           capture_output=True, timeout=40, env=dict(os.environ, **(env or {})))
+    if proc.returncode == 2:
+        return 2, Denied(proc.stderr.decode())
     text = proc.stdout.decode().strip()
     return proc.returncode, json.loads(text) if text else None
 
 
+class Denied(str):
+    pass
+
+
 def reason_of(output):
-    body = output["hookSpecificOutput"]
-    assert body["permissionDecision"] == "deny", body
-    return body["permissionDecisionReason"]
+    assert isinstance(output, Denied), output
+    return output
 
 
 def bash(command, cwd="/tmp"):
@@ -49,7 +54,13 @@ class RealGuards(unittest.TestCase):
     def test_dangerous_commands_are_denied(self):
         for command in ("rm -rf /tmp/x", "git push --force origin x", "git push origin HEAD:m5-prod", "glab mr merge 12",
                         "go run ./cmd/migrate up", "git stash pop"):
-            self.assertIn("交 Mike", reason_of(bash(command)), command)
+            self.assertNotIn("故障", reason_of(bash(command)), command)
+
+    def test_only_what_needs_mike_is_handed_over(self):
+        handed = "交 Mike 在終端機"
+        for command in ("git add .", "git push origin HEAD:x", "bash"):
+            self.assertNotIn(handed, reason_of(bash(command)), command)
+        self.assertIn(handed, reason_of(patch(f"*** Update File: {HOME}/.claude/settings.json", "-a", "+b")))
 
     def test_ask_becomes_deny(self):
         for command in ("git reset --hard HEAD~1", "nginx -s reload", "git checkout -- a.txt", "rm -r /tmp/x"):
@@ -61,13 +72,17 @@ class RealGuards(unittest.TestCase):
         self.assertNotIn(OFFER_MARK, reason_of(patch(f"*** Update File: {HOME}/.claude/settings.json", "-a", "+b")))
 
     def test_interactive_shell_is_denied(self):
-        for command in ("bash", "zsh -il", "/bin/sh", "exec bash --login"):
+        for command in ("bash", "zsh -il", "/bin/sh", "exec bash --login", "bash --norc", "zsh -f", "cd /tmp && bash", "env bash",
+                        "TERM=dumb bash", "bash;", "bash 2>&1", "tcsh", "bash -o vi"):
             self.assertIn("互動 shell", reason_of(bash(command)), command)
-        self.assertIsNone(bash("bash -c 'echo hi'"))
+        for command in ("bash -c 'echo hi'", "bash a.sh", "zsh --version", "ls a.sh", "echo bash", "git add bin/x.sh"):
+            self.assertIsNone(bash(command), command)
 
     def test_patch_inside_shell_is_denied(self):
         command = "apply_patch <<'P'\n*** Begin Patch\n*** Add File: a\n+x\n*** End Patch\nP"
-        self.assertIn("apply_patch 工具", reason_of(bash(command)))
+        for shell in (command, "apply_patch < a.patch", "cat a.patch | apply_patch", "cd /tmp && apply_patch a"):
+            self.assertIn("apply_patch 工具", reason_of(bash(shell)), shell)
+        self.assertIsNone(bash("grep -rn apply_patch hooks"))
 
     def test_patch_to_protected_paths(self):
         settings = f"{HOME}/.claude/settings.json"
@@ -85,12 +100,20 @@ class RealGuards(unittest.TestCase):
         self.assertIsNone(patch("*** Add File: /tmp/a.txt", "+*** Update File: /etc/nginx/x is only text"))
 
     def test_undecidable_patch_is_denied(self):
-        self.assertIn("無法判定", reason_of(patch("+x")))
-        self.assertIn("無法判定", reason_of(patch("*** Rename File: /tmp/a")))
-        self.assertIn("無法判定", reason_of(run(payload("apply_patch", {"command": None}))[1]))
+        self.assertIn("標準格式", reason_of(patch("+x")))
+        self.assertIn("標準格式", reason_of(patch("*** Rename File: /tmp/a")))
+        self.assertIn("不是字串", reason_of(run(payload("apply_patch", {"command": None}))[1]))
+        self.assertIsNone(patch("*** Update File: /tmp/a.md", " *** Update notes ***", "-a", "+b"))
+
+    def test_large_patch(self):
+        def files(count):
+            return [line for i in range(count) for line in (f"*** Add File: /tmp/many/{i}", "+x")]
+        self.assertIsNone(patch(*files(100)))
+        self.assertIn("請拆開", reason_of(patch(*files(101))))
 
     def test_js_repl(self):
-        self.assertIn("JS REPL", reason_of(run(payload("mcp__node_repl__js", {"code": "require('child_process')"}))[1]))
+        for code in ("require('child_process')", "fs.writeFileSync('/Users/x/.claude/settings.json', '')"):
+            self.assertIn("JS REPL", reason_of(run(payload("mcp__node_repl__js", {"code": code}))[1]))
         self.assertIsNone(run(payload("mcp__node_repl__js", {"code": "1+1"}))[1])
 
     def test_mcp_answering_for_mike_is_denied(self):
@@ -100,7 +123,7 @@ class RealGuards(unittest.TestCase):
 
     def test_bad_payload_is_denied(self):
         for raw in (b"", b"not json", b"[]", b'{"tool_name": "Bash"}', b"\xff"):
-            self.assertIn("無法判定", reason_of(run(raw)[1]), raw)
+            self.assertIn("故障", reason_of(run(raw)[1]), raw)
 
 
 class StubbedDirectory(unittest.TestCase):
@@ -124,13 +147,27 @@ class FakeGuards(StubbedDirectory):
     def test_broken_guard_is_denied(self):
         for code in ("raise SystemExit(1)", "raise SystemExit(2)", "print('not json')", "print('{}')", "syntax error",
                      "print('{\"hookSpecificOutput\": {\"permissionDecision\": \"defer\", \"permissionDecisionReason\": \"\"}}')"):
-            self.assertIn("無法判定", reason_of(self.decide(code)), code)
+            self.assertIn("故障", reason_of(self.decide(code)), code)
 
     def test_missing_guard_is_denied(self):
-        self.assertIn("無法判定", reason_of(run(payload("Bash", {"command": "echo hi"}), self.temp.name)[1]))
+        self.assertIn("故障", reason_of(run(payload("Bash", {"command": "echo hi"}), self.temp.name)[1]))
 
     def test_slow_guard_is_denied_before_the_hook_times_out(self):
         self.assertIn("TimeoutExpired", reason_of(self.decide("import time; time.sleep(30)")))
+
+    def test_total_time_is_capped(self):
+        path = os.path.join(self.temp.name, "codex_guard.py")
+        with open(path) as f:
+            code = f.read()
+        self.stub("codex_guard.py", code.replace("TOTAL_SECONDS = 18", "TOTAL_SECONDS = 1"))
+        self.assertIn("超過 1 秒", reason_of(self.decide("import time; time.sleep(4)")))
+
+    def test_shell_profile_noise_does_not_open_the_gate(self):
+        self.stub("bash_guard.py", "print('{\"hookSpecificOutput\": {\"permissionDecision\": \"deny\", \"permissionDecisionReason\": \"why\"}}')")
+        command = f"echo profile noise; {sys.executable} -I {os.path.join(self.temp.name, 'codex_guard.py')} || exit 2"
+        proc = subprocess.run(["/bin/sh", "-c", command], input=json.dumps(payload("Bash", {"command": "echo hi"})).encode(),
+                              capture_output=True, timeout=40)
+        self.assertEqual((proc.returncode, proc.stderr.decode().strip()), (2, "why"))
 
     def test_allow_and_silence_have_no_opinion(self):
         self.assertIsNone(self.decide(""))

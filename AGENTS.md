@@ -15,7 +15,7 @@
 - 使用當前 runtime 提供的 subagents、worktree、review 與 approval 能力；CLI 的 fallback 要明確記錄。不要以改名的方式搬用 Claude 的 teammate、trust-dir、cmux 或模型名稱。
 - `codex/assets/AGENTS.md` 是 Windows 版要部署的規則資產；本檔只指導來源專案的開發，不代表已安裝或已核准 live hooks。
 - Hook 接口遵照官方 canonical payload。對 `apply_patch` 解析 patch 指令，不能只找 `file_path`；不回傳尚未支援的 `permissionDecision: "ask"`。
-- 安裝器預設 dry-run；明確套用前先完成衝突檢查，替換既有資產需要可還原備份。只能管理本套資產，保留其他 config、MCP、plugins、model 與 runtime 資料。Hook 定義需經 Codex 的 trust review。
+- 以下指 Windows 版 `codex/install.py`；Mac 用受管 hook（免 trust），套用順序見 /guards「部署」。安裝器預設 dry-run；明確套用前先完成衝突檢查，替換既有資產需要可還原備份。只能管理本套資產，保留其他 config、MCP、plugins、model 與 runtime 資料。Hook 定義需經 Codex 的 trust review。
 
 ## 驗收
 

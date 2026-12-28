@@ -553,11 +553,21 @@ PYTHON_IMPORT = re.compile(r"\bfrom\s+([\w.]+)\s+import\b|\bimport\s+([^\n;]+)")
 PYTHON_READING_MODULES = frozenset({"json", "sys", "re", "os", "os.path", "collections", "itertools", "functools", "glob", "pathlib",
                                     "datetime", "time", "hashlib", "math", "csv", "ast", "textwrap", "pprint", "difflib",
                                     "statistics", "string", "typing"})
-FILE_RUNNERS = SCRIPT_EVALUATORS | {"make", "just", "task", "ssh"}
+INERT_HEADS = frozenset({"for", "done", "fi", "esac", "}", ")", "true", "false", ":", "set", "unset", "export", "local", "shift", "wait",
+                         "sleep", "exit", "return", "break", "continue", "read", "date", "seq", "ps", "lsof", "curl", "tsc"})
+STARTS_PROGRAMS = frozenset({"vim", "vi", "nvim", "nano", "emacs", "code", "subl", "open", "less", "more", "gsed"})
+STARTS_PROGRAM_FLAGS = ("--pre", "--compress-program", "--use-compress-program")
+INERT_GIT = frozenset({"status", "diff", "log", "show", "add", "commit", "merge", "fetch", "pull", "push", "checkout", "switch",
+                       "restore", "reset", "worktree", "branch", "tag", "rev-parse", "rev-list", "ls-files", "ls-remote",
+                       "ls-tree", "merge-base", "cat-file", "grep", "apply", "rm", "mv", "cherry-pick", "revert", "describe",
+                       "for-each-ref", "blame", "shortlog", "remote", "stash", "check-ignore", "symbolic-ref"})
+GIT_HOOK_PATH = re.compile(r"(?:^|/)(?:\.git/(?:hooks|config)|\.husky)(?:/|$)")
+SWAPS_PROGRAMS = re.compile(r"\w*PATH|IFS|PS4|PROMPT_COMMAND|SHELL")
+PYTHON_CHECK_MODULES = frozenset({"py_compile", "json.tool"})
 PYTHON_EDITING_MODULES = PYTHON_READING_MODULES | {"io", "shutil", "unicodedata", "copy", "uuid", "base64", "argparse",
                                                    "tempfile", "dataclasses", "decimal", "enum"}
 PYTHON_RUNNING_NAMES = frozenset({"exec", "eval", "compile", "getattr", "globals", "locals", "vars", "breakpoint"})
-PYTHON_RUNNING_ATTRIBUTE = re.compile(r"system|popen|Popen|modules|_?(?:os|sys)|exec[vl]\w*|(?:posix_)?spawn\w*|fork\w*")
+PYTHON_RUNNING_ATTRIBUTE = re.compile(r"system|popen|Popen|modules|builtins|_?(?:os|sys)|eval|exec\w*|(?:posix_)?spawn\w*|fork\w*")
 PYTHON_PLAIN_DUNDERS = frozenset({"__file__", "__name__"})
 OS_EDITING_ATTRIBUTES = frozenset({"path", "environ", "getcwd", "getenv", "listdir", "walk", "scandir", "stat", "sep", "fspath",
                                    "makedirs", "mkdir", "remove", "rename", "replace", "unlink", "linesep"})
@@ -1875,6 +1885,7 @@ class Segment(NamedTuple):
     runs_here: bool = True
     wrapped: bool = False
     chdirs: tuple = ()
+    entered: tuple = ()
     cwds: tuple = ()
     piped: bool = False
 
@@ -2435,7 +2446,7 @@ def segments_of(parts, cwd, depth, cdpath):
         if inner is None:
             opaque.append(script.text)
             continue
-        found += [s._replace(nested=True, runs_here=s.runs_here and script.runs_here, chdirs=script.chdirs + s.chdirs)
+        found += [s._replace(nested=True, runs_here=s.runs_here and script.runs_here, entered=script.chdirs + s.entered)
                   for s in inner.segments]
         opaque += inner.opaque
     return Expansion(split.segments, split.separators, found, opaque)
@@ -2585,10 +2596,10 @@ def possible_words(word, segment, parsed, depth=EXPANSION_DEPTH):
             done.add(home)
             continue
         values = variable_values(found.group(1) or found.group(2), segment, parsed, depth)
-        if values is None or any(re.search(r"\s", value) for value in values) or \
-                (found.group(2) and re.match(r":[A-Za-z]", current[found.end():])):
+        if values is None or (found.group(2) and re.match(r":[A-Za-z]", current[found.end():])):
             return None
-        pending += [current[:found.start()] + value + current[found.end():] for value in values]
+        pending += [current[:found.start()] + piece + current[found.end():]
+                    for value in values for piece in {value, *value.split()}]
         if len(pending) + len(done) > VALUE_LIMIT:
             return None
     return done
@@ -2625,7 +2636,7 @@ def rebound_unseen(name, bare):
     """賦值與單變數 `for` 以外會改到變數的寫法。"""
     word = rf"\b{re.escape(name)}\b"
     return bool(re.search(rf"\b(?:{VARIABLE_BINDERS})\b[^;&|\n]*{word}|\bprintf\s+-v\s*{word}|{word}\+=|"
-                          rf"\bfor\s+\w+\s+(?!in\b)[^;\n]*{word}|\bfunction\b", bare))
+                          rf"\bfor\s+\w+\s+(?!in\b)[^;\n]*{word}|(?:^|[;&|({{\n])\s*function\s", bare))
 
 
 def variable_values(name, segment, parsed, depth):
@@ -2731,8 +2742,14 @@ def settle_segments(expansion, cwd, cdpath, exported):
         done = id(segment) in settled_ids
         assigns = {**exported, **segment.assigns} if is_git(segment) else segment.assigns
         result[id(segment)] = segment._replace(cwd=segment.cwd if done else None, assigns=assigns,
-                                               cwds=(segment.cwd,) if done else chdir_from(candidates, segment.chdirs))
+                                               cwds=(segment.cwd,) if done else
+                                               chdir_from(entered_from(candidates, segment.entered), segment.chdirs))
     return result
+
+
+def entered_from(candidates, entered):
+    """外層 `env -C` 之後才跑的內層腳本：起點換到那個目錄，內層自己的 cd 仍可能去任何候選。"""
+    return candidates | set(chdir_from(candidates, entered)) if entered else candidates
 
 
 def chdir_from(bases, chdirs):
@@ -4177,22 +4194,8 @@ def writes_script_with_migration(segment, scope):
     written = {os.path.normpath(r.target) for r in segment.redirects if writes_file(r)} & scope.scripts_run
     if not written:
         return False
-    python_only = written <= python_scripts(scope.parsed)
-    bodies = [doc.body for doc in scope.parsed.heredocs.fed
-              if not (python_only and python_edits_only(doc.body, scope.parsed))]
-    return any(map(migration_text, [segment_text(segment)] + bodies))
-
-
-def python_scripts(parsed):
-    """只被 python 當腳本跑的檔。"""
-    by_python, otherwise = set(), set()
-    for segment in parsed.segments:
-        head, name = head_of(segment), interpreter_name(head_of(segment))
-        operand = {os.path.normpath(word) for word in operands(segment.words[1:])[:1]}
-        by_python |= operand if name == "python" else set()
-        otherwise |= operand if head in SCRIPT_EVALUATORS or (name and name != "python") else set()
-        otherwise |= {os.path.normpath(word) for word in segment.words[:1]}
-    return by_python - otherwise
+    texts = [segment_text(segment)] + [doc.body for doc in scope.parsed.heredocs.fed]
+    return any(map(migration_text, texts)) and not only_moves_text(scope.parsed)
 
 
 def segment_migrates(segment, scope, origin=None):
@@ -4212,32 +4215,79 @@ def segment_migrates(segment, scope, origin=None):
 
 
 def loop_over_exempt(segment, scope):
-    """`for x in …` 的字本身不執行；用到 x 的段全都豁免、輸出與寫出的檔沒有被執行、也沒流進 heredoc 時才算資料。"""
-    parsed = scope.parsed
-    if segment.words[:1] != ["for"] or segment.words[2:3] != ["in"] or parsed.opaque or scope.output_executed:
+    """`for x in …` 的字本身不執行；整條指令沒有任何一段會跑別的東西時才算資料。"""
+    return segment.words[:1] == ["for"] and segment.words[2:3] == ["in"] and only_moves_text(scope.parsed)
+
+
+def only_moves_text(parsed):
+    """白名單：每一段都確定只讀檔、改檔、控制流程或檢查程式碼，或是跑證明過不能執行程式的 python。寫出的檔、迴圈的字與
+    heredoc 內文轉幾手都不會被執行；任一段看不出在跑什麼就不算。"""
+    if not parsed.parsable or parsed.opaque:
         return False
-    reference = re.compile(rf"\$\{{?{re.escape(segment.words[1])}\b")
-    if any(doc.expands and reference.search(doc.body) for doc in parsed.heredocs.fed):
+    scripts = heredoc_files(parsed)
+    return all(inert(segment, parsed, scripts) for segment in parsed.segments)
+
+
+def inert(segment, parsed, scripts):
+    head, args = head_of(segment) if segment.words else "", segment.words[1:]
+    if segment.forwarded is not None or changes_what_runs(segment, head, args):
         return False
-    users = [other for other in parsed.segments if other is not segment and reference.search(other.source)]
-    return not any(other.nested or changes_directory(other) or runs_written_file(other, parsed) for other in users) and \
-        all(map(migration_exempt, users))
+    if not segment.words:
+        return True
+    if interpreter_name(head) == "python":
+        return python_segment_inert(segment, parsed, scripts)
+    if head in INERT_HEADS or gate_evidence_by_variable(segment, parsed):
+        return True
+    if head in STARTS_PROGRAMS or has_flag(args, STARTS_PROGRAM_FLAGS):
+        return False
+    if head == "git" and git_call(segment).subcommand not in INERT_GIT:
+        return False
+    return migration_exempt(segment) and not runs_clean_tests(head, args)
 
 
-def written_names(segment):
-    written = [r.target for r in segment.redirects if writes_file(r)]
-    return {os.path.basename(path) for path in written + (operands(segment.words[1:]) if head_of(segment) == "tee" else [])}
+def changes_what_runs(segment, head, args):
+    """改到「之後的指令會執行什麼」：PATH 與執行類環境變數，或寫進 git hook 與 git 設定。"""
+    named = args if head in EXPORTERS | {"read"} else args[:1] if head == "for" else []
+    names = list(segment.assigns) + [word.partition("=")[0] for word in named]
+    if any(SWAPS_PROGRAMS.fullmatch(name) or EXEC_ENVIRONMENT.fullmatch(name) for name in names) or \
+            any(assignment_runs_migration(name, value) for name, value in segment.assigns.items()):
+        return True
+    return any(GIT_HOOK_PATH.search(path) for path in args + [r.target for r in segment.redirects])
 
 
-def written_file_runners(segment, parsed):
-    """同一條指令裡拿這一段寫出的檔去跑的段：檔名（不看目錄）出現在不豁免的段裡就算。"""
-    names = written_names(segment) - {"", "null"}
-    return [other for other in parsed.segments if other is not segment and other.words and not migration_exempt(other) and
-            names & {os.path.basename(word) for word in other.words + [r.target for r in other.redirects if "<" in r.op]}]
+def python_segment_inert(segment, parsed, scripts):
+    args = segment.words[1:]
+    inline = inline_code(segment)
+    if inline:
+        return all(map(python_cannot_run, inline))
+    if args[:1] == ["-m"]:
+        return args[1:2] and args[1] in PYTHON_CHECK_MODULES
+    script = operands(args)[:1]
+    if script in ([], ["-"]):
+        bodies = [doc.body for doc in parsed.heredocs.fed if interpreter_name(doc.receiver) == "python"]
+        return any("<<" in r.op for r in segment.redirects) and bool(bodies) and all(map(python_cannot_run, bodies))
+    bodies = scripts.get(os.path.normpath(script[0]))
+    return bool(bodies) and all(map(python_cannot_run, bodies)) and not rewritten(script[0], segment, parsed)
 
 
-def runs_written_file(segment, parsed):
-    return bool(written_file_runners(segment, parsed))
+def heredoc_files(parsed):
+    """`cat > 檔 <<E` 直接寫出的檔與內文；段與內文對不上時回空的。"""
+    writers = [segment for segment in parsed.segments for r in segment.redirects if "<<" in r.op and r.op != "<<<"]
+    if len(writers) != len(parsed.heredocs.fed):
+        return {}
+    files = {}
+    for segment, doc in zip(writers, parsed.heredocs.fed):
+        for redirect in segment.redirects:
+            if writes_file(redirect):
+                files.setdefault(os.path.normpath(redirect.target), []).append(doc.body if segment.words == ["cat"] else "(")
+    return files
+
+
+def rewritten(script, runner, parsed):
+    """寫出後又被別段提到（sed -i、mv、cp、tee）：內容不再是那份 heredoc。"""
+    name = os.path.basename(script)
+    return any(name in {os.path.basename(word) for word in other.words} and head_of(other) not in READONLY_CMDS | {"rm"} and
+               interpreter_name(head_of(other)) != "python" for other in parsed.segments if other is not runner)
 
 
 def gate_evidence_by_variable(segment, parsed):
@@ -4256,13 +4306,6 @@ def pipe_receivers(segments):
 
 def executes_piped_output(parsed):
     return any(not migration_exempt(receiver) for receiver in pipe_receivers(parsed.segments))
-
-
-def python_edits_only(code, parsed):
-    """只 import 讀寫文字用的模組、沒有任何執行程式的途徑，同一條指令也沒另外跑它提到或看不出的檔：碼裡的字都是資料。"""
-    scripts = {os.path.basename(path) for path in scripts_run(parsed) if "/" in path or "." in path}
-    return not any(map(runs_other_files, parsed.segments)) and not any(name in code for name in scripts) and \
-        python_cannot_run(code)
 
 
 @functools.lru_cache(maxsize=64)
@@ -4295,18 +4338,10 @@ def plain_name(name):
     return not name.startswith("__") or name in PYTHON_PLAIN_DUNDERS
 
 
-def runs_other_files(segment):
-    """會跑別的檔、又看不出跑了什麼的段。"""
-    return head_of(segment) in FILE_RUNNERS or segment.forwarded is not None or \
-        bool(segment.words and container_call(segment.words)) or container_cli(segment.words or [""])[1][:1] == ["cp"] and \
-        command_name(segment.words[0]) in CONTAINER_CLIS
-
-
 def fed_body_migrates(doc, output_executed, parsed):
     if interpreter_name(doc.receiver):
         return code_runs_migration(doc.body) and \
-            not (interpreter_name(doc.receiver) == "python" and not doc.substituted and not output_executed and
-                 python_edits_only(doc.body, parsed))
+            not (interpreter_name(doc.receiver) == "python" and not doc.substituted and only_moves_text(parsed))
     if doc.receiver in MIGRATION_EXEMPT_HEADS and not output_executed:
         return False
     return migration_text(doc.body)
@@ -4527,26 +4562,18 @@ def hard_block(segment):
 
 
 def effective_length(cmd):
-    """只當資料的 heredoc 內文不算長度；會在同一條指令裡執行、而看不出只是改檔的內文照算。總長超過 MAX_FED_CMD 一律算
-    超長。"""
+    """整條指令只搬文字（only_moves_text）時 heredoc 內文不算長度；只流進 git 的一律不算；提到 ~/.claude 受保護檔或對話紀錄
+    的照算。總長超過 MAX_FED_CMD 一律算超長。"""
     if len(cmd) <= MAX_CMD or len(cmd) > MAX_FED_CMD:
         return len(cmd)
     parsed = parse(cmd, None)
-    if not parsed.parsable:
-        return len(cmd)
-    writers = [segment for segment in parsed.segments if any("<<" in r.op for r in segment.redirects)]
-    runners = [runner for writer in writers for runner in written_file_runners(writer, parsed)]
-    python_only = all(interpreter_name(head_of(runner)) == "python" for runner in runners)
-    output_executed = executes_piped_output(parsed)
+    moves_text = only_moves_text(parsed)
+    in_claude = ".claude" in cmd.casefold()
 
     def is_data(doc):
-        if doc.receiver == "git":
-            return True
-        if doc.substituted or output_executed:
-            return False
-        if interpreter_name(doc.receiver) == "python":
-            return python_edits_only(doc.body, parsed)
-        return doc.receiver in ("cat", "tee") and (not runners or (python_only and python_edits_only(doc.body, parsed)))
+        named = in_claude and (PROTECTED_WORD.search(doc.body) or
+                               (PROJECTS_WORD.search(doc.body) and TRANSCRIPT_SUFFIX in doc.body.casefold()))
+        return doc.receiver == "git" or (moves_text and not doc.substituted and not (named and interpreter_name(doc.receiver)))
     return len(cmd) - sum(len(doc.body) for doc in parsed.heredocs.fed if is_data(doc))
 
 

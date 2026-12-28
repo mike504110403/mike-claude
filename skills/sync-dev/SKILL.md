@@ -13,7 +13,7 @@ repo 在 `~/.claude/hooks/branch_policy.json` 內（雙站公司 repo）→ 下�
 
 ## 步驟
 
-1. **確認乾淨**：`git -C <repo> status --porcelain` 有輸出 → **停下**，回報 Mike 有未 commit 改動，等指示。不自動 stash、不硬切分支。
+1. **確認乾淨**：`git -C <repo> status --porcelain` 有輸出 → **停下**，回報 Mike 有未 commit 改動，等指示（`~/.claude` 僅有 `settings.json` 未提交變更是常態，保留該變更並繼續，不用停）。不自動 stash、不硬切分支。
 2. **記下現況**：目前分支、`git rev-parse dev`（local dev 的 hash，若存在）。
    - 動主 checkout 前先拿合併的 lane（`~/.claude/bin/lane take merge --repo <repo> --need <slug>`，已拿著就沿用），自己這次才拿的在第 5 步做完放掉；BUSY → 只做第 3 步 fetch，回報別條線正在合併。
 3. **抓遠端**：`git -C <repo> fetch origin --prune`。

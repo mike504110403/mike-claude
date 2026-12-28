@@ -1,6 +1,6 @@
 # mike-claude
 
-Claude Code + tmux 的個人工作流設定：lane 化派工流程（direct/dispatch/diagnose）、review agents、防護 hooks、tmux 狀態列整合 phase 顯示、自訂 statusline。這份 repo 是可攜的安裝來源，任何人都能一鍵裝到自己的機器上並客製化。
+Claude Code + tmux 的個人工作流設定：小改／大改兩級流程、review agents、防護 hooks、tmux 狀態列整合 phase 顯示、自訂 statusline。這份 repo 是可攜的安裝來源，任何人都能一鍵裝到自己的機器上並客製化。
 
 ## Codex
 

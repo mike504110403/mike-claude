@@ -15,9 +15,10 @@ description: ~/.claude 守衛（bash_guard／file_guard／remote_access_guard／
 | `hooks/remote_access_guard.py` | managed | `Bash\|Monitor` | DB 客戶端連非本機、ssh／scp／rsync 連登記 VM 或判不出的主機 |
 | `hooks/file_guard.py` | managed | `Edit\|Write\|MultiEdit\|NotebookEdit` | 受保護路徑（`PROTECTED_NAMES`）與對話紀錄的寫入 |
 | `hooks/answer_guard.py` | managed | `mcp__.*__(t3_pending_request(_respond)?\|tool_call)` | 擋代答核准題 |
+| `hooks/codex_guard.py` | Codex managed | `Bash\|apply_patch\|mcp__.*` | 把 Codex 的呼叫轉給上列守衛；ask、判不出、守衛故障一律 deny，沒有問卷核准 |
 | `hooks/branch_policy_guard.py` | 使用者層 | `Bash\|Monitor` | 公司 repo 分支鐵則提醒；壞 payload、判不出一律放行，不是安全邊界 |
 
-managed 守衛連同 `hooks/approval.py`、`hooks/push_command.py`、`hooks/prod_targets.json`、`hooks/branch_policy.json`、`bin/gate-evidence`、`bin/push-plan`、`bin/verify-run`（以 `bin/install-guards` 的 `GUARD_FILES` 為準）由 root 擁有的 `/Library/Application Support/ClaudeCode/guards` 執行；`onFailure: block`，bypass 與 `disableAllHooks` 關不掉。
+managed 守衛連同 `hooks/approval.py`、`hooks/push_command.py`、`hooks/prod_targets.json`、`hooks/branch_policy.json`、`bin/gate-evidence`、`bin/push-plan`、`bin/verify-run`（以 `bin/install-guards` 的 `GUARD_FILES` 為準）由 root 擁有的 `/Library/Application Support/ClaudeCode/guards` 執行；`onFailure: block`，bypass 與 `disableAllHooks` 關不掉。Codex 由 `/etc/codex/requirements.toml` 掛同一套（install-guards codex 產生）。
 
 ## deny、ask 與多段指令
 

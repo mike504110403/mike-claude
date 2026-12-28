@@ -17,8 +17,8 @@ action 不是字串、respond 的 answers 不是 object、任何未預期例外�
 本 hook 只匹配這幾個工具，誤擋的代價只是代答失敗。tool_call 的 tool_input 不是 object 或 name 不是字串時放行：
 matcher 不限 server，其他 server 的同名工具形狀不同；T3 要求 name 為字串，這種呼叫到不了 t3_pending_request。
 
-已知殘留（同 skills/guards 已接受殘留 (i)）：不受本機 managed hook 管轄的 thread——Codex、Cursor、Antigravity 等
-非 Claude provider，以及 linked environment 上未裝守衛的機器——仍可用 t3_pending_request 代答；agent 直接呼叫 T3
+已知殘留（同 skills/guards 已接受殘留 (i)）：不受本機 managed hook 管轄的 thread——Cursor、Antigravity 等
+其他 provider，以及 linked environment 上未裝守衛的機器——仍可用 t3_pending_request 代答；agent 直接呼叫 T3
 本機 API 或其 MCP HTTP 端點、或以巢狀 claude 自架 stdio host 代答，也不經本 hook。"""
 import json
 import re

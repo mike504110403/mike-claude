@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""codex-sync — 讓這台機器的 Codex 使用 ~/.claude 的規則、skill 與角色。
+
+  codex-sync check [--source DIR]   比對，不同步逐條印 DRIFT 並 exit 1；一致印 IN-SYNC
+  codex-sync apply [--source DIR]   套用；被換掉的檔案先移到 <codex-home>/backups/claude-align-<時間>/
+
+- AGENTS.md：CLAUDE.md 接 codex/claude-adapter.md，超過 32 KiB（Codex 讀專案文件的預設上限）就拒絕。
+- skill：<skills-dir>/<名稱> 連到 <source>/skills/<名稱>；RETIRED_SKILLS 移除；其他來源的 skill 不碰。
+- 角色：agents/*.md 轉成 agents/<名稱>.toml；RETIRED_AGENTS 移除；其他角色不碰。
+- hooks.json：移掉指向 <codex-home>/hooks/ 舊守衛的 PreToolUse 與 SubagentStart（受管 hook 由 install-guards codex 掛）。
+  PostToolUse 不動：Codex 以索引記信任，移動順序會讓其餘 hook 變成待信任。
+--codex-home 預設 $CODEX_HOME 或 ~/.codex，--skills-dir 預設 ~/.agents/skills，--source 預設 ~/.claude。"""
+import argparse
+import json
+import os
+import re
+import shutil
+import sys
+import time
+from pathlib import Path
+
+MAX_AGENTS_BYTES = 32 * 1024
+RETIRED_SKILLS = ("brief", "bug", "code-review", "diagnosing-bugs", "feature", "mega", "quick", "review-chain", "ship", "solo",
+                  "tdd", "verify")
+RETIRED_AGENTS = ("brief-reviewer", "janitor", "scout-read", "scout-trace", "ui-reviewer")
+RETIRED_HOOK_EVENTS = ("PreToolUse", "SubagentStart")
+FRONTMATTER = re.compile(r"\A---\n(.*?)\n---\n(.*)\Z", re.S)
+
+
+def toml_string(text):
+    return json.dumps(text, ensure_ascii=False).replace("\x7f", "\\u007f")
+
+
+def agents_md(source):
+    text = (source / "CLAUDE.md").read_text().rstrip("\n") + "\n\n" + (source / "codex/claude-adapter.md").read_text()
+    if len(text.encode()) > MAX_AGENTS_BYTES:
+        sys.exit(f"codex-sync：AGENTS.md 超過 {MAX_AGENTS_BYTES} bytes，Codex 會截斷")
+    return text
+
+
+def agent_toml(path):
+    found = FRONTMATTER.match(path.read_text())
+    if not found:
+        sys.exit(f"codex-sync：{path} 沒有 frontmatter")
+    meta = dict(line.split(": ", 1) for line in found.group(1).splitlines() if ": " in line)
+    return "".join(f"{key} = {toml_string(value)}\n" for key, value in (
+        ("name", meta["name"]), ("description", meta["description"]), ("model_reasoning_effort", meta["effort"]),
+        ("developer_instructions", found.group(2).strip() + "\n")))
+
+
+def pruned_hooks(path):
+    if not path.is_file():
+        return None
+    data = json.loads(path.read_text())
+    legacy = str(path.parent / "hooks") + os.sep
+    changed = False
+    for event in RETIRED_HOOK_EVENTS:
+        groups = data.get("hooks", {}).get(event, [])
+        kept = [g for g in groups if not all(legacy in h.get("command", "") for h in g.get("hooks", []))]
+        if len(kept) != len(groups):
+            changed = True
+            if kept:
+                data["hooks"][event] = kept
+            else:
+                del data["hooks"][event]
+    return json.dumps(data, indent=2, ensure_ascii=False) + "\n" if changed else None
+
+
+class Plan:
+    def __init__(self, source, home, skills):
+        self.files, self.links, self.removals = {}, {}, []
+        self.want_file(home / "AGENTS.md", agents_md(source))
+        for path in sorted((source / "agents").glob("*.md")):
+            self.want_file(home / "agents" / f"{path.stem}.toml", agent_toml(path))
+        hooks = pruned_hooks(home / "hooks.json")
+        if hooks:
+            self.files[home / "hooks.json"] = hooks
+        names = sorted(p.parent.name for p in (source / "skills").glob("*/SKILL.md"))
+        for name in names:
+            target, link = source / "skills" / name, skills / name
+            if not (link.is_symlink() and Path(os.readlink(link)) == target):
+                self.links[link] = target
+        retired = [skills / n for n in RETIRED_SKILLS if n not in names]
+        retired += [home / "agents" / f"{n}.toml" for n in RETIRED_AGENTS]
+        retired += [p for p in skills.glob("*") if p.is_symlink() and p.name not in names
+                    and Path(os.readlink(p)).parent == source / "skills"]
+        self.removals = [p for p in retired if os.path.lexists(p)]
+
+    def want_file(self, path, text):
+        if path.is_symlink() or not path.is_file() or path.read_text() != text:
+            self.files[path] = text
+
+    def drift(self):
+        return ([f"DRIFT {p} 內容不同步" for p in self.files] + [f"DRIFT {p} 沒有連到 {t}" for p, t in self.links.items()] +
+                [f"DRIFT {p} 應移除" for p in self.removals])
+
+
+def apply(plan, home, skills):
+    backup = home / "backups" / time.strftime("claude-align-%Y%m%d-%H%M%S")
+    for path in [*plan.files, *plan.links, *plan.removals]:
+        if os.path.lexists(path):
+            inside = path.relative_to(skills) if skills in path.parents else path.relative_to(home)
+            kept = backup / ("skills" if skills in path.parents else "codex-home") / inside
+            kept.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(path), str(kept))
+    for path, text in plan.files.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    for path, target in plan.links.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.symlink_to(target)
+    return backup
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="codex-sync", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("command", choices=("check", "apply"))
+    parser.add_argument("--source", default="~/.claude")
+    parser.add_argument("--codex-home", default=os.environ.get("CODEX_HOME") or "~/.codex")
+    parser.add_argument("--skills-dir", default="~/.agents/skills")
+    args = parser.parse_args()
+    source, home, skills = (Path(os.path.abspath(os.path.expanduser(p))) for p in (args.source, args.codex_home, args.skills_dir))
+    drift = Plan(source, home, skills).drift()
+    if not drift:
+        print("IN-SYNC")
+        return 0
+    print("\n".join(drift))
+    if args.command == "check":
+        print("請跑 codex-sync apply")
+        return 1
+    backup = apply(Plan(source, home, skills), home, skills)
+    left = Plan(source, home, skills).drift()
+    print(f"備份：{backup}")
+    print("\n".join(left) if left else "APPLIED，IN-SYNC")
+    return 1 if left else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

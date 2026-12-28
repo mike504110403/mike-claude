@@ -25,7 +25,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 WORKTREE = os.path.dirname(os.path.dirname(HERE))
 INSTALLER = os.path.join(WORKTREE, "bin", "install-guards")
 GUARD_FILES = ("hooks/bash_guard.py", "hooks/file_guard.py", "hooks/remote_access_guard.py",
-               "hooks/answer_guard.py", "hooks/approval.py", "hooks/push_command.py", "hooks/prod_targets.json", "hooks/branch_policy.json", "bin/gate-evidence", "bin/push-plan",
+               "hooks/answer_guard.py", "hooks/codex_guard.py", "hooks/approval.py", "hooks/push_command.py", "hooks/prod_targets.json", "hooks/branch_policy.json", "bin/gate-evidence", "bin/push-plan",
                "bin/verify-run")
 HOOK_PYTHON = "/Library/Developer/CommandLineTools/usr/bin/python3"
 SUDO = "/usr/bin/sudo"
@@ -115,9 +115,11 @@ class Sandbox:
         self.staging = os.path.join(root, "staging")
         self.repo, self.first = make_source_repo(root)
         self.hosts_source = os.path.join(root, "mike-guards", REMOTE_HOSTS)
+        self.codex_dir = os.path.join(root, "etc-codex")
 
     def run(self, *args, prefix=None, env=None, owner_uid=os.getuid()):
-        argv = ["--prefix", prefix or self.prefix, "--source-repo", self.repo, "--hosts-source", self.hosts_source, *args]
+        argv = ["--prefix", prefix or self.prefix, "--source-repo", self.repo, "--hosts-source", self.hosts_source,
+                "--codex-dir", self.codex_dir, *args]
         out, err = io.StringIO(), io.StringIO()
         with patched_environ(env), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = INSTALL_GUARDS.main(argv, owner_uid=owner_uid)
@@ -905,6 +907,48 @@ def hosts_cases(root):
     check(line == f"hosts: STALE {REMOTE_HOSTS}:symlink", f"已部署檔是 symlink → STALE（got {line!r}）")
 
 
+def codex_line(box, commit):
+    return next(line for line in box.status_output(commit).stdout.split("\n") if line.startswith("codex: "))
+
+
+def shell_hook(command, payload):
+    return subprocess.run(["/bin/sh", "-c", command], input=json.dumps(payload), capture_output=True, text=True, timeout=40)
+
+
+def codex_cases(root):
+    box = Sandbox(root)
+    installed = os.path.join(box.codex_dir, "requirements.toml")
+    payload = dict(DENY_PAYLOAD, tool_name="Bash")
+    check(codex_line(box, box.first) == "codex: MISSING", "未部署 Codex 設定 → codex: MISSING")
+    p = box.run("codex", "--staging", box.staging)
+    command = check_root_command(p.stdout, "codex", HOSTS_BINARIES)
+    check(p.returncode == 0 and "先貼 stage" in p.stdout, "守衛還沒裝時提醒先裝守衛")
+    check(not os.path.exists(box.codex_dir), "codex 本身不寫目的地")
+    proc = run_as_user(without_chown(command))
+    check(proc.returncode == 0 and mode(installed) == 0o644, f"root 指令裝出 0644 的 requirements.toml（got {proc.stderr!r}）")
+    check(codex_line(box, box.first) == "codex: UP-TO-DATE", "剛部署 → codex: UP-TO-DATE")
+
+    text = read(installed).decode()
+    check("[features]\nhooks = true\n" in text, "釘住 hooks 開啟")
+    line = next(x for x in text.split("\n") if "codex_guard.py" in x)
+    hook = json.loads(line.partition(" = ")[2])
+    proc = shell_hook(hook, payload)
+    check(proc.returncode == 2, f"守衛檔不在 → exit 2 擋下（got {proc.returncode}）")
+    check(box.install(box.first), "裝守衛")
+    proc = shell_hook(hook, payload)
+    check(proc.returncode == 0 and force_push_denied(proc), f"裝好後 force push 被擋（got {proc.returncode} {proc.stdout!r}）")
+    check("先貼 stage" not in box.run("codex", "--staging", box.staging).stdout, "守衛已裝就不再提醒")
+
+    os.chmod(installed, 0o666)
+    check("group/other可寫" in codex_line(box, box.first), "已部署檔可被改寫 → STALE")
+    os.chmod(installed, 0o644)
+    write_bytes(installed, b"[features]\nhooks = false\n")
+    check("內容不符" in codex_line(box, box.first), "內容被改 → STALE")
+    os.remove(installed)
+    os.symlink("/dev/null", installed)
+    check(codex_line(box, box.first) == "codex: STALE requirements.toml:symlink", "symlink → STALE")
+
+
 def vm_list_path_shared_with_remote_guard():
     spec = importlib.util.spec_from_file_location("remote_access_guard_probe", REMOTE_GUARD)
     guard = importlib.util.module_from_spec(spec)
@@ -917,6 +961,7 @@ def main():
     with tempfile.TemporaryDirectory() as root:
         vm_list_path_shared_with_remote_guard()
         hosts_cases(os.path.join(root, "hosts"))
+        codex_cases(os.path.join(root, "codex"))
         box = Sandbox(os.path.join(root, "main"))
         first_install(box)
         restage_upgrade_rollback(box)

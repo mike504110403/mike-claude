@@ -4,8 +4,8 @@
 
 本程式只以使用者身分執行（euid 0 一律 exit 2），一律以
   /Library/Developer/CommandLineTools/usr/bin/python3 -I -S -B ~/.claude/bin/install-guards …
-呼叫。root 只執行 stage／rollback／hosts 印出的系統指令：/usr/bin/sudo 加 /bin/mkdir、/bin/rm、/bin/cp、/bin/ln，
-hosts 另加 /usr/sbin/chown -h、/bin/chmod -h；不執行 repo 裡的程式。寫 managed-settings.d 的 drop-in 與 remote-hosts.json 前
+呼叫。root 只執行 stage／rollback／hosts／codex 印出的系統指令：/usr/bin/sudo 加 /bin/mkdir、/bin/rm、/bin/cp、/bin/ln，
+hosts、codex 另加 /usr/sbin/chown -h、/bin/chmod -h；不執行 repo 裡的程式。寫 managed-settings.d 的 drop-in 與 remote-hosts.json 前
 一律先 /bin/rm -f（root 永不透過既有 symlink 寫檔），要複製版本目錄時一律先 /bin/rm -Rf 它（同一條指令重貼也從空目錄開始）。
 `!` 模式沒有 tty，sudo 讀不到密碼，root 指令一律請 Mike 在終端機（Terminal.app）貼上。
 
@@ -30,6 +30,11 @@ hosts 另加 /usr/sbin/chown -h、/bin/chmod -h；不執行 repo 裡的程式。
       的 diff 與 root 指令（最後一行），安裝成 <prefix>/remote-hosts.json（root:wheel、0644）。
       status 另印一行 `hosts: UP-TO-DATE｜STALE <原因…>｜SOURCE-INVALID <原因>｜MISSING`，不影響 status 的 exit code：
       已部署檔本身（型別、權限）有問題 → STALE；已部署但來源缺檔或驗不過 → SOURCE-INVALID；內容與來源不同 → STALE。
+  install-guards [--prefix DIR] [--codex-dir DIR] codex [--staging DIR]
+      Codex 的受管 hook：把 requirements.toml（釘住 hooks 開啟、掛 codex_guard 與寫檔後轉接層）寫到 staging，印已部署版的
+      diff 與 root 指令（最後一行），安裝成 <codex-dir>/requirements.toml（root:wheel、0644）。守衛程式共用 guards/ 指向的
+      版本，所以要先裝好含 hooks/codex_guard.py 的版本；掛載指令以 `|| exit 2` 收尾，守衛檔不在時 Codex 的工具一律被擋。
+      status 另印一行 `codex: UP-TO-DATE｜STALE <原因…>｜MISSING`，不影響 status 的 exit code
 
 其他錯誤（含 object hash 不符、commit 裡的守衛檔不是一般檔）exit 3。
 
@@ -70,6 +75,12 @@ MAX_HOSTS_BYTES = 64 * 1024
 HOSTS_MODE = 0o644
 HOSTS_OWNER = "root:wheel"
 HOSTS_STATUS = "hosts:"
+DEFAULT_CODEX_DIR = "/etc/codex"
+CODEX_NAME = "requirements.toml"
+CODEX_STAGED_NAME = "codex-requirements.toml"
+CODEX_STATUS = "codex:"
+CODEX_GUARD = "codex_guard.py"
+USER_HOOKS = "~/.claude/hooks"
 STAGING_NAME = "install-guards-staging"
 GIT = "/Library/Developer/CommandLineTools/usr/bin/git"
 GIT_ENV = {"GIT_NO_REPLACE_OBJECTS": "1", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
@@ -83,7 +94,7 @@ DROP_IN_NAME = "50-mike-guards.json"
 DROP_IN_LABEL = f"managed-settings.d/{DROP_IN_NAME}"
 DROP_IN_ENV = {"CLAUDE_CODE_SHELL_PREFIX": "", "REMOTE_HOSTS_FILE": ""}
 GUARD_FILES = ("hooks/bash_guard.py", "hooks/file_guard.py", "hooks/remote_access_guard.py",
-               "hooks/answer_guard.py", "hooks/approval.py", "hooks/push_command.py", "hooks/prod_targets.json", "hooks/branch_policy.json", "bin/gate-evidence", "bin/push-plan",
+               "hooks/answer_guard.py", "hooks/codex_guard.py", "hooks/approval.py", "hooks/push_command.py", "hooks/prod_targets.json", "hooks/branch_policy.json", "bin/gate-evidence", "bin/push-plan",
                "bin/verify-run")
 GUARD_DIRS = tuple(sorted({os.path.dirname(rel) for rel in GUARD_FILES}))
 TREE_MODE = "40000"
@@ -120,6 +131,12 @@ MANAGED_HOOKS = (
     ManagedHook("Edit|Write|MultiEdit|NotebookEdit", "file_guard.py", 10),
     ManagedHook("mcp__.*__(t3_pending_request(_respond)?|tool_call)", "answer_guard.py", 5),
 )
+CODEX_GUARD_HOOK = ManagedHook("^(Bash|apply_patch|mcp__.*)$", CODEX_GUARD, 25)
+CODEX_USER_HOOKS = (
+    ("PreToolUse", ManagedHook("^Bash$", "branch_policy_guard.py", 5)),
+    ("PostToolUse", ManagedHook("^apply_patch$", "codex_post.py", 120)),
+    ("SubagentStart", ManagedHook("*", "report_clause.py", 5)),
+)
 
 
 class InstallError(Exception):
@@ -148,13 +165,15 @@ class FileRead(NamedTuple):
 
 
 class Layout:
-    def __init__(self, prefix):
+    def __init__(self, prefix, codex_dir=DEFAULT_CODEX_DIR):
         self.prefix = os.path.abspath(prefix)
         self.guards = os.path.join(self.prefix, "guards")
         self.versions = os.path.join(self.prefix, "versions")
         self.drop_in_dir = os.path.join(self.prefix, "managed-settings.d")
         self.drop_in = os.path.join(self.drop_in_dir, DROP_IN_NAME)
         self.remote_hosts = os.path.join(self.prefix, REMOTE_HOSTS_NAME)
+        self.codex_dir = os.path.abspath(codex_dir)
+        self.codex = os.path.join(self.codex_dir, CODEX_NAME)
 
     def version(self, commit):
         return os.path.join(self.versions, commit)
@@ -290,6 +309,26 @@ def drop_in_text(layout):
         "onFailure": "block",
     }]} for hook in MANAGED_HOOKS]
     return json.dumps({"env": DROP_IN_ENV, "hooks": {"PreToolUse": pre_tool_use}}, indent=2, ensure_ascii=False) + "\n"
+
+
+def toml_string(text):
+    return json.dumps(text, ensure_ascii=False)
+
+
+def codex_hook(event, matcher, command, timeout):
+    return [f"[[hooks.{event}]]", f"matcher = {toml_string(matcher)}", f"[[hooks.{event}.hooks]]", 'type = "command"',
+            f"command = {toml_string(command)}", f"timeout = {timeout}", ""]
+
+
+def codex_text(layout):
+    guard, user_hooks = CODEX_GUARD_HOOK, os.path.expanduser(USER_HOOKS)
+    lines = ["[features]", "hooks = true", "", "[hooks]",
+             f"managed_dir = {toml_string(os.path.join(layout.guards, 'hooks'))}", ""]
+    lines += codex_hook("PreToolUse", guard.matcher, hook_command(layout, guard.script) + " || exit 2", guard.timeout)
+    for event, hook in CODEX_USER_HOOKS:
+        command = f"{HOOK_PYTHON} -B {shell_quoted(os.path.join(user_hooks, hook.script))}"
+        lines += codex_hook(event, hook.matcher, command, hook.timeout)
+    return "\n".join(lines)
 
 
 def expected_version(files, drop_in):
@@ -515,6 +554,7 @@ def status(layout, repo, rev, hosts_source, owner_uid):
         code = EXIT_STALE if problems else 0
     print(f"guards → {printable(layout.guards_target() or '（無）')}")
     print(f"versions/（安裝順序）：{' '.join(layout.versions_in_install_order()) or '（無）'}")
+    print(f"{CODEX_STATUS} {codex_state(layout, owner_uid)}")
     print(hosts_status_line(layout, hosts_source, owner_uid))
     return code
 
@@ -570,9 +610,9 @@ def validated_hosts(raw):
     return (json.dumps({"vms": vms}, indent=2, ensure_ascii=False) + "\n").encode()
 
 
-def hosts_steps(layout, staged):
-    target = shell_quoted(layout.remote_hosts)
-    return [f"/bin/mkdir -p {shell_quoted(layout.prefix)}", f"/bin/rm -f {target}",
+def single_file_steps(directory, path, staged):
+    target = shell_quoted(path)
+    return [f"/bin/mkdir -p {shell_quoted(directory)}", f"/bin/rm -f {target}",
             f"/bin/cp -P {shell_quoted(staged)} {target}", f"/usr/sbin/chown -h {HOSTS_OWNER} {target}",
             f"/bin/chmod -h {HOSTS_MODE:o} {target}"]
 
@@ -580,7 +620,7 @@ def hosts_steps(layout, staged):
 def hosts(layout, source, staging_root):
     content = validated_hosts(read_hosts_source(source))
     staged = os.path.join(staging_root, REMOTE_HOSTS_NAME)
-    steps = hosts_steps(layout, staged)
+    steps = single_file_steps(layout.prefix, layout.remote_hosts, staged)
     os.makedirs(staging_root, exist_ok=True)
     remove(staged)
     write_file(staged, content, HOSTS_MODE)
@@ -591,21 +631,44 @@ def hosts(layout, source, staging_root):
     return 0
 
 
-def deployed_hosts_problems(layout, owner_uid):
-    st, problem = lstat_checked(layout.remote_hosts)
+def deployed_file_problems(path, label, owner_uid):
+    st, problem = lstat_checked(path)
     if problem:
-        return [f"{REMOTE_HOSTS_NAME}:{problem}"]
+        return [f"{label}:{problem}"]
     if stat.S_ISLNK(st.st_mode):
-        return [f"{REMOTE_HOSTS_NAME}:symlink"]
+        return [f"{label}:symlink"]
     if not stat.S_ISREG(st.st_mode):
-        return [f"{REMOTE_HOSTS_NAME}:{NOT_REGULAR}"]
-    return permission_problems(REMOTE_HOSTS_NAME, st, owner_uid, READ)
+        return [f"{label}:{NOT_REGULAR}"]
+    return permission_problems(label, st, owner_uid, READ)
+
+
+def codex(layout, staging_root):
+    content = codex_text(layout).encode()
+    staged = os.path.join(staging_root, CODEX_STAGED_NAME)
+    steps = single_file_steps(layout.codex_dir, layout.codex, staged)
+    os.makedirs(staging_root, exist_ok=True)
+    remove(staged)
+    write_file(staged, content, HOSTS_MODE)
+    out = [f"staging：{printable(staged)}\n"] + installed_diff(layout.codex, content, CODEX_NAME)
+    if not os.path.isfile(os.path.join(layout.guards, "hooks", CODEX_GUARD)):
+        out.append(f"注意：已安裝的守衛還沒有 {CODEX_GUARD}，先貼 stage 的 root 指令再貼下面這條，否則 Codex 的工具會全部被擋\n")
+    out.append(f"安裝後大腦跑：{SELF_COMMAND} status --commit <hash>，確認有一行 {CODEX_STATUS} UP-TO-DATE\n")
+    sys.stdout.writelines(out + ["\n"] + terminal_instructions(steps))
+    return 0
+
+
+def codex_state(layout, owner_uid):
+    if not os.path.lexists(layout.codex):
+        return "MISSING"
+    problems = deployed_file_problems(layout.codex, CODEX_NAME, owner_uid)
+    problems = problems or content_problems(CODEX_NAME, read_regular(layout.codex), codex_text(layout).encode())
+    return f"STALE {printable(' '.join(problems))}" if problems else "UP-TO-DATE"
 
 
 def hosts_state(layout, source, owner_uid):
     if not os.path.lexists(layout.remote_hosts):
         return "MISSING"
-    problems = deployed_hosts_problems(layout, owner_uid)
+    problems = deployed_file_problems(layout.remote_hosts, REMOTE_HOSTS_NAME, owner_uid)
     if problems:
         return f"STALE {printable(' '.join(problems))}"
     try:
@@ -646,6 +709,7 @@ def parse_args(argv: List[str]):
     parser.add_argument("--prefix", default=DEFAULT_PREFIX)
     parser.add_argument("--source-repo", default=DEFAULT_SOURCE_REPO)
     parser.add_argument("--hosts-source", default=DEFAULT_HOSTS_SOURCE)
+    parser.add_argument("--codex-dir", default=DEFAULT_CODEX_DIR)
     commands = parser.add_subparsers(dest="command", required=True)
     stage_parser = commands.add_parser("stage")
     stage_parser.add_argument("--commit", required=True)
@@ -654,15 +718,17 @@ def parse_args(argv: List[str]):
     commands.add_parser("rollback")
     hosts_parser = commands.add_parser("hosts")
     hosts_parser.add_argument("--staging", default=os.path.join(tempfile.gettempdir(), STAGING_NAME))
+    codex_parser = commands.add_parser("codex")
+    codex_parser.add_argument("--staging", default=os.path.join(tempfile.gettempdir(), STAGING_NAME))
     return parser.parse_args(argv)
 
 
 def main(argv: List[str], geteuid=os.geteuid, owner_uid=ROOT_UID) -> int:
     if geteuid() == 0:
-        print("install-guards：不以 root 執行；root 只在終端機貼 stage／rollback／hosts 印出的系統指令", file=sys.stderr)
+        print("install-guards：不以 root 執行；root 只在終端機貼 stage／rollback／hosts／codex 印出的系統指令", file=sys.stderr)
         return EXIT_REFUSED
     args = parse_args(argv)
-    layout = Layout(args.prefix)
+    layout = Layout(args.prefix, args.codex_dir)
     repo = SourceRepo(args.source_repo)
     hosts_source = os.path.expanduser(args.hosts_source)
     try:
@@ -672,6 +738,8 @@ def main(argv: List[str], geteuid=os.geteuid, owner_uid=ROOT_UID) -> int:
             return status(layout, repo, args.commit, hosts_source, owner_uid)
         if args.command == "hosts":
             return hosts(layout, hosts_source, os.path.abspath(args.staging))
+        if args.command == "codex":
+            return codex(layout, os.path.abspath(args.staging))
         return rollback(layout)
     except (InstallError, OSError, ValueError) as e:
         print(f"install-guards：{printable(str(e))}", file=sys.stderr)

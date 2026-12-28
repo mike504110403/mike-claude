@@ -1,4 +1,6 @@
-# Codex 原生工作流
+# Codex 原生工作流（Windows 用）
+
+macOS 不用本套安裝：改用根目錄的 `bin/codex-sync` 與 `bin/install-guards codex`，和 Claude 共用同一份來源。
 
 這是 `~/.claude` repo 中獨立版控的 Codex package，Python 3.9+、標準庫，支援 macOS/Linux 與原生 Windows，不下載依賴。來源與部署分離：source 是 `codex/assets/`；安裝只管理 AGENTS.md、這套 skills、native agents、專用 `workflow/mike/hooks/` 和合併後的 hooks 定義。既有 config.toml、模型、MCP、auth、sessions 和 runtime state 不會複製或修改。
 

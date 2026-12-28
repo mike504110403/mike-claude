@@ -2539,6 +2539,9 @@ def gitfile_points_into(marker, common):
 
 
 def stays_in_known_directories(segment, parsed, reachable):
+    located = [segment.assigns[name] for name in GIT_LOCATION_ENV if name in segment.assigns]
+    if not all(known_outside_directory(word, segment, parsed, reachable) for word in located):
+        return False
     if not changes_directory(segment) and not LOCATOR_TEXT.search(segment.source):
         return True
     tokens = shell_tokens(segment.source)

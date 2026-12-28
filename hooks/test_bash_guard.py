@@ -1574,7 +1574,9 @@ EXPANDED_LOCATORS = [
         "eval 'cd ~/.claude'; git checkout foo",
         "source ~/.claude/x; cd $Y; git checkout foo", "f(){ cd $1; }; f ~/.claude; git checkout foo",
         "for d in - ; do cd $d; git checkout foo; done", "for d in /tmp/a; do sh -c 'git -C $d reset --hard'; done",
-        "ls; env -C ~/.claude git checkout foo", f"ls; env -C {H} git checkout foo", "ls; env -C ~ env -C .claude git checkout foo",
+        *[f"read {name} <<< {H}/.git; export {name}; git update-ref refs/heads/zz HEAD" for name in (
+            "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE")],
+        f"read X <<< {H}; export GIT_DIR=$X/.git; git reset --hard", "ls; env -C ~/.claude git checkout foo", f"ls; env -C {H} git checkout foo", "ls; env -C ~ env -C .claude git checkout foo",
         "ls; sudo -D ~/.claude git reset --hard", "cd /tmp/x; echo a > ~+/.claude/state/x")],
 ]
 READS_ONLY_ANYWHERE = [

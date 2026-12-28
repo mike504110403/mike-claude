@@ -9,6 +9,7 @@ repo 內的 migration、nginx 設定編輯不問——這類改動的把關在�
 救援提示（RESCUE）與受保護路徑判定（protected_kind、protected_roots）。
 問卷核准（approval.py）：Edit／Write／NotebookEdit 寫受保護路徑的 deny 可核准，題目含寫入內容與目標 realpath；MultiEdit 不可核准。
 ~/.claude/projects 下的 .jsonl 是對話紀錄、核准的來源（writes_transcript），寫入一律 deny、不可核准。"""
+import functools
 import json
 import os
 import re
@@ -108,12 +109,17 @@ def same_location(path, root):
         return False
 
 
+@functools.lru_cache(maxsize=16384)
+def spellings(path):
+    return frozenset({os.path.normpath(path).casefold(), os.path.realpath(path).casefold()})
+
+
 def textually_under(path, root):
-    candidates = {os.path.normpath(path).casefold(), os.path.realpath(path).casefold()}
-    bases = {os.path.normpath(root).casefold(), os.path.realpath(root).casefold()}
+    candidates, bases = spellings(path), spellings(root)
     return any(c == b or c.startswith(b + os.sep) for c in candidates for b in bases)
 
 
+@functools.lru_cache(maxsize=16384)
 def under_root(raw_path, root):
     target = os.path.abspath(os.path.expanduser(raw_path))
     resolved = os.path.realpath(target)

@@ -38,7 +38,7 @@ run、bundle exec、dotenv、op／doppler／infisical／railway run、aws-vault�
 命中時不附可複製指令；整條單段、無換行時照附原指令。`~`、`$HOME` 一律展開。
 
 deny 類別（排在既有 ask 之前；寫入與 migration 兩類在單純唯讀指令免判）：
-1. 超過 MAX_CMD 字元（流進非 shell 的 heredoc 內文不計，總長上限 MAX_FED_CMD）：不解析；同時含 `git`、`push`，或含 TOO_LONG_KEYWORDS，或 payload cwd 在 ~/.claude 之下（含本身）且含
+1. 超過 MAX_CMD 字元（只當資料的 heredoc 內文不計，見 effective_length；總長上限 MAX_FED_CMD）：不解析；同時含 `git`、`push`，或含 TOO_LONG_KEYWORDS，或 payload cwd 在 ~/.claude 之下（含本身）且含
    `git` 或相對的受保護名稱 → deny。
 2. `gate-evidence waive`：剝殼後指令頭（直譯器則取第一個引數）basename 符合 `gate-evid*` 且接 `waive`。
 「可能碰到主 checkout」（may_reach_main_checkout）：payload cwd 未知、在 ~/.claude 之下或是它的 linked worktree（往上找到的
@@ -49,7 +49,7 @@ glob、大括號、未展開的變數）、或解析出的任一目錄可能碰�
 給的絕對路徑，與頂層 `for x in …` 的字面字；使用前要一定已綁定（前面只隔 `;`／換行的賦值，或人在迴圈本體裡），任何一次綁定判不出、
 `+=`、巢狀段裡用到的都不展開。字面含 MAIN_CHECKOUT_TEXT（`.claude` 但不是 `.claude-` 開頭的 sibling、`$HOME`、字首的 `~`、
 ClaudeCode）只在整條或內層切不開、或有段會換掉本 shell 目錄而看不到（relocates_unseen：eval、source、trap、alias、xargs、
-`find -exec`、字串腳本）時算；判不出的寫入目標自己含這些字也照擋。
+`find -exec`、字串腳本）時算；變數展開到 ~/.claude 的上層目錄也算可能碰到；判不出的寫入目標自己含這些字也照擋。
 3. 切不開的字面含 git（OPAQUE_GIT）→ deny、不可核准，除非不會碰到主 checkout、字面不含 push 與 OPAQUE_GIT_HAZARD（設定
    注入、exec 類字樣），且每個 git 之後（略過全域選項）的子命令都在 OPAQUE_GIT_READONLY 或是無參數／`--list` 的 branch；
    git 後接 `-`、`/` 等其他字元（dashed 形式、路徑）、git 之後沒有子命令、唯讀子命令帶 `-o`／`--output` 也擋。
@@ -230,6 +230,7 @@ source／eval／`. /dev/stdin` 動態 cd、`$'…'` 寫入目標、動態組名�
 sandbox-exec／taskpolicy 包裝、`$'rm'` 硬擋、同一條指令內先寫 gitfile 或 worktree 管理檔再操作 git、bisect reset／
 rebase --continue 經改寫的狀態檔；另有已知誤擋：GIT_SSH_COMMAND 帶 ssh 選項、core.hooksPath。
 未涵蓋的 migration 工具：`prisma db push`、`typeorm migration:run`、`diesel migration run`、`dbmate up`。"""
+import ast
 import enum
 import fnmatch
 import functools
@@ -243,6 +244,7 @@ import signal
 import subprocess
 import sys
 import time
+import warnings
 from typing import Callable, NamedTuple, Optional
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -551,12 +553,14 @@ PYTHON_IMPORT = re.compile(r"\bfrom\s+([\w.]+)\s+import\b|\bimport\s+([^\n;]+)")
 PYTHON_READING_MODULES = frozenset({"json", "sys", "re", "os", "os.path", "collections", "itertools", "functools", "glob", "pathlib",
                                     "datetime", "time", "hashlib", "math", "csv", "ast", "textwrap", "pprint", "difflib",
                                     "statistics", "string", "typing"})
-PYTHON_EDITING_MODULES = PYTHON_READING_MODULES | {"io", "shutil", "unicodedata", "copy", "uuid", "base64"}
-PYTHON_MAY_RUN = re.compile(
-    r"\b(?:subprocess|system|popen|exec[vl]?\w*|eval|compile|spawn\w*|fork\w*|getattr|globals|locals|vars|__\w+__|pty|ctypes|"
-    r"importlib|runpy|modules)\b|\bfrom\s+(?:os|sys)\s+import\b|\bimport\s+[^\n;]*\bas\b|"
-    r"\bos\.(?!(?:path|environ|getcwd|getenv|listdir|walk|scandir|stat|sep|fspath|makedirs|remove|rename|replace|unlink)\b)|"
-    r"\bos\b(?!\s*\.|\s*(?:,|$))", re.MULTILINE)
+FILE_RUNNERS = SCRIPT_EVALUATORS | {"make", "just", "task", "ssh"}
+PYTHON_EDITING_MODULES = PYTHON_READING_MODULES | {"io", "shutil", "unicodedata", "copy", "uuid", "base64", "argparse",
+                                                   "tempfile", "dataclasses", "decimal", "enum"}
+PYTHON_RUNNING_NAMES = frozenset({"exec", "eval", "compile", "getattr", "globals", "locals", "vars", "breakpoint"})
+PYTHON_RUNNING_ATTRIBUTE = re.compile(r"system|popen|Popen|modules|_?(?:os|sys)|exec[vl]\w*|(?:posix_)?spawn\w*|fork\w*")
+PYTHON_PLAIN_DUNDERS = frozenset({"__file__", "__name__"})
+OS_EDITING_ATTRIBUTES = frozenset({"path", "environ", "getcwd", "getenv", "listdir", "walk", "scandir", "stat", "sep", "fspath",
+                                   "makedirs", "mkdir", "remove", "rename", "replace", "unlink", "linesep"})
 PYTHON_MAY_WRITE = re.compile(
     r"\b(?:subprocess|system|popen|exec\w*|eval|spawn\w*|getattr|globals|locals|vars|__\w+__|pty|ctypes)\b|\bfrom\s+os\s+import\b|"
     r"\bos\.(?!(?:path|environ|getcwd|getenv|listdir|walk|scandir|stat|sep|fspath)\b)|\bopen\b(?!\s*\()|"
@@ -771,7 +775,7 @@ FORWARDERS = {
 }
 LOCATOR_OPTIONS = frozenset({"-C", "--git-dir", "--work-tree", *GIT_LOCATION_ENV}).union(
     *(spec.chdir_options for spec in FORWARDERS.values()))
-UNSEEN_RELOCATORS = frozenset({"eval", "source", ".", "trap", "xargs", "alias"})
+UNSEEN_RELOCATORS = frozenset({"eval", "source", ".", "trap", "alias"})
 LOCATOR_TEXT = re.compile("|".join(map(re.escape, sorted(LOCATOR_OPTIONS))))
 OPAQUE_GIT_HAZARD = re.compile("|".join([
     r"(?<![\w-])-[A-Za-z]*[cxuO]", r"--config-env", r"--exec-path", r"--template", r"\b(?:submodule|bisect|config|alias)\b",
@@ -1751,6 +1755,7 @@ class Heredoc(NamedTuple):
     expands: bool
     evaluated: bool
     runs_here: bool
+    substituted: bool = False
 
 
 class Heredocs(NamedTuple):
@@ -1846,7 +1851,8 @@ def heredocs(cmd):
             receiver = heredoc_receiver(chunk, offset + match.start(), context.starts)
             scanned = receiver.name != "git" or (not match.group(2) and bool(re.search(r"\$\(|`", body_text)))
             scan += body if scanned else []
-            fed.append(Heredoc(receiver.name, body_text, scanned, not match.group(2), receiver.evaluated, receiver.runs_here))
+            fed.append(Heredoc(receiver.name, body_text, scanned, not match.group(2), receiver.evaluated, receiver.runs_here,
+                               len(context.starts) > 1))
         end = scan_end(chunk, chunk_quote)
         if end.resumable:
             chunk_start, chunk_quote = len(bare), end.quote
@@ -2366,6 +2372,7 @@ class Script(NamedTuple):
     text: str
     cwd: Optional[str]
     runs_here: bool
+    chdirs: tuple = ()
 
 
 def nested_scripts(segment):
@@ -2376,7 +2383,7 @@ def nested_scripts(segment):
     if head == "trap":
         scripts += [Script(text, segment.cwd, segment.runs_here) for text in [arg for arg in args if arg != "--"][:1]]
     if head in SHELLS:
-        scripts += [Script(args[i + 1], segment.cwd, segment.runs_here)
+        scripts += [Script(args[i + 1], segment.cwd, segment.runs_here, segment.chdirs)
                     for i, arg in enumerate(args[:-1]) if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", arg)]
     return scripts
 
@@ -2428,7 +2435,8 @@ def segments_of(parts, cwd, depth, cdpath):
         if inner is None:
             opaque.append(script.text)
             continue
-        found += [s._replace(nested=True, runs_here=s.runs_here and script.runs_here) for s in inner.segments]
+        found += [s._replace(nested=True, runs_here=s.runs_here and script.runs_here, chdirs=script.chdirs + s.chdirs)
+                  for s in inner.segments]
         opaque += inner.opaque
     return Expansion(split.segments, split.separators, found, opaque)
 
@@ -2471,6 +2479,8 @@ def may_reach_main_checkout(parsed):
     if any(CD_WORD.search(text) or "-C" in text for text in parsed.opaque):
         return True
     reachable = reachable_directories(parsed)
+    if reachable is None:
+        return True
     return not all(stays_in_known_directories(segment, parsed, reachable) for segment in parsed.segments)
 
 
@@ -2484,7 +2494,7 @@ def hints_main_checkout(parsed):
 
 def relocates_unseen(segment):
     head = head_of(segment)
-    if segment.forwarded is not None or head in UNSEEN_RELOCATORS or \
+    if segment.forwarded is not None or head in UNSEEN_RELOCATORS or (segment.wrapped and "xargs" in segment.source) or \
             (head == "find" and any(word in FIND_EXEC for word in segment.words)):
         return True
     if not segment.words:
@@ -2545,7 +2555,7 @@ def stays_in_known_directories(segment, parsed, reachable):
     if not changes_directory(segment) and not LOCATOR_TEXT.search(segment.source):
         return True
     tokens = shell_tokens(segment.source)
-    if tokens is None or (changes_directory(segment) and cd_target(segment, False) is None):
+    if tokens is None or (changes_directory(segment) and cd_target(segment, False) is None) or tokens.count("-C") > 1:
         return False
     locators = [token for previous, token in zip([""] + tokens, tokens) if previous in LOCATOR_OPTIONS] + \
         [value for name, has_value, value in (token.partition("=") for token in tokens)
@@ -2557,9 +2567,9 @@ def known_outside_directory(word, segment, parsed, reachable):
     words = possible_words(word, segment, parsed)
     if words is None:
         return False
-    bases = reachable if reachable is not None else segment.cwds or (segment.cwd,)
-    directories = {resolve_directory(word, base) for word in words for base in bases}
-    return all(directory is not None and not inside_claude_checkout(directory) for directory in directories)
+    directories = {resolve_directory(word, base) for word in words for base in reachable}
+    return all(directory is not None and not inside_claude_checkout(directory) and
+               not ("$" in word and under_root(CLAUDE_HOME, directory)) for directory in directories)
 
 
 def possible_words(word, segment, parsed, depth=EXPANSION_DEPTH):
@@ -2575,7 +2585,8 @@ def possible_words(word, segment, parsed, depth=EXPANSION_DEPTH):
             done.add(home)
             continue
         values = variable_values(found.group(1) or found.group(2), segment, parsed, depth)
-        if values is None:
+        if values is None or any(re.search(r"\s", value) for value in values) or \
+                (found.group(2) and re.match(r":[A-Za-z]", current[found.end():])):
             return None
         pending += [current[:found.start()] + value + current[found.end():] for value in values]
         if len(pending) + len(done) > VALUE_LIMIT:
@@ -2598,7 +2609,7 @@ def binds_before_use(parsed, name, binder, user):
 
 
 def loop_end(parsed, start):
-    """迴圈本體之後第一段的位置；本體有巢狀迴圈就數到配對的 `done`。"""
+    """`for` 本體結尾 `done` 的位置，巢狀 `for` 配對計算；本體有 while／until 時提早結束（只會多判不出）。"""
     depth = 0
     for i in range(start, len(parsed.top)):
         words = parsed.top[i].words
@@ -2609,13 +2620,20 @@ def loop_end(parsed, start):
     return start
 
 
+@functools.lru_cache(maxsize=256)
+def rebound_unseen(name, bare):
+    """賦值與單變數 `for` 以外會改到變數的寫法。"""
+    word = rf"\b{re.escape(name)}\b"
+    return bool(re.search(rf"\b(?:{VARIABLE_BINDERS})\b[^;&|\n]*{word}|\bprintf\s+-v\s*{word}|{word}\+=|"
+                          rf"\bfor\s+\w+\s+(?!in\b)[^;\n]*{word}|\bfunction\b", bare))
+
+
 def variable_values(name, segment, parsed, depth):
     """變數在使用段可能有的所有值：每一次賦值與 `for … in` 的字都要在頂層且是字面，使用前一定已綁定；判不出回 None。"""
     user = top_position(parsed, segment)
     if name == "HOME":
-        return None if re.search(r"\bHOME\+?=", parsed.cmd) else [os.path.expanduser("~")]
-    if user is None or depth == 0 or \
-            re.search(rf"\b(?:{VARIABLE_BINDERS})\b[^;&|\n]*\b{re.escape(name)}\b|\b{re.escape(name)}\+=", parsed.cmd):
+        return None if re.search(r"\bHOME\+?=", parsed.heredocs.bare) else [os.path.expanduser("~")]
+    if user is None or depth == 0 or rebound_unseen(name, parsed.heredocs.bare):
         return None
     values, bound = [], False
     for other in parsed.segments:
@@ -2639,7 +2657,7 @@ def variable_values(name, segment, parsed, depth):
                 return None
             values += found
         bound = bound or i < user < loop_end(parsed, i)
-    loops = len(re.findall(rf"\bfor\s+{re.escape(name)}\b", parsed.cmd))
+    loops = len(re.findall(rf"\bfor\s+{re.escape(name)}\b", parsed.heredocs.bare))
     if not bound or loops != sum(other.words[:2] == ["for", name] for other in parsed.top):
         return None
     return list(dict.fromkeys(values))
@@ -2681,6 +2699,8 @@ def possible_cwds(cwd, expansion, cdpath):
     for _ in range(2):
         for target in targets:
             found |= {None} if target is None else {resolve_directory(target, base) for base in list(found)}
+        if len(found) > REACHABLE_DIRECTORY_LIMIT:
+            return {None} | {path for path in found if path and textually_under(path, CLAUDE_HOME)}
     return found if len(found) <= CWD_CANDIDATE_LIMIT else found | {None}
 
 
@@ -3707,7 +3727,17 @@ def pattern_kind(pattern, tree, roots):
     return None
 
 
+def expanded_targets(target, segment, parsed):
+    """目標裡的變數展開成所有可能值；判不出就留原字，由 dynamic_reaches 看固定前綴。"""
+    words = possible_words(target.word, segment, parsed) if "$" in target.word else None
+    return [target] if words is None else [target._replace(word=word) for word in sorted(words)]
+
+
 def target_kind(target, segment, parsed):
+    return next(filter(None, (literal_target_kind(t, segment, parsed) for t in expanded_targets(target, segment, parsed))), None)
+
+
+def literal_target_kind(target, segment, parsed):
     risky = parsed.reaches_main_checkout or names_protected_file(target.word) or bool(MAIN_CHECKOUT_TEXT.search(target.word))
     if target.undetermined:
         return target.undetermined if risky else None
@@ -3733,6 +3763,10 @@ def names_protected_file(word):
 
 
 def transcript_kind(target, segment, parsed):
+    return next(filter(None, (literal_transcript_kind(t, segment) for t in expanded_targets(target, segment, parsed))), None)
+
+
+def literal_transcript_kind(target, segment):
     """判不出的目標由 target_kind 擋；這裡只看解析得出或含變數的。"""
     if target.undetermined:
         return None
@@ -4170,20 +4204,40 @@ def segment_migrates(segment, scope, origin=None):
         return container_migrates(segment, call, scope, origin)
     if writes_script_with_migration(segment, scope):
         return True
-    if migration_exempt(segment) or loop_over_exempt(segment, scope.parsed) or gate_evidence_by_variable(segment, scope.parsed):
+    if migration_exempt(segment) or loop_over_exempt(segment, scope) or gate_evidence_by_variable(segment, scope.parsed):
         return False
     if is_sql_client(segment.words[0]):
         return runs_sql_migration(segment, origin, scope)
     return runs_migration_tool(segment, scope.parsed)
 
 
-def loop_over_exempt(segment, parsed):
-    """`for x in …` 的字本身不執行；用到 x 的段全都豁免時才算資料。"""
-    if segment.words[:1] != ["for"] or segment.words[2:3] != ["in"] or parsed.opaque:
+def loop_over_exempt(segment, scope):
+    """`for x in …` 的字本身不執行；用到 x 的段全都豁免、輸出與寫出的檔沒有被執行、也沒流進 heredoc 時才算資料。"""
+    parsed = scope.parsed
+    if segment.words[:1] != ["for"] or segment.words[2:3] != ["in"] or parsed.opaque or scope.output_executed:
         return False
     reference = re.compile(rf"\$\{{?{re.escape(segment.words[1])}\b")
-    return all(migration_exempt(other) for other in parsed.segments
-               if other is not segment and reference.search(other.source))
+    if any(doc.expands and reference.search(doc.body) for doc in parsed.heredocs.fed):
+        return False
+    users = [other for other in parsed.segments if other is not segment and reference.search(other.source)]
+    return not any(other.nested or changes_directory(other) or runs_written_file(other, parsed) for other in users) and \
+        all(map(migration_exempt, users))
+
+
+def written_names(segment):
+    written = [r.target for r in segment.redirects if writes_file(r)]
+    return {os.path.basename(path) for path in written + (operands(segment.words[1:]) if head_of(segment) == "tee" else [])}
+
+
+def written_file_runners(segment, parsed):
+    """同一條指令裡拿這一段寫出的檔去跑的段：檔名（不看目錄）出現在不豁免的段裡就算。"""
+    names = written_names(segment) - {"", "null"}
+    return [other for other in parsed.segments if other is not segment and other.words and not migration_exempt(other) and
+            names & {os.path.basename(word) for word in other.words + [r.target for r in other.redirects if "<" in r.op]}]
+
+
+def runs_written_file(segment, parsed):
+    return bool(written_file_runners(segment, parsed))
 
 
 def gate_evidence_by_variable(segment, parsed):
@@ -4205,17 +4259,54 @@ def executes_piped_output(parsed):
 
 
 def python_edits_only(code, parsed):
-    """只 import 讀寫文字用的模組、沒有任何執行程式的途徑，也沒提到同一條指令會跑的腳本：碼裡的字都是資料。"""
-    modules = [name.strip() for source, names in PYTHON_IMPORT.findall(code) for name in (source or names).split(",")]
+    """只 import 讀寫文字用的模組、沒有任何執行程式的途徑，同一條指令也沒另外跑它提到或看不出的檔：碼裡的字都是資料。"""
     scripts = {os.path.basename(path) for path in scripts_run(parsed) if "/" in path or "." in path}
-    return PYTHON_EDITING_MODULES.issuperset(modules) and not PYTHON_MAY_RUN.search(code) and \
-        not any(name in code for name in scripts)
+    return not any(map(runs_other_files, parsed.segments)) and not any(name in code for name in scripts) and \
+        python_cannot_run(code)
+
+
+@functools.lru_cache(maxsize=64)
+def python_cannot_run(code):
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            nodes = list(ast.walk(ast.parse(code)))
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return False
+    os_uses = {id(node.value) for node in nodes if isinstance(node, ast.Attribute) and node.attr in OS_EDITING_ATTRIBUTES}
+    return all(harmless_node(node, os_uses) for node in nodes)
+
+
+def harmless_node(node, os_uses):
+    if isinstance(node, ast.Import):
+        return all(alias.name in PYTHON_EDITING_MODULES and not (alias.asname and alias.name in ("os", "sys"))
+                   for alias in node.names)
+    if isinstance(node, ast.ImportFrom):
+        return not node.level and node.module in PYTHON_EDITING_MODULES - {"os", "sys"} and \
+            all(alias.name not in ("os", "sys") for alias in node.names)
+    if isinstance(node, ast.Name):
+        return node.id not in PYTHON_RUNNING_NAMES and (node.id != "os" or id(node) in os_uses) and plain_name(node.id)
+    if isinstance(node, ast.Attribute):
+        return not PYTHON_RUNNING_ATTRIBUTE.fullmatch(node.attr) and plain_name(node.attr)
+    return True
+
+
+def plain_name(name):
+    return not name.startswith("__") or name in PYTHON_PLAIN_DUNDERS
+
+
+def runs_other_files(segment):
+    """會跑別的檔、又看不出跑了什麼的段。"""
+    return head_of(segment) in FILE_RUNNERS or segment.forwarded is not None or \
+        bool(segment.words and container_call(segment.words)) or container_cli(segment.words or [""])[1][:1] == ["cp"] and \
+        command_name(segment.words[0]) in CONTAINER_CLIS
 
 
 def fed_body_migrates(doc, output_executed, parsed):
     if interpreter_name(doc.receiver):
         return code_runs_migration(doc.body) and \
-            not (interpreter_name(doc.receiver) == "python" and python_edits_only(doc.body, parsed) and not output_executed)
+            not (interpreter_name(doc.receiver) == "python" and not doc.substituted and not output_executed and
+                 python_edits_only(doc.body, parsed))
     if doc.receiver in MIGRATION_EXEMPT_HEADS and not output_executed:
         return False
     return migration_text(doc.body)
@@ -4322,8 +4413,15 @@ def waives(segment):
 def waive_hit(parsed):
     if any(re.search(r"gate-evidence\s+(--\s+)?waive", unquoted(text)) for text in parsed.opaque):
         return Hit(WAIVE_DENIAL, None)
-    segment = next((s for s in parsed.segments if waives(s)), None)
+    segment = next((s for s in parsed.segments if waives(s) or waives_by_variable(s, parsed)), None)
     return Hit(WAIVE_DENIAL, segment) if segment else None
+
+
+def waives_by_variable(segment, parsed):
+    if not segment.words or not VARIABLE_REFERENCE.fullmatch(segment.words[0]):
+        return False
+    heads = possible_words(segment.words[0], segment, parsed) or ()
+    return any(waives(segment._replace(words=[head] + segment.words[1:])) for head in heads)
 
 
 def is_release_flow(word):
@@ -4429,10 +4527,27 @@ def hard_block(segment):
 
 
 def effective_length(cmd):
-    """流進非 shell 的 heredoc 內文不算長度：照一般長度的指令解析、判定。總長超過 MAX_FED_CMD 一律算超長。"""
+    """只當資料的 heredoc 內文不算長度；會在同一條指令裡執行、而看不出只是改檔的內文照算。總長超過 MAX_FED_CMD 一律算
+    超長。"""
     if len(cmd) <= MAX_CMD or len(cmd) > MAX_FED_CMD:
         return len(cmd)
-    return len(cmd) - sum(len(doc.body) for doc in heredocs(cmd).fed if doc.receiver not in SHELLS and not doc.evaluated)
+    parsed = parse(cmd, None)
+    if not parsed.parsable:
+        return len(cmd)
+    writers = [segment for segment in parsed.segments if any("<<" in r.op for r in segment.redirects)]
+    runners = [runner for writer in writers for runner in written_file_runners(writer, parsed)]
+    python_only = all(interpreter_name(head_of(runner)) == "python" for runner in runners)
+    output_executed = executes_piped_output(parsed)
+
+    def is_data(doc):
+        if doc.receiver == "git":
+            return True
+        if doc.substituted or output_executed:
+            return False
+        if interpreter_name(doc.receiver) == "python":
+            return python_edits_only(doc.body, parsed)
+        return doc.receiver in ("cat", "tee") and (not runners or (python_only and python_edits_only(doc.body, parsed)))
+    return len(cmd) - sum(len(doc.body) for doc in parsed.heredocs.fed if is_data(doc))
 
 
 def too_long_keyword(cmd, cwd):

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PreToolUse hook（Bash）：硬擋危險命令；高風險動作 deny 並附下一步；nginx 與既有警示 ask。
+r"""PreToolUse hook（Bash）：硬擋危險命令；高風險動作 deny 並附下一步；nginx 與既有警示 ask。
 bypassPermissions 下 ask 會被自動放行、只是提示，擋得住的只有 deny；Mike 在輸入框以 `! <指令>` 執行的指令不經 hook。
 防的是自然寫出的高風險指令；刻意繞過（字串拼接、變數間接、同指令建 symlink 等）另走 OS 層，不在本 hook 範圍。
 
@@ -38,16 +38,18 @@ run、bundle exec、dotenv、op／doppler／infisical／railway run、aws-vault�
 命中時不附可複製指令；整條單段、無換行時照附原指令。`~`、`$HOME` 一律展開。
 
 deny 類別（排在既有 ask 之前；寫入與 migration 兩類在單純唯讀指令免判）：
-1. 超過 MAX_CMD 字元：不解析；同時含 `git`、`push`，或含 TOO_LONG_KEYWORDS，或 payload cwd 在 ~/.claude 之下（含本身）且含
+1. 超過 MAX_CMD 字元（流進非 shell 的 heredoc 內文不計，總長上限 MAX_FED_CMD）：不解析；同時含 `git`、`push`，或含 TOO_LONG_KEYWORDS，或 payload cwd 在 ~/.claude 之下（含本身）且含
    `git` 或相對的受保護名稱 → deny。
 2. `gate-evidence waive`：剝殼後指令頭（直譯器則取第一個引數）basename 符合 `gate-evid*` 且接 `waive`。
 「可能碰到主 checkout」（may_reach_main_checkout）：payload cwd 未知、在 ~/.claude 之下或是它的 linked worktree（往上找到的
-.git 目錄或 gitfile 指向 ~/.claude/.git 之下，gitfile 讀不到也算）、字面含 MAIN_CHECKOUT_TEXT（`.claude` 但不是 `.claude-`
-開頭的 sibling、`$HOME`、`${HOME}`、字首的 `~`、ClaudeCode）、提到 CDPATH、切不開的內層含 cd 或 `-C`、cd 目標判不出
+.git 目錄或 gitfile 指向 ~/.claude/.git 之下，gitfile 讀不到也算）、提到 CDPATH、切不開的內層含 cd 或 `-C`、cd 目標判不出
 （cd_target 為 None：`cd -`、popd、glob 等），或位置類參數（LOCATOR_OPTIONS：`-C`、`--git-dir`、`--work-tree`、GIT_DIR 類
 賦值、轉交指令換目錄選項如 `env -C`、`sudo -D`、`uv --directory`）與 cd 運算元展開後不是 LITERAL_PATH（含命令替換、反引號、
-glob、大括號、`~`、未展開的變數）、或解析出的目錄可能碰到主 checkout。變數只展開「同一條指令頂層、只出現一次、在使用段之前、
-前面只隔 `;`／換行、自身不接管線或背景的只有賦值段」給的字面絕對路徑，巢狀段的變數一律不展開。
+glob、大括號、未展開的變數）、或解析出的任一目錄可能碰到主 checkout。變數（variable_values）展開成所有可能值：頂層只有賦值的段
+給的絕對路徑，與頂層 `for x in …` 的字面字；使用前要一定已綁定（前面只隔 `;`／換行的賦值，或人在迴圈本體裡），任何一次綁定判不出、
+`+=`、巢狀段裡用到的都不展開。字面含 MAIN_CHECKOUT_TEXT（`.claude` 但不是 `.claude-` 開頭的 sibling、`$HOME`、字首的 `~`、
+ClaudeCode）只在整條或內層切不開、或有段會換掉本 shell 目錄而看不到（relocates_unseen：eval、source、trap、alias、xargs、
+`find -exec`、字串腳本）時算；判不出的寫入目標自己含這些字也照擋。
 3. 切不開的字面含 git（OPAQUE_GIT）→ deny、不可核准，除非不會碰到主 checkout、字面不含 push 與 OPAQUE_GIT_HAZARD（設定
    注入、exec 類字樣），且每個 git 之後（略過全域選項）的子命令都在 OPAQUE_GIT_READONLY 或是無參數／`--list` 的 branch；
    git 後接 `-`、`/` 等其他字元（dashed 形式、路徑）、git 之後沒有子命令、唯讀子命令帶 `-o`／`--output` 也擋。
@@ -276,6 +278,7 @@ GIT_WORD = r"\b(?i:git)"
 PUSH_RE = GIT_WORD + GIT_GLOBAL + SP + "push" + WORD_END
 FORCE_RE = PUSH_RE + r"(?:[^;&|\n]|\\\n)*(?:\s--force(?:-with-lease)?\b|\s-[A-Za-z0-9]*f[A-Za-z0-9]*" + WORD_END + r"|\s\+\S)"
 MAX_CMD = 8192
+MAX_FED_CMD = 65536
 NESTING_DEPTH = 3
 MAX_SUBSTITUTION_NESTING = 64
 TIME_LIMIT = 7
@@ -373,6 +376,10 @@ MAIN_CHECKOUT_ALLOWED = frozenset({"commit", "add", "update-index", "hash-object
                                    "status", "diff", "show", "blame", "ls-files", "rev-parse", "ls-remote", "merge-base",
                                    "cat-file", "for-each-ref", "config", "rev-list", "ls-tree", "grep", "reflog",
                                    "show-ref", "describe", "shortlog", "check-ignore"})
+READS_REPO_ONLY = frozenset({"merge-tree", "cherry", "name-rev", "count-objects"})
+TAG_LIST_MODE = re.compile(r"-l|--list|-n\d*|--(?:contains|no-contains|merged|no-merged|points-at)(?:=.*)?", re.DOTALL)
+TAG_LIST_OPTION = re.compile(TAG_LIST_MODE.pattern + r"|-i|--(?:sort|format|column|no-column|ignore-case)(?:=.*)?", re.DOTALL)
+ARCHIVE_OUTPUT = re.compile(r"-[A-Za-z0-9]*o")
 MAIN_CHECKOUT_HEADLINE = "主 checkout（{}）的 git {}：{}，{}"
 MIKE_ONLY = "一律由 Mike 執行"
 APPROVAL_OR_MIKE = "問卷核准或 Mike `!`"
@@ -457,7 +464,12 @@ CD_WORD = re.compile(r"\b(?:cd|pushd|popd|chdir)\b")
 MAIN_CHECKOUT_TEXT = re.compile(r"\.claude(?![\w-])|\$\{?HOME\b|(?:^|[\s=:'\"(])~|ClaudeCode", re.IGNORECASE)
 VARIABLE_REFERENCE = re.compile(r"\$(?:\{(\w+)\}|(\w+))")
 LITERAL_PATH = re.compile(r"[^$`{}*?\[\]()~]+")
-VARIABLE_BINDERS = "for|select|read|getopts|mapfile|readarray|local|declare|typeset|export|readonly|unset"
+VALUE_LIMIT = 64
+REACHABLE_DIRECTORY_LIMIT = 256
+EXPANSION_DEPTH = 3
+LOOP_OPENERS = frozenset({"for", "select"})
+CONDITIONAL_BLOCK = re.compile(r"\b(?:if|while|until|case|select|function|repeat|foreach)\b|[{(]")
+VARIABLE_BINDERS = "select|read|getopts|mapfile|readarray|local|declare|typeset|export|readonly|unset"
 CWD_CANDIDATE_LIMIT = 16
 RM_RF_BLOCK = "硬擋：rm -rf 被全域規則禁止。請改用精確路徑逐一刪除，或請 Mike 手動執行。"
 FORCE_PUSH_BLOCK = "硬擋：force push 被全域規則禁止。"
@@ -539,6 +551,12 @@ PYTHON_IMPORT = re.compile(r"\bfrom\s+([\w.]+)\s+import\b|\bimport\s+([^\n;]+)")
 PYTHON_READING_MODULES = frozenset({"json", "sys", "re", "os", "os.path", "collections", "itertools", "functools", "glob", "pathlib",
                                     "datetime", "time", "hashlib", "math", "csv", "ast", "textwrap", "pprint", "difflib",
                                     "statistics", "string", "typing"})
+PYTHON_EDITING_MODULES = PYTHON_READING_MODULES | {"io", "shutil", "unicodedata", "copy", "uuid", "base64"}
+PYTHON_MAY_RUN = re.compile(
+    r"\b(?:subprocess|system|popen|exec[vl]?\w*|eval|compile|spawn\w*|fork\w*|getattr|globals|locals|vars|__\w+__|pty|ctypes|"
+    r"importlib|runpy|modules)\b|\bfrom\s+(?:os|sys)\s+import\b|\bimport\s+[^\n;]*\bas\b|"
+    r"\bos\.(?!(?:path|environ|getcwd|getenv|listdir|walk|scandir|stat|sep|fspath|makedirs|remove|rename|replace|unlink)\b)|"
+    r"\bos\b(?!\s*\.|\s*(?:,|$))", re.MULTILINE)
 PYTHON_MAY_WRITE = re.compile(
     r"\b(?:subprocess|system|popen|exec\w*|eval|spawn\w*|getattr|globals|locals|vars|__\w+__|pty|ctypes)\b|\bfrom\s+os\s+import\b|"
     r"\bos\.(?!(?:path|environ|getcwd|getenv|listdir|walk|scandir|stat|sep|fspath)\b)|\bopen\b(?!\s*\()|"
@@ -624,7 +642,7 @@ PROSE_RUNNERS = frozenset({"make", "npm", "pnpm", "yarn", "npx", "go", "php", "r
                            "deno", "prisma", "knex", "sequelize", "typeorm", "atlas", "sqlx", "diesel", "docker",
                            "kubectl", "psql", "mysql", "mariadb", "liquibase", "dbmate", "sqitch", "migrate"})
 TEXT_CONSUMERS = frozenset({"head", "tail", "grep", "egrep", "fgrep", "sort", "uniq", "wc", "cut", "column", "jq",
-                            "less", "cat"})
+                            "less", "cat", "tr", "nl", "tac", "rev"})
 MIGRATION_TOKENS = frozenset({"migrate", "migrates", "migration", "migrations", "migrator", "alembic", "flyway", "goose"})
 TEST_FILE = re.compile(r"test_[^/]*\.py|[^/]*_test\.go|[^/]*\.(?:test|spec)\.[^/]*|(?:\w+\.)*test_\w+", re.IGNORECASE)
 CHECK_PREFIX = re.compile(r"(?:test|check|lint)-(.+)", re.IGNORECASE)
@@ -649,9 +667,9 @@ MIGRATION_EXEMPT_COMMANDS = {
                            "yq", "sort", "uniq", "cut", "tr", "column", "nl", "tac", "rev", "egrep", "fgrep", "zcat",
                            "zgrep", "journalctl"},
     "輸出文字": TEXT_COMMANDS,
-    "編輯": frozenset({"vim", "vi", "nvim", "nano", "emacs", "code", "subl", "open", "sed", "gsed"}),
+    "編輯": frozenset({"vim", "vi", "nvim", "nano", "emacs", "code", "subl", "open", "sed", "gsed", "gofmt"}),
     "檔案操作": frozenset({"cp", "mv", "ln", "mkdir", "rmdir", "touch", "rm", "chmod", "chown", "find", "tree", "tee"}),
-    "比對": frozenset({"diff", "cmp"}),
+    "比對": frozenset({"diff", "cmp", "test", "["}),
     "換目錄": CD_HEADS,
 }
 MIGRATION_EXEMPT_HEADS = frozenset().union(*MIGRATION_EXEMPT_COMMANDS.values())
@@ -753,6 +771,7 @@ FORWARDERS = {
 }
 LOCATOR_OPTIONS = frozenset({"-C", "--git-dir", "--work-tree", *GIT_LOCATION_ENV}).union(
     *(spec.chdir_options for spec in FORWARDERS.values()))
+UNSEEN_RELOCATORS = frozenset({"eval", "source", ".", "trap", "xargs", "alias"})
 LOCATOR_TEXT = re.compile("|".join(map(re.escape, sorted(LOCATOR_OPTIONS))))
 OPAQUE_GIT_HAZARD = re.compile("|".join([
     r"(?<![\w-])-[A-Za-z]*[cxuO]", r"--config-env", r"--exec-path", r"--template", r"\b(?:submodule|bisect|config|alias)\b",
@@ -1849,6 +1868,7 @@ class Segment(NamedTuple):
     nested: bool = False
     runs_here: bool = True
     wrapped: bool = False
+    chdirs: tuple = ()
     cwds: tuple = ()
     piped: bool = False
 
@@ -1992,6 +2012,7 @@ class Unwrapped(NamedTuple):
     cwd: Optional[str]
     runs_here: bool
     wrapped: bool
+    chdirs: tuple = ()
 
 
 def unwrap(words, cwd):
@@ -1999,7 +2020,7 @@ def unwrap(words, cwd):
     的字串另判。
     轉交指令名不分大小寫（macOS 檔案系統不分大小寫）；大小寫不同的寫法找到的是 PATH 上的外部程式而非 builtin，之後的
     指令不在本 shell 跑（runs_here=False）。wrapped：剝過任何轉交指令。"""
-    assigns, forwarded, runs_here, wrapped = {}, None, True, False
+    assigns, forwarded, runs_here, wrapped, chdirs = {}, None, True, False, ()
     while words:
         if words[0] in RESERVED_HEADS:
             words = words[1:]
@@ -2024,6 +2045,7 @@ def unwrap(words, cwd):
         for name, value in found:
             if name in spec.chdir_options:
                 cwd = resolve_directory(value, cwd) if value else None
+                chdirs += (value,)
             if name in spec.script_options:
                 forwarded = value
             if name in spec.split_options:
@@ -2036,10 +2058,10 @@ def unwrap(words, cwd):
         runs_here = runs_here and spec.runs_here and forwarder in FORWARDERS
         wrapped = True
         if spec.command_flag and words[:1] == [spec.command_flag]:
-            return Unwrapped(assigns, [], words[1] if len(words) > 1 else "", cwd, runs_here, wrapped)
+            return Unwrapped(assigns, [], words[1] if len(words) > 1 else "", cwd, runs_here, wrapped, chdirs)
         if spec.through_shell:
             forwarded = " ".join(words)
-    return Unwrapped(assigns, words, forwarded, cwd, runs_here, wrapped)
+    return Unwrapped(assigns, words, forwarded, cwd, runs_here, wrapped, chdirs)
 
 
 def without_reserved(tokens):
@@ -2062,7 +2084,8 @@ def make_segment(cwd, tokens, runs_here=True):
     source = " ".join(t if is_punct(t) else ESCAPED_SOURCE.get(t) or quote_word(t) for t in spoken)
     unwrapped = unwrap(words, cwd)
     return Segment(unwrapped.cwd, unwrapped.assigns, unwrapped.words, redirects, source, unwrapped.forwarded,
-                   runs_here=runs_here and unwrapped.runs_here, wrapped=unwrapped.wrapped)
+                   runs_here=runs_here and unwrapped.runs_here, wrapped=unwrapped.wrapped,
+                   chdirs=unwrapped.chdirs)
 
 
 def command_name(word):
@@ -2443,11 +2466,48 @@ def parse(cmd, cwd):
 
 def may_reach_main_checkout(parsed):
     cwd = parsed.cwd
-    if not cwd or inside_claude_checkout(cwd) or MAIN_CHECKOUT_TEXT.search(parsed.cmd) or mentions_cdpath(parsed.cmd):
+    if not cwd or inside_claude_checkout(cwd) or hints_main_checkout(parsed) or mentions_cdpath(parsed.cmd):
         return True
     if any(CD_WORD.search(text) or "-C" in text for text in parsed.opaque):
         return True
-    return not all(stays_in_known_directories(segment, parsed) for segment in parsed.segments)
+    reachable = reachable_directories(parsed)
+    return not all(stays_in_known_directories(segment, parsed, reachable) for segment in parsed.segments)
+
+
+def hints_main_checkout(parsed):
+    """字面提到主 checkout 只在會換掉本 shell 目錄或看不到內容的地方才算：子行程換不了本 shell 的目錄，位置類參數與 cd
+    由 stays_in_known_directories 逐一解析，寫入目標由 target_kind 判。"""
+    if not MAIN_CHECKOUT_TEXT.search(parsed.cmd):
+        return False
+    return not parsed.parsable or bool(parsed.opaque) or any(map(relocates_unseen, parsed.segments))
+
+
+def relocates_unseen(segment):
+    head = head_of(segment)
+    if segment.forwarded is not None or head in UNSEEN_RELOCATORS or \
+            (head == "find" and any(word in FIND_EXEC for word in segment.words)):
+        return True
+    if not segment.words:
+        return False
+    if re.search(r"[$`]", segment.words[0]):
+        return any(MAIN_CHECKOUT_TEXT.search(word) for word in segment.words[1:])
+    return bool(MAIN_CHECKOUT_TEXT.search(segment.words[0])) and os.path.isdir(resolve_word(segment.words[0], None) or "/")
+
+
+def reachable_directories(parsed):
+    """本指令任何地方 cd 得到的所有目錄（變數與迴圈展開後）；判不出回 None。"""
+    found = {resolve_word(parsed.cwd, None)}
+    moves = [segment for segment in parsed.segments if changes_directory(segment)]
+    for _ in range(2):
+        for segment in moves:
+            target = cd_target(segment, False)
+            words = possible_words(target, segment, parsed) if target is not None else None
+            if words is None:
+                return None
+            found |= {resolve_directory(word, base) for word in words for base in list(found)}
+            if None in found or len(found) > REACHABLE_DIRECTORY_LIMIT:
+                return None
+    return found
 
 
 def inside_claude_checkout(path):
@@ -2478,7 +2538,7 @@ def gitfile_points_into(marker, common):
     return under_root(os.path.join(os.path.dirname(marker), line[len("gitdir:"):].strip()), common)
 
 
-def stays_in_known_directories(segment, parsed):
+def stays_in_known_directories(segment, parsed, reachable):
     if not changes_directory(segment) and not LOCATOR_TEXT.search(segment.source):
         return True
     tokens = shell_tokens(segment.source)
@@ -2487,35 +2547,99 @@ def stays_in_known_directories(segment, parsed):
     locators = [token for previous, token in zip([""] + tokens, tokens) if previous in LOCATOR_OPTIONS] + \
         [value for name, has_value, value in (token.partition("=") for token in tokens)
          if has_value and name in LOCATOR_OPTIONS] + (cd_operands(segment) if changes_directory(segment) else [])
-    return all(known_outside_directory(word, segment, parsed) for word in locators)
+    return all(known_outside_directory(word, segment, parsed, reachable) for word in locators)
 
 
-def known_outside_directory(word, segment, parsed):
-    def literal(match):
-        value = literal_value(match.group(1) or match.group(2), segment, parsed)
-        return "$" if value is None else value
-    expanded = VARIABLE_REFERENCE.sub(literal, word)
-    if not LITERAL_PATH.fullmatch(expanded):
+def known_outside_directory(word, segment, parsed, reachable):
+    words = possible_words(word, segment, parsed)
+    if words is None:
         return False
-    directories = [resolve_directory(expanded, base) for base in segment.cwds or (segment.cwd,)]
+    bases = reachable if reachable is not None else segment.cwds or (segment.cwd,)
+    directories = {resolve_directory(word, base) for word in words for base in bases}
     return all(directory is not None and not inside_claude_checkout(directory) for directory in directories)
 
 
-def literal_value(name, segment, parsed):
-    if re.search(rf"\b(?:{VARIABLE_BINDERS})\b[^;&|\n]*\b{re.escape(name)}\b", parsed.cmd):
-        return None
-    assigned = [other for other in parsed.segments if name in other.assigns]
-    if len(assigned) != 1 or assigned[0].words:
-        return None
-    binder = next((i for i, other in enumerate(parsed.top) if other is assigned[0]), None)
-    user = next((i for i, other in enumerate(parsed.top) if other is segment), None)
-    if binder is None or user is None or binder >= user:
-        return None
+def possible_words(word, segment, parsed, depth=EXPANSION_DEPTH):
+    """word 裡的變數換成所有可能值後的字；任一個判不出、展開後不是字面路徑或組合太多回 None。"""
+    pending, done = [word], set()
+    while pending:
+        current = pending.pop()
+        found = VARIABLE_REFERENCE.search(current)
+        if found is None:
+            home = re.sub(r"^~(?=/|$)", lambda _: os.path.expanduser("~"), current)
+            if not LITERAL_PATH.fullmatch(home) or home.startswith(("-", "+")):
+                return None
+            done.add(home)
+            continue
+        values = variable_values(found.group(1) or found.group(2), segment, parsed, depth)
+        if values is None:
+            return None
+        pending += [current[:found.start()] + value + current[found.end():] for value in values]
+        if len(pending) + len(done) > VALUE_LIMIT:
+            return None
+    return done
+
+
+def top_position(parsed, segment):
+    return next((i for i, other in enumerate(parsed.top) if other is segment), None)
+
+
+def binds_before_use(parsed, name, binder, user):
+    """binder 的賦值在 user 之前一定執行過：前面沒有條件串接、條件區塊或函式；在 `for` 本體裡賦值的只算同一個本體內的使用。"""
     before, after = parsed.separators[:binder], parsed.separators[binder]
-    if any(set(separator) - {";", "\n"} for separator in before) or re.search(r"[|&]", re.sub(r"&&|\|\|", "", after)):
+    loops = [i for i in range(binder) if parsed.top[i].words[:1] == ["for"]]
+    preceding = re.split(rf"\b{re.escape(name)}=", parsed.heredocs.bare, maxsplit=1)[0]
+    return binder < user and not any(set(separator) - {";", "\n"} for separator in before) and \
+        not re.search(r"[|&]", re.sub(r"&&|\|\|", "", after)) and not CONDITIONAL_BLOCK.search(preceding) and \
+        all(loop_end(parsed, i) < binder or user < loop_end(parsed, i) for i in loops)
+
+
+def loop_end(parsed, start):
+    """迴圈本體之後第一段的位置；本體有巢狀迴圈就數到配對的 `done`。"""
+    depth = 0
+    for i in range(start, len(parsed.top)):
+        words = parsed.top[i].words
+        depth += bool(words) and words[0] in LOOP_OPENERS
+        depth -= bool(words) and words[0] == "done"
+        if depth == 0:
+            return i
+    return start
+
+
+def variable_values(name, segment, parsed, depth):
+    """變數在使用段可能有的所有值：每一次賦值與 `for … in` 的字都要在頂層且是字面，使用前一定已綁定；判不出回 None。"""
+    user = top_position(parsed, segment)
+    if name == "HOME":
+        return None if re.search(r"\bHOME\+?=", parsed.cmd) else [os.path.expanduser("~")]
+    if user is None or depth == 0 or \
+            re.search(rf"\b(?:{VARIABLE_BINDERS})\b[^;&|\n]*\b{re.escape(name)}\b|\b{re.escape(name)}\+=", parsed.cmd):
         return None
-    value = assigned[0].assigns[name]
-    return value if value.startswith("/") and LITERAL_PATH.fullmatch(value) else None
+    values, bound = [], False
+    for other in parsed.segments:
+        if name in other.assigns:
+            binder, value = top_position(parsed, other), other.assigns[name]
+            if binder is None or other.words or not re.match(r"[/~$]", value):
+                return None
+            found = possible_words(value, other, parsed, depth - 1)
+            if found is None or not all(word.startswith("/") for word in found):
+                return None
+            values += found
+            bound = bound or binds_before_use(parsed, name, binder, user)
+    for i, other in enumerate(parsed.top):
+        if other.words[:1] != ["for"] or other.words[1:2] != [name]:
+            continue
+        if other.words[2:3] != ["in"]:
+            return None
+        for word in other.words[3:]:
+            found = possible_words(word, other, parsed, depth - 1)
+            if found is None:
+                return None
+            values += found
+        bound = bound or i < user < loop_end(parsed, i)
+    loops = len(re.findall(rf"\bfor\s+{re.escape(name)}\b", parsed.cmd))
+    if not bound or loops != sum(other.words[:2] == ["for", name] for other in parsed.top):
+        return None
+    return list(dict.fromkeys(values))
 
 
 def mentions_cdpath(text):
@@ -2584,8 +2708,15 @@ def settle_segments(expansion, cwd, cdpath, exported):
         done = id(segment) in settled_ids
         assigns = {**exported, **segment.assigns} if is_git(segment) else segment.assigns
         result[id(segment)] = segment._replace(cwd=segment.cwd if done else None, assigns=assigns,
-                                               cwds=(segment.cwd,) if done else tuple(candidates))
+                                               cwds=(segment.cwd,) if done else chdir_from(candidates, segment.chdirs))
     return result
+
+
+def chdir_from(bases, chdirs):
+    """轉交指令的換目錄選項（`env -C`）只對那一段有效，從每個可能的工作目錄各走一次。"""
+    for value in chdirs:
+        bases = {resolve_directory(value, base) if value else None for base in bases}
+    return tuple(bases)
 
 
 def exported_variables(segments):
@@ -3008,10 +3139,28 @@ def moves_branch(call):
                                             any(BRANCH_MOVE_SHORT.fullmatch(arg) for arg in args))
 
 
+def lists_tags(args):
+    options = [arg for arg in args if arg.startswith("-")]
+    return all(map(TAG_LIST_OPTION.fullmatch, options)) and \
+        (len(options) == len(args) or any(map(TAG_LIST_MODE.fullmatch, options)))
+
+
+def reads_repo_only(call):
+    """不改 ref、index、工作區與設定的子命令形狀，在哪個 repo 跑都一樣。"""
+    args = call.args
+    if call.subcommand == "remote":
+        return all(arg in ("-v", "--verbose") for arg in args) or args[:1] in (["get-url"], ["show"])
+    if call.subcommand == "tag":
+        return lists_tags(args)
+    if call.subcommand == "archive":
+        return not has_flag(args, ("--output", "--remote", "--exec")) and not any(ARCHIVE_OUTPUT.match(arg) for arg in args)
+    return call.subcommand in READS_REPO_ONLY
+
+
 def main_checkout_breach(call):
     if call.subcommand == "merge":
         return Breach.MERGE_SHAPE
-    if call.subcommand not in MAIN_CHECKOUT_ALLOWED:
+    if call.subcommand not in MAIN_CHECKOUT_ALLOWED and not reads_repo_only(call):
         return Breach.SUBCOMMAND
     return Breach.REF_MOVE if moves_branch(call) else None
 
@@ -3556,7 +3705,7 @@ def pattern_kind(pattern, tree, roots):
 
 
 def target_kind(target, segment, parsed):
-    risky = parsed.reaches_main_checkout or names_protected_file(target.word)
+    risky = parsed.reaches_main_checkout or names_protected_file(target.word) or bool(MAIN_CHECKOUT_TEXT.search(target.word))
     if target.undetermined:
         return target.undetermined if risky else None
     roots = protected_roots()
@@ -3988,9 +4137,25 @@ def scripts_run(parsed):
 
 
 def writes_script_with_migration(segment, scope):
-    written = {os.path.normpath(r.target) for r in segment.redirects if writes_file(r)}
-    texts = [segment_text(segment)] + [doc.body for doc in scope.parsed.heredocs.fed]
-    return bool(written & scope.scripts_run) and any(map(migration_text, texts))
+    written = {os.path.normpath(r.target) for r in segment.redirects if writes_file(r)} & scope.scripts_run
+    if not written:
+        return False
+    python_only = written <= python_scripts(scope.parsed)
+    bodies = [doc.body for doc in scope.parsed.heredocs.fed
+              if not (python_only and python_edits_only(doc.body, scope.parsed))]
+    return any(map(migration_text, [segment_text(segment)] + bodies))
+
+
+def python_scripts(parsed):
+    """只被 python 當腳本跑的檔。"""
+    by_python, otherwise = set(), set()
+    for segment in parsed.segments:
+        head, name = head_of(segment), interpreter_name(head_of(segment))
+        operand = {os.path.normpath(word) for word in operands(segment.words[1:])[:1]}
+        by_python |= operand if name == "python" else set()
+        otherwise |= operand if head in SCRIPT_EVALUATORS or (name and name != "python") else set()
+        otherwise |= {os.path.normpath(word) for word in segment.words[:1]}
+    return by_python - otherwise
 
 
 def segment_migrates(segment, scope, origin=None):
@@ -4002,11 +4167,27 @@ def segment_migrates(segment, scope, origin=None):
         return container_migrates(segment, call, scope, origin)
     if writes_script_with_migration(segment, scope):
         return True
-    if migration_exempt(segment):
+    if migration_exempt(segment) or loop_over_exempt(segment, scope.parsed) or gate_evidence_by_variable(segment, scope.parsed):
         return False
     if is_sql_client(segment.words[0]):
         return runs_sql_migration(segment, origin, scope)
     return runs_migration_tool(segment, scope.parsed)
+
+
+def loop_over_exempt(segment, parsed):
+    """`for x in …` 的字本身不執行；用到 x 的段全都豁免時才算資料。"""
+    if segment.words[:1] != ["for"] or segment.words[2:3] != ["in"] or parsed.opaque:
+        return False
+    reference = re.compile(rf"\$\{{?{re.escape(segment.words[1])}\b")
+    return all(migration_exempt(other) for other in parsed.segments
+               if other is not segment and reference.search(other.source))
+
+
+def gate_evidence_by_variable(segment, parsed):
+    if not segment.words or not VARIABLE_REFERENCE.fullmatch(segment.words[0]):
+        return False
+    heads = possible_words(segment.words[0], segment, parsed)
+    return bool(heads) and all(records_gate_evidence([head] + segment.words[1:]) for head in heads)
 
 
 def pipe_receivers(segments):
@@ -4020,9 +4201,18 @@ def executes_piped_output(parsed):
     return any(not migration_exempt(receiver) for receiver in pipe_receivers(parsed.segments))
 
 
-def fed_body_migrates(doc, output_executed):
+def python_edits_only(code, parsed):
+    """只 import 讀寫文字用的模組、沒有任何執行程式的途徑，也沒提到同一條指令會跑的腳本：碼裡的字都是資料。"""
+    modules = [name.strip() for source, names in PYTHON_IMPORT.findall(code) for name in (source or names).split(",")]
+    scripts = {os.path.basename(path) for path in scripts_run(parsed) if "/" in path or "." in path}
+    return PYTHON_EDITING_MODULES.issuperset(modules) and not PYTHON_MAY_RUN.search(code) and \
+        not any(name in code for name in scripts)
+
+
+def fed_body_migrates(doc, output_executed, parsed):
     if interpreter_name(doc.receiver):
-        return code_runs_migration(doc.body)
+        return code_runs_migration(doc.body) and \
+            not (interpreter_name(doc.receiver) == "python" and python_edits_only(doc.body, parsed) and not output_executed)
     if doc.receiver in MIGRATION_EXEMPT_HEADS and not output_executed:
         return False
     return migration_text(doc.body)
@@ -4094,6 +4284,8 @@ def readonly_statement(statement):
 
 
 def readonly_sql(value, options):
+    if options.client_syntax:
+        value = re.sub(r"\\[Gg]\s*(?=;|$)", ";", value)
     statements = [statement.strip() for statement in value.split(";") if statement.strip()]
     return bool(statements) and all(map(readonly_statement, statements)) and not SQL_ESCAPES_READONLY.search(value) \
         and not (options.client_syntax and options.client_syntax.search(value))
@@ -4112,7 +4304,7 @@ def migration_hit(parsed):
                 supabase_text(" | ".join(segment_text(part) for part in pipeline)):
             return Hit(MIGRATION_DENIAL, None)
     fed = [doc for doc in parsed.heredocs.fed if doc.scanned]
-    return Hit(MIGRATION_DENIAL, None) if any(fed_body_migrates(doc, output_executed) for doc in fed) else None
+    return Hit(MIGRATION_DENIAL, None) if any(fed_body_migrates(doc, output_executed, parsed) for doc in fed) else None
 
 
 def waives(segment):
@@ -4231,6 +4423,13 @@ def hard_block(segment):
         (sub == "stash" and args[:1] not in (["list"], ["show"]), STASH_BLOCK),
     )
     return next((message for matched, message in blocks if matched), None)
+
+
+def effective_length(cmd):
+    """流進非 shell 的 heredoc 內文不算長度：照一般長度的指令解析、判定。總長超過 MAX_FED_CMD 一律算超長。"""
+    if len(cmd) <= MAX_CMD or len(cmd) > MAX_FED_CMD:
+        return len(cmd)
+    return len(cmd) - sum(len(doc.body) for doc in heredocs(cmd).fed if doc.receiver not in SHELLS and not doc.evaluated)
 
 
 def too_long_keyword(cmd, cwd):
@@ -4413,7 +4612,7 @@ def main():
     data = json.load(sys.stdin)
     cmd = data["tool_input"]["command"]
     cwd = data.get("cwd") if isinstance(data.get("cwd"), str) and data.get("cwd") else None
-    too_long = len(cmd) > MAX_CMD
+    too_long = effective_length(cmd) > MAX_CMD
 
     rm_options = rm_flags(cmd)
     if any(flags.recursive and flags.force for flags in rm_options):

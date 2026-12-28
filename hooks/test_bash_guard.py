@@ -1539,7 +1539,7 @@ UNRESOLVED_LOCATORS = [
         "GIT_DIR=$G git reset --hard", f"git --git-dir=$G --work-tree=$T checkout -- {SETTINGS}",
         f"cd {os.path.expanduser('~')}/.cl* && git reset --hard", 'cd "$(pwd)" && git merge feat',
         f"W={os.path.expanduser('~')}/.c''laude; git -C $W reset --hard", "true && W=/tmp/x; git -C $W reset --hard",
-        "W=/tmp/x; W=/tmp/y; git -C $W checkout -- x", "W=/tmp/x | true; git -C $W reset --hard",
+        f"W=/tmp/x; W={H}; git -C $W checkout -- x", "W=/tmp/x | true; git -C $W reset --hard",
         "W=tmp/x; git -C $W checkout -- x", "W=/tmp/{a,b}; git -C $W checkout -- x", "sh -c 'git -C $W reset --hard'",
         "pushd $X && git checkout -- x", "popd && git checkout -- x", "uv --directory $X run git checkout -- x",
         "env -C $X git checkout -- x", "sudo -D $X git checkout -- x", "P=/tmp/x; git -C $P merge feat")],
@@ -1547,6 +1547,71 @@ UNRESOLVED_LOCATORS = [
         "W=/tmp/x; git -C $W checkout -- x", "W=/tmp/x\ngit -C $W reset --soft HEAD~1")],
     ("W=/tmp/x; git -C $W checkout -- x", CLAUDE_WORKTREE, "deny"),
     ("D=/tmp/d; cd $D && git cherry-pick abc", CLAUDE_WORKTREE, "deny"),
+]
+TILDE_KABO = KABO.replace(os.path.expanduser("~"), "~", 1)
+EXPANDED_LOCATORS = [
+    *[(cmd, "/tmp", "allow") for cmd in (
+        "W=/tmp/x; W=/tmp/y; git -C $W checkout -- x", "for d in /tmp/a /tmp/b; do git -C $d reset --soft HEAD~1; done",
+        "for r in a b; do git -C /tmp/$r checkout -- x; done", "B=/tmp/x; for r in a b; do git -C $B/$r checkout -- x; done",
+        "cd /tmp/x; for r in a b; do (cd $r; git checkout foo); done", "for r in a b\ndo\ncd /tmp/$r && echo x > y\ndone",
+        f"cat {H}/CLAUDE.md; cd /tmp/x; git checkout foo", "echo '~ 3'; cd /tmp/x; echo a > b",
+        f"cd {TILDE_KABO}/x; git checkout foo", "cd $HOME/Documents/x; git checkout foo",
+        "B=/tmp/x; for r in a b; do W=$B/$r; git -C $W checkout foo; done",
+        "G=~/.claude/bin/verify-run; cd /tmp/x; $G --repo .; echo a > b")],
+    *[(cmd, "/tmp", "deny") for cmd in (
+        f"for d in /tmp/a {H}; do git -C $d reset --hard; done", "for d in /tmp/a ~/.claude; do git -C $d checkout foo; done",
+        "for d in /tmp/a $X; do git -C $d reset --hard; done", "for d in $(ls); do git -C $d reset --hard; done",
+        "for d in /tmp/*; do git -C $d reset --hard; done", "for d in /tmp/a; do :; done; git -C $d reset --hard",
+        "for d; do git -C $d reset --hard; done", "for r in .claude x; do git -C ~/$r reset --hard; done",
+        f"B={os.path.expanduser('~')}; for r in .claude x; do git -C $B/$r checkout foo; done",
+        f"cd {os.path.expanduser('~')}; for r in .claude; do cd $r; git checkout foo; done",
+        f"W={os.path.expanduser('~')}/x; W+=/../.claude; git -C $W checkout foo",
+        "W=/tmp/x; read W; git -C $W checkout foo", "W=/tmp/x; f(){ local W=$1; }; git -C $W checkout foo",
+        "if true; then W=/tmp/x; fi; git -C $W checkout foo", "W=/tmp/x; W=$(pwd); git -C $W checkout foo",
+        "for r in $X; do W=/tmp/x; done; git -C $W checkout foo", "f(){ W=/tmp/x; }; git -C $W checkout foo",
+        f"B={os.path.expanduser('~')}; for r in x .claude; do W=$B/$r; git -C $W checkout foo; done",
+        "case $1 in a) W=/tmp/x;; esac; git -C $W checkout foo", "while read l; do W=/tmp/x; done; git -C $W checkout foo",
+        "eval 'cd ~/.claude'; git checkout foo",
+        "source ~/.claude/x; cd $Y; git checkout foo", "f(){ cd $1; }; f ~/.claude; git checkout foo",
+        "for d in - ; do cd $d; git checkout foo; done", "for d in /tmp/a; do sh -c 'git -C $d reset --hard'; done",
+        "ls; env -C ~/.claude git checkout foo", f"ls; env -C {H} git checkout foo", "ls; env -C ~ env -C .claude git checkout foo",
+        "ls; sudo -D ~/.claude git reset --hard", "cd /tmp/x; echo a > ~+/.claude/state/x")],
+]
+READS_ONLY_ANYWHERE = [
+    *[(f"git -C $X {args}", cwd, "allow") for cwd in ("/tmp", H) for args in (
+        "remote", "remote -v", "remote get-url origin", "remote show origin", "tag", "tag -l 'v*'", "tag --contains HEAD",
+        "tag --sort=-creatordate", "tag --points-at HEAD --format='%(refname)'", "archive HEAD", "archive --format=tar HEAD x",
+        "merge-tree --write-tree a b", "cherry a b", "name-rev HEAD", "count-objects -v")],
+    *[(f"git -C $X {args}", "/tmp", "deny") for args in (
+        "remote add a b", "remote set-url origin x", "remote remove origin", "remote -v update", "remote prune origin",
+        "tag v1", "tag -a v1 -m x", "tag -d v1", "tag -f -l v1", "tag --sort=x v1", "tag --delete v1", "tag -ld v1",
+        "archive -o x HEAD", "archive -ox HEAD", "archive -vo x HEAD", "archive --output=x HEAD", "archive --outp x HEAD",
+        "archive --remote=x HEAD", "archive --exec=x HEAD", "init", "clone x", "reset --hard", "merge feat")],
+]
+DATA_NOT_EXECUTION = [
+    *[(cmd, "/tmp", "allow") for cmd in (
+        "gofmt -l database/migrations main.go", "test -f migrate-log.txt && echo y", "[ -f migrate-log.txt ] && echo y",
+        "for p in docs database/migrations; do ls $p; done", "for p in a migrate; do grep -rn x $p | head -3; done",
+        "G=~/.claude/bin/gate-evidence; $G record --repo /tmp/x --kind db-review --note 'migration 複審通過'",
+        "python3 - <<'E'\np='database/migrations/a.go'\ns=open(p).read()\nopen(p,'w').write(s.replace('migrate(','x('))\nE",
+        "cat > /tmp/fix.py <<'E'\ns=open('a').read()\nopen('a','w').write(s+'goose migrate mysql')\nE\npython3 /tmp/fix.py",
+        "docker exec c mysql -uroot -e 'SELECT * FROM migration_record LIMIT 2\\G'",
+        "docker exec c mysql -uroot -N -e 'SELECT version FROM migration_record' | tr '\\n' ' '")],
+    *[(cmd, "/tmp", "deny") for cmd in (
+        "for t in migrate; do make $t; done", "for t in migrate; do ./bin/$t up; done", "for t in a; do ./bin/migrate up; done",
+        "for t in 'make migrate'; do eval \"$t\"; done", "G=/tmp/run; $G record migrate up",
+        "G=~/.claude/bin/gate-evidence; G=/tmp/migrate; $G record x",
+        "python3 - <<'E'\nimport subprocess\nsubprocess.run(['x'])\n# goose migrate(\nE",
+        "python3 - <<'E'\nimport os as o\no.system('goose up')\nE", "python3 - <<'E'\nimport os\nos.system('goose up')\nE",
+        "python3 - <<'E'\nfrom os import system\nsystem('goose up')\nE",
+        "python3 - <<'E'\nimport sys\nsys.modules['os'].system('goose up')\nE",
+        "python3 - <<'E'\nimport alembic\nalembic.command.upgrade(c,'head')\nE",
+        "python3 - <<'E'\nopen('/tmp/r.sh','w').write('goose up')\nE\nsh /tmp/r.sh",
+        "python3 - <<'E' | sh\nprint('goose up')\nE",
+        "cat > /tmp/r.sh <<'E'\ngoose up\nE\nsh /tmp/r.sh", "cat > /tmp/r.py <<'E'\nprint('goose up')\nE\nsh /tmp/r.py",
+        "cat > /tmp/r.py <<'E'\nprint('goose up')\nE\npython3 /tmp/r.py | sh",
+        "docker exec c mysql -uroot -e 'UPDATE migration_record SET a=1\\G'",
+        "docker exec c mysql -uroot -e '\\. migrations/a.sql'")],
 ]
 OPAQUE_GIT_SUBCOMMANDS = [
     *[(cmd, "/tmp", "deny") for cmd in (
@@ -1639,7 +1704,15 @@ LONG_CASES = [
     (f"gate-evidence waive --repo . --reason r{PAD}", "deny", "waive"),
     (f"supabase db push{PAD}", "deny", "超長"),
     (f"./bin/migrate up{PAD}", "deny", "超長"),
-    (f"cat <<'EOF'\n{'x' * 9000}\nEOF\nmake migrate", "deny", "超長"),
+    (f"cat <<'EOF'\n{'x' * 9000}\nEOF\nmake migrate", "deny", "migration"),
+    (f"cat > /tmp/a.md <<'EOF'\nmysql git {PUSH} {'x' * 9000}\nEOF", "allow", ""),
+    (f"cat > ~/.claude/needs/a.md <<'EOF'\n.claude {'x' * 9000}\nEOF", "allow", ""),
+    (f"cat > ~/.claude/state/a <<'EOF'\n{'x' * 9000}\nEOF", "deny", "受保護"),
+    (f"cat > /tmp/a.sh <<'EOF'\n./bin/migrate up\n{'x' * 9000}\nEOF\nbash /tmp/a.sh", "deny", "migration"),
+    (f"bash <<'EOF'\n./bin/migrate up\n{'x' * 9000}\nEOF", "deny", "超長"),
+    (f"cat <<'EOF' | sh\n./bin/migrate up\n{'x' * 9000}\nEOF", "deny", "migration"),
+    (f"cat > /tmp/a <<'EOF'\n{'x' * 9000}\nEOF\n{PUSH} origin main", "deny", "Push"),
+    (f"cat > /tmp/a <<'EOF'\nmysql {'x' * 70000}\nEOF", "deny", "超長"),
     (f"{PUSH} -f origin dev{PAD}", "deny", "force push"),
     (f"{PUSH} origin dev; curl -f x{PAD}", "deny", "force push"),
     ("rm " + f"-rf /tmp/x{PAD}", "deny", "rm -rf"),
@@ -2392,7 +2465,8 @@ def main():
                                CONFIG_UNIFIED + DEQUOTED_HARD_BLOCKS + TREE_LANDING + OPAQUE_GIT + UNKNOWN_EXPORTS +
                                REMOVAL_TREE + PROTECTION_SCOPE + MIGRATION_SHAPES + UNRESOLVED_OUTSIDE_CLAUDE +
                                SQL_OUTPUT_RECEIVERS + MIGRATION_REGRESSIONS + UNRESOLVED_LOCATORS +
-                               OPAQUE_GIT_SUBCOMMANDS + UNDETERMINED_PROTECTED_WRITES + REVIEWED_REGRESSIONS):
+                               OPAQUE_GIT_SUBCOMMANDS + UNDETERMINED_PROTECTED_WRITES + REVIEWED_REGRESSIONS +
+                               EXPANDED_LOCATORS + READS_ONLY_ANYWHERE + DATA_NOT_EXECUTION):
         actual = decide(cmd, cwd)
         fails += check(actual == expected, f"cwd={cwd!r} {cmd[:120]!r} => {actual} (expected {expected})")
 

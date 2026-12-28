@@ -30,15 +30,16 @@ MAX_PATCH_FILES = 100
 SHELL_GUARDS = ("bash_guard.py", "remote_access_guard.py")
 SHELL_TOOL = "Bash"
 PATCH_TOOL = "apply_patch"
-PATCH_IN_SHELL = re.compile(r"\*\*\* Begin Patch|(?:^|[;&|(\n])\s*(?:\S*/)?apply_patch(?:\s|$)")
+PATCH_IN_SHELL = re.compile(r"\*\*\* Begin Patch|(?:^|[;&|(\n])[ \t]*(?:[^\s;&|()]*/)?apply_patch(?:\s|$)")
 PATCH_PATH = re.compile(r"\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)")
 PATCH_HEADER = re.compile(r"\*\*\* (?:Add|Update|Delete|Move|Copy|Rename)\b")
 JS_TOOL = re.compile(r"mcp__\w*repl\w*__js")
-JS_FORBIDDEN = ("child_process", ".claude", "nginx")
+JS_FORBIDDEN = ("child_process", "/.claude", "nginx")
 INTERACTIVE_SHELL = re.compile(
-    r"(?:.*(?:&&|\|\||;|\n)\s*)?(?:(?:exec|command|env|/usr/bin/env)\s+|\w+=\S*\s+)*"
-    r"(?:\S*/)?(?:ba|z|da|k|fi|c|tc)?sh"
-    r"(?:\s+(?:-o\s+\w+|(?!--(?:version|help)\b)--?[\w-]+))*(?:\s+\d?>&?\s*\S+)*\s*;?", re.S)
+    r"(?:(?:exec|command|env|/usr/bin/env)\s+|\w+=\S*\s+)*"
+    r"(?:[^\s;&|()]*/)?(?:ba|z|da|k|fi|c|tc)?sh"
+    r"(?:\s+(?:-o\s+\w+|(?!--(?:version|help)\b)--?[\w-]+))*(?:\s+\d?>&?\s*\S+)*")
+SEPARATOR = re.compile(r"&&|\|\||[;\n]")
 HANDOFF = "Codex 沒有問卷核准：這個動作交 Mike 在終端機執行，不改寫、不繞過"
 SWITCH = "/usr/bin/sudo /bin/rm /etc/codex/requirements.toml; /usr/bin/sudo -k"
 BROKEN = "codex_guard 故障（{}），一律擋下。連 `git status` 都被擋時，請 Mike 在終端機貼：" + SWITCH
@@ -91,11 +92,15 @@ def patch_paths(patch, cwd):
     return paths
 
 
+def last_segment(command):
+    return SEPARATOR.split(command.strip("; \t\r\n"))[-1].strip()
+
+
 def guard_calls(payload):
     tool, tool_input = payload["tool_name"], payload["tool_input"]
     if tool == SHELL_TOOL:
         command = tool_input["command"]
-        if INTERACTIVE_SHELL.fullmatch(command.strip()):
+        if INTERACTIVE_SHELL.fullmatch(last_segment(command)):
             raise Undecidable("不開互動 shell，之後送進去的指令守衛看不到；請直接執行完整的單一指令")
         if PATCH_IN_SHELL.search(command):
             raise Undecidable("shell 裡的 patch 看不出改到哪些檔；請改用 apply_patch 工具")

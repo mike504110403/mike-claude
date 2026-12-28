@@ -78,6 +78,10 @@ class RealGuards(unittest.TestCase):
         for command in ("bash -c 'echo hi'", "bash a.sh", "zsh --version", "ls a.sh", "echo bash", "git add bin/x.sh"):
             self.assertIsNone(bash(command), command)
 
+    def test_long_single_line_is_not_a_failure(self):
+        output = bash("cat > /tmp/a.js <<'E'\n" + "a=1;b(c/d)&&e||f;" * 15000 + "\nE")
+        self.assertNotIn("故障", output or "")
+
     def test_patch_inside_shell_is_denied(self):
         command = "apply_patch <<'P'\n*** Begin Patch\n*** Add File: a\n+x\n*** End Patch\nP"
         for shell in (command, "apply_patch < a.patch", "cat a.patch | apply_patch", "cd /tmp && apply_patch a"):

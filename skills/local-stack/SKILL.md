@@ -36,6 +36,8 @@ description: 起／停／查地端全棧環境（後端＋周邊 infra），供�
 
 ### 3. 執行
 
+起、停、清之前先 `~/.claude/bin/lane take local-stack --need <slug>`：BUSY 就是別的對話在用，等它放掉，不停別人的棧；停掉後 `lane release local-stack --need <slug>`。
+
 照 `commands.<動作>.cmd` 執行（注意 `path_type` 是絕對還相對）。
 
 - **非 0 結束就是失敗**：把 stdout/stderr 原文貼出來，不要自己編一句「可能是……」。

@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""lane — 多個對話並行時，同一份資源一次只給一條線用。
+
+用法：
+  lane take merge --repo <主checkout> --need <slug> [--wait <秒>]   合併回整合分支
+  lane take local-stack --need <slug> [--wait <秒>]                 地端棧
+  lane release merge --repo <主checkout> --need <slug>
+  lane release local-stack --need <slug>
+  lane status
+
+拿到 exit 0（自己已經拿著也是）；別人占著 exit 1 並印持有者；參數或狀態檔錯誤 exit 2。
+彩票群所有 repo 共用同一條合併線；其餘 repo 各自一條，從任何 worktree 指過去都是同一條。
+占用不會過期：對話中斷留下的占用，確認那條線沒在跑之後，用它的 slug release。
+狀態放 ${LANE_STATE:-~/.claude/state/lane}/<名稱>.json。
+"""
+import argparse
+import contextlib
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from datetime import datetime
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(ROOT, "hooks"))
+from branch_policy_guard import Undetermined, parse_remote
+
+SLUG = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+LOTTERY_GROUP = "git.dnspod8.com/kabo/lottory/"
+POLL_SECONDS = 5
+
+
+def slug(text):
+    if not SLUG.fullmatch(text):
+        raise argparse.ArgumentTypeError("只收小寫英數、- 與 _")
+    return text
+
+
+def state_dir():
+    return os.path.expanduser(os.environ.get("LANE_STATE") or "~/.claude/state/lane")
+
+
+def git(repo, *args):
+    done = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True, timeout=30)
+    return done.stdout.strip() if done.returncode == 0 else None
+
+
+def merge_name(repo):
+    common = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if not common:
+        raise ValueError(f"{repo} 不是 git repo")
+    try:
+        if "/".join(parse_remote(git(repo, "remote", "get-url", "origin") or "")).startswith(LOTTERY_GROUP):
+            return "merge-lottery"
+    except Undetermined:
+        pass
+    base = os.path.basename(os.path.dirname(os.path.realpath(common)))
+    return "merge-" + re.sub(r"[^a-z0-9_-]", "-", base.lower().lstrip("."))
+
+
+def path_of(name):
+    return os.path.join(state_dir(), name + ".json")
+
+
+def holder(name):
+    try:
+        with open(path_of(name), encoding="utf-8") as handle:
+            held = json.load(handle)
+        return {"need": held["need"], "since": held["since"]}
+    except FileNotFoundError:
+        return None
+    except (ValueError, KeyError, TypeError) as error:
+        raise ValueError(f"狀態檔壞了，確認沒人在用後刪掉它：{path_of(name)}") from error
+
+
+@contextlib.contextmanager
+def locked():
+    os.makedirs(state_dir(), mode=0o700, exist_ok=True)
+    with open(os.path.join(state_dir(), ".lock"), "a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
+def claim(name, need):
+    with locked():
+        held = holder(name)
+        if held is None:
+            temporary = os.path.join(state_dir(), ".claim")
+            with open(temporary, "w", encoding="utf-8") as out:
+                json.dump({"need": need, "since": datetime.now().astimezone().isoformat(timespec="seconds")}, out)
+            os.replace(temporary, path_of(name))
+        return held
+
+
+def describe(name, held):
+    return f"{name}：{held['need']}（{held['since']} 起）"
+
+
+def take(name, need, wait):
+    deadline = time.monotonic() + wait
+    while True:
+        held = claim(name, need)
+        if held is None:
+            print(f"TAKEN {name}：{need}")
+            return 0
+        if held["need"] == need:
+            print(f"HELD {describe(name, held)}")
+            return 0
+        if time.monotonic() >= deadline:
+            print(f"BUSY {describe(name, held)}")
+            return 1
+        time.sleep(min(POLL_SECONDS, max(0.05, deadline - time.monotonic())))
+
+
+def release(name, need):
+    with locked():
+        held = holder(name)
+        if held and held["need"] != need:
+            print(f"NOT_YOURS {describe(name, held)}")
+            return 1
+        if held:
+            os.unlink(path_of(name))
+    print(f"{'RELEASED' if held else 'FREE'} {name}")
+    return 0
+
+
+def status():
+    entries = os.listdir(state_dir()) if os.path.isdir(state_dir()) else []
+    lines, code = [], 0
+    for name in sorted(entry[:-len(".json")] for entry in entries if entry.endswith(".json")):
+        try:
+            held = holder(name)
+            lines += [describe(name, held)] if held else []
+        except ValueError as error:
+            lines.append(f"{name}：{error}")
+            code = 2
+    print("\n".join(lines) or "沒有占用")
+    return code
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="lane")
+    commands = parser.add_subparsers(dest="command", required=True)
+    for command in ("take", "release"):
+        sub = commands.add_parser(command)
+        sub.add_argument("kind", choices=("merge", "local-stack"))
+        sub.add_argument("--repo")
+        sub.add_argument("--need", type=slug, required=True)
+        if command == "take":
+            sub.add_argument("--wait", type=float, default=0)
+    commands.add_parser("status")
+    args = parser.parse_args()
+    if args.command == "status":
+        return status()
+    if (args.kind == "merge") != bool(args.repo):
+        parser.error("merge 要帶 --repo，local-stack 不帶")
+    name = merge_name(args.repo) if args.kind == "merge" else args.kind
+    return take(name, args.need, args.wait) if args.command == "take" else release(name, args.need)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"ERROR {error}", file=sys.stderr)
+        sys.exit(2)

@@ -9,7 +9,7 @@ description: 分支與 worktree 生命週期：主 checkout 恆站整合分支�
 
 - **主 checkout 永遠站整合分支**（雙站公司 repo 為 T，其餘為 dev；`~/.claude` 為 main）：只做 /sync-dev 與合併，不切換、不改 code（`~/.claude` 的 git 白名單見 /guards）。
 - **每個需求一個 feature worktree**（小改也在裡面做）；同一波 ≥2 個 implementer 才各開 wt/ worktree。任何 checkout 的 HEAD 從開到收都不變。
-- 多需求並行＝多個 feature worktree 並存；**合併回整合分支（含 T）由大腦串行執行**。
+- 多需求並行＝多個 feature worktree 並存；**合併回整合分支（含 T）一次一線**：動主 checkout 的分支前先 `~/.claude/bin/lane take merge --repo <主checkout> --need <slug>`，做完 `lane release`；中途要停下等人也先還原再放。
 - 派 Agent 不帶 `isolation: "worktree"`，worktree 由本 skill 開收。
 
 ## 分支政策（開需求前先判 repo 類型）
@@ -26,7 +26,7 @@ description: 分支與 worktree 生命週期：主 checkout 恆站整合分支�
 2. `git worktree add ../<repo名>-feature-<需求slug> -b feature/<需求slug> dev`，接著：
    - `~/.claude/bin/trust-dir <worktree>`（否則裡面的 claude 卡在 trust dialog）。
    - **未追蹤檔補齊**（wt/ worktree 同樣各做一次）：主 checkout 有 `graft/.graph/wiring.json` → 新 worktree 內 `graft build --lsp --no-gitignore --no-ignore .`；主 checkout 有未 tracked 的 `docs/domain.md` → 確認被 ignore（沒有就在 `.git/info/exclude` 補 `/docs/domain.md`）後 `mkdir -p <worktree>/docs && ln -s <主checkout 絕對路徑>/docs/domain.md <worktree>/docs/domain.md`。
-3. 在 `wip.md`「進行中」記一行（多需求並行時必記）：需求、feature 分支、**切自 hash**（`git -C <主checkout> rev-parse dev`；公司 repo 為起點 ref）。
+3. 在 `wip.md`「進行中」記一行（多需求並行時必記；彩票群改記需求檔，見 /work）：需求、feature 分支、**切自 hash**（`git -C <主checkout> rev-parse dev`；公司 repo 為起點 ref）。
 4. 個人 repo 的 feature 分支不推 remote。前端專案依 lock 檔裝依賴（`pnpm install --frozen-lockfile`），確認 `node_modules/.bin/` 有驗證工具。
 
 ## 階段二：多工人時每人一個 worktree
@@ -52,7 +52,7 @@ git worktree add ../<repo名>-wt-<task-slug> -b wt/<需求slug>/<task-slug> feat
 5. **合併後重驗**：dev 前進過 → 在主 checkout 重跑本需求改動面的整套驗收（/work「驗收」；`verify-run --check-record --repo <主checkout> --ref HEAD` exit 0 時 verify-run 部分已驗、不重跑），主 checkout 有 `graft/` 先 `graft build --lsp --no-gitignore --no-ignore .`。失敗 → 不刪 feature 分支，`git revert <該顆>` 或掛待修回報。`~/.claude` 改到守衛檔 → 照 /guards「部署」重裝並探針，不通過不進第 6 步。
 6. 通過 → `git branch -d feature/<需求slug>` ＋ 清 feature worktree（三步同階段三第 3 步）。
 7. **map delta**（`~/.claude/maps/` 有該 repo map 才做）：本需求觸及的條目逐條校正，「最後核對」戳更新為今日＋dev 新 hash。
-8. **三清**：刪本工程 `wip.md`（未結裁示先搬進 ADR 或 repo CLAUDE.md）、本案 memory 檔移至 `memory/archive/` 並刪索引行、刪 `~/.claude/e2e/specs/<repo>-<需求slug>/`（若有）。
+8. **三清**：刪本工程 `wip.md`（需求檔移到 `~/.claude/needs/done/`；未結裁示先搬進 ADR 或 repo CLAUDE.md）、本案 memory 檔移至 `memory/archive/` 並刪索引行、刪 `~/.claude/e2e/specs/<repo>-<需求slug>/`（若有）。
 9. 停下。push 走 /push。
 
 **Commit 訊息**：標題一行 `<type>: <一句話>`；body 至多三行，只寫 diff 看不出的 why、風險、Mike 的裁示；不帶尾綴。

@@ -17,7 +17,7 @@ description: 整理「待上線／待更新清單」的固定輸出格式（更�
    - 其他 repo：`git log --oneline --no-merges origin/<正式分支>..origin/<來源分支>`。
 4. 檢查正式分支上刻意擋下的 revert（`--grep='^Revert'`，扣掉已有 `Reapply` 的）；這些功能不會跟著合併上去，要在回覆末尾補一句。
 5. 取 tag：每個要更新的 repo 查正式分支 tip 有沒有上線 tag（`git -C <repo> tag --points-at origin/<P> '*prod-*'`）。已打寫 tag 名；還沒打就寫預定名稱（當天日期，`.N` 接在當天已有的流水號後面）並標「未打」。整理已上線的歷史時，以 tag 切分各段，每段標它的 tag 和打 tag 的人。
-6. 部署前提、順序從各功能的 memory 和 repo 的 `.claude/wip.md` 取。wip 裡的唯讀前置檢查（撞號、row version、白名單、is_open 之類）由大腦在地端 prod 副本自己跑掉，不進運維清單；跑不了的列成「待 Mike 補驗」。伺服器版本或設定類前提，先找正式分支已在線上跑的同類用法當旁證（例：已用 `ROW_NUMBER()` ⇒ MySQL ≥ 8.0.2），旁證不了才交 Mike，並寫明為何副本驗不到。
+6. 部署前提、順序從各功能的 memory 和 repo 的 `.claude/wip.md`（彩票群為 `~/.claude/needs/` 含 `done/` 的需求檔）取。wip 裡的唯讀前置檢查（撞號、row version、白名單、is_open 之類）由大腦在地端 prod 副本自己跑掉，不進運維清單；跑不了的列成「待 Mike 補驗」。伺服器版本或設定類前提，先找正式分支已在線上跑的同類用法當旁證（例：已用 `ROW_NUMBER()` ⇒ MySQL ≥ 8.0.2），旁證不了才交 Mike，並寫明為何副本驗不到。
 7. Mike 說要排除的項目（例如開獎中心）不列。
 
 ## 發版前驗證（要部署的 tag 一律做，結果附在回覆末尾一行）

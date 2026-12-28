@@ -9,10 +9,10 @@
 
 ## 不可違反
 - 碰金流、認證、DB migration、守衛、全域配置、nginx 設定、不可逆操作 → 一律大改。
-- 主 checkout 不切分支，改動都在 worktree（/feature-flow）；每 repo 同時一個大腦。
-- 完成＝有證據（依改動面，見 /work「驗收」；前端含 e2e 全過，版面或互動大改另要 Mike 地端手測）。沒證據不說完成。
+- 主 checkout 不切分支，改動都在 worktree（/feature-flow）；一個需求一個對話，同 repo 可多線並行，合併回整合分支一次一線（`~/.claude/bin/lane`）。
+- 完成＝有證據（依改動面，見 /work「驗收」；前端含 e2e 全過，版面或互動大改另要 Mike 地端手測，低風險試跑的改在測試站）。沒證據不說完成。
 - 不拿正式線 API 開測（多個專案 `.env` 預設指正式）。
-- commit 後停下，等 Mike 說「推」才走 /push；公司 repo 的功能分支驗收與審查過就自動推、開 Draft MR（含紅燈修正重推，見 /feature-flow「上測試站」），推測試站要 Mike 說「推上」；正式分支另要 Mike 授權。
+- commit 後停下，等 Mike 說「推」才走 /push；公司 repo 的功能分支驗收與審查過就自動推、開 Draft MR（含紅燈修正重推，見 /feature-flow「上測試站」），推測試站要 Mike 說「推上」（彩票低風險試跑免，條件見 /feature-flow「低風險自動上測試站」）；正式分支另要 Mike 授權。
 - 守衛 deny 不繞過：不包一層、不改寫法、不自寫腳本。硬擋不可核准：`rm -rf`、force push、`git add .`、`branch -D`、`clean -f`、`stash` 變更、裸 `npx`；npm script、make、sh 包一層 hook 看不進，間接執行前先讀內容。bypass 下 ask 不會擋：遞迴刪除、nginx 操作、`reset --hard`、`checkout --`／`restore` 都會直接執行（後兩類在 `~/.claude` 主 checkout 是 deny），由大腦自己把關。細節 /guards。
 
 ## 守衛核准

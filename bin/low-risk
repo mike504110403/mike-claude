@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""low-risk — 主 checkout 上合好的這一批，能不能不等 Mike 說「推上」就上測試站（架構試跑）。
+
+用法：low-risk --repo <主checkout>
+
+比較範圍由程式決定：origin/<T>..<T>，T 取自 branch_policy.json。全部成立才 exit 0 印 LOW；
+任一不成立 exit 1 印 HIGH 與原因；判不出（含 T 沒接在 origin/<T> 後面、沒有改動）exit 2，照 HIGH 處理。
+  1. origin 只有一個推送位址，而且是彩票後端、前台、後台之一。
+  2. 這批只有一條功能分支的 merge，而且沒有夾帶別條功能分支的 commit。
+  3. 改到的檔都在產品原始碼目錄（白名單）；測試檔與基準資料只能新增，不能刪改。
+  4. diff-surface 沒有命中任何類別，也沒有測試弱化訊號。
+  5. commit 訊息、路徑、改動行（含測試檔）沒有碰錢、下注、開獎、權限、個資的字眼。
+這是下限：字面看不出的語意由計畫卡的「風險」欄把關，計畫卡寫高就是高。
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(ROOT, "hooks"))
+from branch_policy_guard import load_policies, parse_remote
+
+GROUP = "git.dnspod8.com/kabo/lottory/"
+PRODUCT_PATHS = {
+    GROUP + "backend/lottery-platform": ("api/", "bruno/", "database/repository/", "dto/", "pkg/", "services/"),
+    GROUP + "frontend/frontend": ("src/",),
+    GROUP + "frontend/backend": ("src/", "tests/"),
+}
+CHINESE = ("[轉转][帳賬账入出點点移]|[劃划][轉转]|[出入收付存提][款金]|提[現现]|充值|[儲储]值|[餘余][額额]|金[額额]|[額额]度|"
+           "限[額额紅红]|投注|下注|注[單单額额]|[賠赔][率付]|派彩|彩金|[結结]算|返[點点水]|佣金|分[紅红]|[盈虧亏]{2}|[輸输][贏赢]|"
+           "[匯汇]率|[帳賬账][變变]|[開开返中][獎奖]|指定[號号]|封[盤盘]|期[號号]|[權权]限|角色|登[入錄录出]|密[碼码]|"
+           "[驗验][證证][碼码]|[實实]名|身[分份][證证]|手[機机][號号]|[銀银]行卡|[郵邮]箱")
+ENGLISH = ("transfer|withdraw|deposit|payout|payment|balance|amount|wallet|settle|rebate|commission|odds|"
+           "wager|stake|permission|password|credential|exchange_?rate|"
+           r"\b(?:create|alter|drop|truncate)\s+(?:table|database|index|unique)|\bdelete\s+from")
+NAME_ONLY = "bet|order|draw|issue|role|auth|login|money|finance|report|cash|usdt|member|upstream|bank|integrity"
+TEXT = re.compile(f"{CHINESE}|{ENGLISH}", re.IGNORECASE)
+NAMES = re.compile(f"{CHINESE}|{ENGLISH}|{NAME_ONLY}", re.IGNORECASE)
+TEST_FILE = re.compile(r"_test\.go$|\.(?:spec|test)\.[cm]?[jt]sx?$|(?:^|/)(?:tests?|__tests__|testdata)/", re.IGNORECASE)
+IMAGE = re.compile(r"\.(?:png|jpe?g|webp|gif|ico)$", re.IGNORECASE)
+MERGE_SUBJECT = re.compile(r"Merge branch '((?:feature|hotfix)/[^']+)' into ")
+DIFF = ("diff", "--no-color", "--no-relative", "--no-renames", "--no-ext-diff", "--no-textconv",
+        "--ignore-submodules=none")
+MAX_SHOWN = 5
+
+
+def git(repo, *args):
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    return subprocess.run(["git", "-C", repo, *args], check=True, capture_output=True, env=env,
+                          timeout=60).stdout.decode("utf-8", "replace")
+
+
+def words(pattern, texts):
+    return sorted({match.group(0).lower() for text in texts for match in pattern.finditer(text)})
+
+
+def shown(items):
+    return "、".join(items[:MAX_SHOWN]) + ("…" if len(items) > MAX_SHOWN else "")
+
+
+def file_changes(repo, base, head):
+    changes = []
+    for entry in git(repo, *DIFF, "--numstat", "-z", base, head).split("\0"):
+        if entry:
+            added, deleted, path = entry.split("\t", 2)
+            changes.append((path, None if added == "-" else int(added), None if deleted == "-" else int(deleted)))
+    return changes
+
+
+def changed_lines(repo, base, head, expected):
+    lines, in_hunk = [], False
+    for line in git(repo, *DIFF, "-U0", base, head).split("\n"):
+        if line.startswith("diff --git "):
+            in_hunk = False
+        elif line.startswith("@@"):
+            in_hunk = True
+        elif in_hunk and line[:1] in ("+", "-"):
+            lines.append(line[1:])
+    if len(lines) != expected:
+        raise ValueError(f"改動行數對不上：讀到 {len(lines)}，應為 {expected}")
+    return lines
+
+
+def surface_of(repo, base, head):
+    done = subprocess.run([os.path.join(ROOT, "bin", "diff-surface"), "--repo", repo, "--base", base,
+                           "--head", head, "--json"], check=True, capture_output=True, text=True, timeout=120)
+    return json.loads(done.stdout)
+
+
+def repo_key(repo):
+    urls = {"/".join(parse_remote(url)) for option in (("--all",), ("--push", "--all"))
+            for url in git(repo, "remote", "get-url", *option, "origin").split()}
+    return urls.pop() if len(urls) == 1 else None
+
+
+def batch_reasons(repo, base, head):
+    merges = git(repo, "log", "--first-parent", "--format=%H %s", f"{base}..{head}").splitlines()
+    found = MERGE_SUBJECT.match(merges[0].split(" ", 1)[1]) if len(merges) == 1 else None
+    if not found:
+        return ["這批不是剛好一條功能分支的 merge"]
+    branch = found.group(1)
+    own = {f"refs/heads/{branch}", f"refs/remotes/origin/{branch}"}
+    others = set()
+    for commit in git(repo, "rev-list", "--no-merges", f"{base}..{head}").split():
+        refs = git(repo, "for-each-ref", "--format=%(refname)", "--contains", commit, "refs/heads/feature",
+                   "refs/heads/hotfix", "refs/remotes/origin/feature", "refs/remotes/origin/hotfix").split()
+        others |= set(refs) - own
+    return ["夾帶別條功能分支的 commit：" + shown(sorted(others))] if others else []
+
+
+def content_reasons(repo, key, base, head):
+    changes = file_changes(repo, base, head)
+    if not changes:
+        raise ValueError(f"{base}..{head} 沒有改動")
+    found = []
+    outside = [path for path, _, _ in changes if not path.startswith(PRODUCT_PATHS[key])]
+    if outside:
+        found.append("不在產品原始碼目錄：" + shown(outside))
+    binary = [path for path, added, _ in changes if added is None and not IMAGE.search(path)]
+    if binary:
+        found.append("讀不了內容的檔：" + shown(binary))
+    rewritten = [path for path, _, deleted in changes if TEST_FILE.search(path) and deleted != 0]
+    if rewritten:
+        found.append("刪改既有測試：" + shown(rewritten))
+    surface = surface_of(repo, base, head)
+    if surface["categories"]:
+        found.append("命中類別：" + "、".join(surface["categories"]))
+    weakened = [name for name, value in surface["test_weakening"].items() if value.get("count")]
+    if weakened:
+        found.append("測試弱化：" + "、".join(weakened))
+    total = sum((added or 0) + (deleted or 0) for _, added, deleted in changes)
+    for label, pattern, texts in (
+            ("commit 訊息", TEXT, [git(repo, "log", "--format=%B", f"{base}..{head}")]),
+            ("路徑", NAMES, [path for path, _, _ in changes]),
+            ("改動行", TEXT, changed_lines(repo, base, head, total))):
+        hits = words(pattern, texts)
+        if hits:
+            found.append(f"{label}出現：" + shown(hits))
+    return found
+
+
+def reasons(repo):
+    key = repo_key(repo)
+    if key not in PRODUCT_PATHS or key not in load_policies():
+        return [f"不在試跑範圍：{key or '推送位址不只一個'}"]
+    test = load_policies()[key].test
+    base = git(repo, "rev-parse", "--verify", f"refs/remotes/origin/{test}^{{commit}}").strip()
+    head = git(repo, "rev-parse", "--verify", f"refs/heads/{test}^{{commit}}").strip()
+    if git(repo, "merge-base", base, head).strip() != base:
+        raise ValueError(f"本機 {test} 沒有接在 origin/{test} 後面")
+    return batch_reasons(repo, base, head) + content_reasons(repo, key, base, head)
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="low-risk")
+    parser.add_argument("--repo", required=True)
+    found = reasons(parser.parse_args().repo)
+    print("HIGH " + "；".join(found) if found else "LOW")
+    return 1 if found else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as error:
+        detail = getattr(error, "stderr", None) or error
+        detail = detail.decode("utf-8", "replace") if isinstance(detail, bytes) else str(detail)
+        print(f"UNKNOWN 判不出，照高風險處理：{detail.strip()[:300]}", file=sys.stderr)
+        sys.exit(2)

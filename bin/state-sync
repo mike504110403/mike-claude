@@ -19,7 +19,7 @@ from pathlib import Path
 
 GIT_DIR = Path(os.environ.get("STATE_SYNC_GIT") or Path.home() / ".claude-state.git")
 HOME = Path(os.environ.get("STATE_SYNC_HOME") or Path.home() / ".claude")
-INCLUDED = ("checks", "ledgers", "maps", "projects/-Users-mike/memory", "PROJECTS.md", "devices/homes.json")
+INCLUDED = ("checks", "ledgers", "needs", "maps", "projects/-Users-mike/memory", "PROJECTS.md", "devices/homes.json")
 REGRESSION_SPECS = "e2e/specs/*regression"
 EXCLUDED = (":(exclude,glob)**/*.bak", ":(exclude,glob)**/*.bak-*", ":(exclude,glob)**/.DS_Store", ":(exclude,glob)**/__pycache__/**",
             ":(exclude,glob)**/.slots/**", ":(exclude,glob)**/.state/**")

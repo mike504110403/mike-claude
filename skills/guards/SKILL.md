@@ -25,7 +25,7 @@ managed 守衛連同 `hooks/approval.py`、`hooks/push_command.py`、`hooks/prod
 - **bypass 下只有 deny 擋得住**：hook 回 `ask` 在 bypassPermissions 下自動放行，只是提示。高風險動作一律 deny，reason 第二行是下一步：可直接複製的 `請 Mike 在輸入框執行：! <指令>`（多段指令只附違規那一段：它前面的前提段落——`cd`、`export`／`source`／`set -a`／賦值、build 等——由大腦併進交給 Mike 的那條指令，環境類一定要併，大腦先跑帶不進 Mike 的 shell；後面的段落等 Mike 跑完並確認成功後，再依原順序由大腦逐段跑；heredoc、超長、切不開不附），或 `請大腦先…`；Mike 以 `!` 執行的指令不經 hook，內容由大腦把關。可核准的 deny 在 reason 最後另附核准題目（見下方「問卷核准」）。
 - 仍為 ask：`reset --hard`、遞迴刪除、`git checkout --`／`restore`（主 checkout 內為 deny）、nginx 操作與系統 nginx 路徑的 Edit／Write。
 - **判不出目標只在可能碰到主 checkout 時擋**（「repo 判不出」「寫入目標判不出」）：payload cwd 未知、在 `~/.claude` 之下或是它的 linked worktree，或位置類參數（`-C`、cd、pushd、`--git-dir`、`--work-tree`、`GIT_DIR` 類、`env -C`、`sudo -D`、`uv --directory`）含命令替換、glob、大括號、`cd -`、popd、判不出的變數 → 照擋。可展開的變數：頂層的字面絕對路徑賦值與 `for x in <字面字>`，所有可能值都不落在 `~/.claude` 或其 linked worktree 才放行；函式參數、`if` 裡才賦值、`+=`、`sh -c` 內的照擋。字面提到 `.claude`／`$HOME`／`~` 只在有 eval、source、trap、alias、xargs、`find -exec` 或切不開時算。判不出 repo 的 merge 一律照擋。切不開而含 git 的字面：每個 git 子命令都在唯讀白名單（status、log、diff、show、rev-parse、ls-files、blame、describe、無參數或 `--list` 的 branch）且沒有 push、設定注入、exec 字樣才放行。
-- **migration 只擋真正執行的形狀**：migration 工具與包一層（`migrate`、`alembic`、`docker exec`、`make migrate`、`npm run` 等）、帶 migrate 子命令或旗標的程式、shell 跑路徑含 migrat 的腳本、SQL 客戶端讀入含 migrat 的檔案／重導向／heredoc、非唯讀且含 migrat 的 `-e`／`-c`。整條指令每一段都在白名單（`only_moves_text`：讀檔、改檔、控制流程、檢查程式碼、證明過不能執行程式的 Python）時，`for` 的字與 heredoc 內文當資料。唯讀 SQL 只在輸出不接管線、或下游全是純文字消費者（head、tail、grep、tr、jq、無重導向的 cat 等，清單見 `TEXT_CONSUMERS`）時放行。
+- **migration 只擋真正執行的形狀**：migration 工具與包一層（`migrate`、`alembic`、`docker exec`、`make migrate`、`npm run` 等）、帶 migrate 子命令或旗標的程式、shell 跑路徑含 migrat 的腳本、SQL 客戶端讀入含 migrat 的檔案／重導向／heredoc、非唯讀且含 migrat 的 `-e`／`-c`。餵給 Python 的 heredoc 只有整條指令每一段都在白名單（`only_moves_text`：讀檔、改檔、控制流程、檢查程式碼、證明過不能執行程式的 Python）時才當資料。唯讀 SQL 只在輸出不接管線、或下游全是純文字消費者（head、tail、grep、tr、jq、無重導向的 cat 等，清單見 `TEXT_CONSUMERS`）時放行。
 
 ## 硬擋（不可核准）
 
@@ -44,7 +44,7 @@ managed 守衛連同 `hooks/approval.py`、`hooks/push_command.py`、`hooks/prod
 - 主 checkout：`merge --ff-only` 改到受保護檔、不覆蓋受保護檔的 `reset --hard`／`revert`／`restore`／`checkout -- <paths>`、有紀錄的單段 `merge --no-ff`。
 - remote_access_guard：整條是可選 `cd <tok> && ` 加不帶 `-` 選項的 `ssh <已登記 VM> <args…>`，且使用者 ssh 設定相對系統設定只多白名單 key。
 
-其餘一律不可核准，只能 Mike `!`：push 證據缺／無法判定、非正式路徑的 tag 當 src、`remove_source_branch`、合併缺 verify-run 紀錄、主 checkout 白名單外的其他 git、Bash 寫入受保護路徑或對話紀錄、寫入目標判不出、git 設定注入與會執行的字串、glab 白名單外（CI 日誌只放行 `[cd <repo> && ]glab ci trace <_mr 結尾的 job 名> --pipeline-id=<編號>`，job 名含 deploy／rollback／release／publish 與其他旗標、轉交照擋）、DB 客戶端、scp／rsync／sftp、超長指令（8192 字元，整條只搬文字時 heredoc 內文不計，見 `only_moves_text`）、題目超過 2000 字元、hook 例外。一個呼叫有一項不可核准，整個不可核准。Bash／Monitor 另需合文法白名單（`hooks/approval.py` 的 `simple_command`：可選 `cd <tok> && ` 加一段只含 `[A-Za-z0-9_./:@=+,~-]` token 的簡單指令，不帶賦值與轉交指令）。
+其餘一律不可核准，只能 Mike `!`：push 證據缺／無法判定、非正式路徑的 tag 當 src、`remove_source_branch`、合併缺 verify-run 紀錄、主 checkout 白名單外的其他 git、Bash 寫入受保護路徑或對話紀錄、寫入目標判不出、git 設定注入與會執行的字串、glab 白名單外（CI 日誌只放行 `[cd <repo> && ]glab ci trace <_mr 結尾的 job 名> --pipeline-id=<編號>`，job 名含 deploy／rollback／release／publish 與其他旗標、轉交照擋）、DB 客戶端、scp／rsync／sftp、超長指令（8192 字元）、題目超過 2000 字元、hook 例外。一個呼叫有一項不可核准，整個不可核准。Bash／Monitor 另需合文法白名單（`hooks/approval.py` 的 `simple_command`：可選 `cd <tok> && ` 加一段只含 `[A-Za-z0-9_./:@=+,~-]` token 的簡單指令，不帶賦值與轉交指令）。
 
 ## 證據閘門
 

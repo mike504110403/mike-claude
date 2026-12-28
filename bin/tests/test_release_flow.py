@@ -66,7 +66,7 @@ def save():
 
 def find(iid):
     for mr in repo["mrs"]:
-        if str(mr["iid"]) == str(iid):
+        if iid in (str(mr["iid"]), mr["source_branch"]):
             return mr
     fail("找不到 MR !" + str(iid))
 
@@ -108,6 +108,10 @@ elif argv[:2] == ["mr", "merge"]:
         fail("MR 不是 opened")
     if "--auto-merge=false" not in argv:
         fail("glab mr merge 沒帶 --auto-merge=false")
+    if option(argv, "--sha") not in (None, git("ls-remote", remote, "refs/heads/" + mr["source_branch"]).stdout.split("\t")[0]):
+        fail("409 SHA does not match HEAD of source branch")
+    if mr.get("fail_merge"):
+        fail("422 Branch cannot be merged")
     if mr.get("pipeline") == "running":
         fail("Pipeline 尚未完成，不能立刻合併")
     target, source = mr["target_branch"], mr["source_branch"]
@@ -121,6 +125,7 @@ elif argv[:2] == ["mr", "merge"]:
             fail("合併失敗: " + merged.stdout)
         if git("push", "-q", "origin", target, cwd=work).returncode:
             fail("push 失敗")
+        mr["merge_commit_sha"] = git("rev-parse", "HEAD", cwd=work).stdout.strip()
         if mr.get("force_remove_source_branch"):
             git("push", "-q", "origin", "--delete", source, cwd=work)
     finally:

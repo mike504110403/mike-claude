@@ -10,7 +10,21 @@
       "/Users/mike/Documents/kabo/lottery/game-hub-v2",
       "/Users/mike/Documents/kabo/lottery/game-core",
       "/Users/mike/Documents/kabo/lottery/forever"
-    ]
+    ],
+    "batch": {
+      "/Users/mike/Documents/kabo/lottery/lottery-platform": ["m5-prod", "m8-prod"],
+      "/Users/mike/Documents/kabo/lottery/frontend": ["m5-prod", "m8-prod"],
+      "/Users/mike/Documents/kabo/lottery/backend": ["m5-prod", "m8-prod"],
+      "/Users/mike/Documents/kabo/lottery/game-hub-v2": ["m5-prod", "m8-prod"],
+      "/Users/mike/Documents/kabo/lottery/game-core": ["m5-prod", "m8-prod"],
+      "/Users/mike/Documents/kabo/lottery/forever": ["m5-prod", "m8-prod"],
+      "/Users/mike/Documents/kabo/lottery/auto-bet": ["m5-prod", "m8-prod"],
+      "/Users/mike/Documents/kabo/lottery/draw-center": ["main"],
+      "/Users/mike/Documents/kabo/lottery/draw-center-backend": ["main"],
+      "/Users/mike/Documents/kabo/lottery/m6-member-scraper": ["main"],
+      "/Users/mike/Documents/kabo/lottery/line-entry": ["main"]
+    },
+    "full_ci": ["/Users/mike/Documents/kabo/lottery/lottery-platform"]
   },
   "gold": {
     "prod": "prod",

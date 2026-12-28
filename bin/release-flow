@@ -2,6 +2,7 @@
 """release-flow — 公司專案群組（彩票群、貴金屬群）的發版命令列工具，一次處理整個群組。
 
 用法：release-flow <group> <command> [--dry-run] [--yes] [--pick=<repo名>:<iid>,...|all] [--summary=<文字>]
+      release-flow <group> batch <項目>... (--dry-run | --yes)
 
   status   每個 repo 列待上線清單（唯讀）
   ready    把選到的 MR 標成 Ready
@@ -9,6 +10,13 @@
   release  release-branch 模式：建 release 分支並開 MR；per-mr 模式：逐張合併 Ready MR
   merge    合併 release MR（只限 release-branch 模式）
   tag      在 P 的合併點打 prod-YYYY-MM-DD.N tag 並推送
+  batch    照指令列出的清單合併發版 MR、打 tag，一次核准整批（只限設定檔有 batch 的群組）
+
+batch 的項目（commit 都寫 12 碼以上的 hash，核准題目會原樣列出）：
+  <repo>:<站點>@<站點目前的 commit>:mr<編號>@<MR 的 commit>[:<tag>]   合併，有寫 tag 就接著打在合併點
+  <repo>:<站點>@<站點目前的 commit>:tag:<tag>                          只在站點目前的 commit 打 tag
+全部項目先核對：commit 相符、不是 Draft、GitLab 判定可合併、M5／M8 只收該站的 release/ 與 hotfix/、tag 是今天的下一號；
+驗收證據要 CI 沒紅，而且那顆 commit 有 verify-run 通過紀錄（含 e2e），只有設定檔 full_ci 列的 repo 可以只憑 CI。有一項不符就整批不執行；之後照順序執行，每步核對結果，任一步失敗就停、後面不做。--dry-run 只核對並列清單。
 
 設定檔預設為與腳本同目錄的 release-flow.json，RELEASE_FLOW_CONFIG 可覆寫；
 RELEASE_FLOW_TODAY=YYYY-MM-DD 可覆寫「今天」（預設 Asia/Taipei）。
@@ -37,6 +45,9 @@ FEATURE_SOURCE = re.compile(r"^(feature|hotfix)/")
 RELEASE_SOURCE = re.compile(r"^release/")
 MAX_BATCH = 99
 ZH_DIGITS = "零一二三四五六七八九"
+BATCH_ITEM = re.compile(r"(?P<repo>[A-Za-z0-9_.-]+):(?P<station>[A-Za-z0-9_-]+)@(?P<base>[0-9a-f]{12,40})"
+                        r":(?:mr(?P<iid>[1-9][0-9]*)@(?P<head>[0-9a-f]{12,40})(?::(?P<merge_tag>[^:]+))?|tag:(?P<only_tag>[^:]+))")
+VERIFY_RUN = os.path.join(os.path.dirname(os.path.realpath(__file__)), "verify-run")
 PIPELINE_HINT = "若是 pipeline 未完成而被 GitLab 拒絕立刻合併：pipeline 未完成，稍後重跑"
 
 
@@ -91,6 +102,8 @@ class Group:
     mode: str
     tag_style: str
     repos: List[Repo]
+    batch: Dict[str, List[str]] = dataclasses.field(default_factory=dict)
+    full_ci: List[str] = dataclasses.field(default_factory=list)
 
 
 @dataclasses.dataclass
@@ -173,6 +186,7 @@ class Flow:
         self.yes = args.yes
         self.pick = args.pick
         self.summary = args.summary
+        self.items = args.items
         self.interactive = sys.stdin.isatty()
         self.today = os.environ.get("RELEASE_FLOW_TODAY") or datetime.datetime.now(TAIPEI).strftime("%Y-%m-%d")
         self.failures: Dict[str, str] = {}
@@ -599,14 +613,7 @@ TAG_HEADLINES: Dict[str, Callable[[str, str], str]] = {
 
 
 def remote_prod_tags(repo: Repo) -> Dict[str, str]:
-    tags: Dict[str, str] = {}
-    for line in repo.git("ls-remote", "--tags", "origin", "refs/tags/prod-*").splitlines():
-        sha, ref = line.split("\t")
-        name = ref[len("refs/tags/"):]
-        if name.endswith("^{}"):
-            tags[name[:-3]] = sha
-        else:
-            tags.setdefault(name, sha)
+    tags = remote_tags(repo, "prod-*")
     local_only = [name for name in repo.git("tag", "-l", "prod-*").splitlines() if name not in tags]
     if local_only:
         raise ToolError("本機有、遠端沒有的 prod-* tag：%s（可能是上次中斷殘留，請確認後處理）" % ", ".join(local_only))
@@ -704,6 +711,256 @@ def cmd_status(flow: Flow) -> int:
     return print_failures(flow)
 
 
+@dataclasses.dataclass
+class BatchItem:
+    text: str
+    repo: Repo
+    station: str
+    base: str
+    iid: Optional[str]
+    head: Optional[str]
+    tag: Optional[str]
+    full_ci: bool = False
+    message: str = ""
+    lines: List[str] = dataclasses.field(default_factory=list)
+
+    @property
+    def label(self) -> str:
+        actions = (["合併 !%s" % self.iid] if self.iid else []) + (["打 tag %s" % self.tag] if self.tag else [])
+        return "%s %s：%s" % (self.repo.name, self.station, "、".join(actions))
+
+
+def parse_batch(flow: Flow) -> List[BatchItem]:
+    if not flow.group.batch:
+        raise UsageError("群組 %s 沒有設定 batch" % flow.group.name)
+    if not flow.items:
+        raise UsageError("batch 至少要一個項目")
+    repos = {os.path.basename(path): Repo(path) for path in flow.group.batch}
+    items: List[BatchItem] = []
+    for text in flow.items:
+        match = BATCH_ITEM.fullmatch(text)
+        if not match:
+            raise UsageError("看不懂的項目：%s" % text)
+        repo = repos.get(match["repo"])
+        if repo is None or match["station"] not in flow.group.batch[repo.path]:
+            raise UsageError("設定檔沒有這個 repo 或站點：%s" % text)
+        if any(item.repo is repo and item.station == match["station"] for item in items):
+            raise UsageError("同一個 repo 的同一站一批只能一項：%s" % text)
+        items.append(BatchItem(text, repo, match["station"], match["base"], match["iid"], match["head"],
+                               match["merge_tag"] or match["only_tag"], repo.path in flow.group.full_ci))
+    return items
+
+
+def station_tip(repo: Repo, station: str) -> str:
+    return repo.git("rev-parse", "--verify", "refs/remotes/origin/%s^{commit}" % station)
+
+
+def tag_prefix(station: str) -> str:
+    return "%s-" % (station if station.endswith("-prod") else "prod")
+
+
+def remote_tags(repo: Repo, pattern: str) -> Dict[str, str]:
+    tags: Dict[str, str] = {}
+    for line in repo.git("ls-remote", "--tags", "origin", "refs/tags/%s" % pattern).splitlines():
+        sha, ref = line.split("\t")
+        name = ref[len("refs/tags/"):]
+        if name.endswith("^{}"):
+            tags[name[:-3]] = sha
+        else:
+            tags.setdefault(name, sha)
+    return tags
+
+
+def moment(stamp: str) -> datetime.datetime:
+    return datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+
+
+def pipeline_problem(mr: dict) -> Optional[str]:
+    pipeline = mr.get("head_pipeline")
+    if not pipeline:
+        return "沒有 CI"
+    if pipeline.get("sha") != mr["sha"]:
+        return "CI 跑的不是這顆 commit"
+    return None if pipeline.get("status") == "success" else "CI 是 %s" % pipeline.get("status")
+
+
+def m5_covers(repo: Repo, mr: dict) -> bool:
+    """同批 M5、M8 只差站別設定時，M8 的 CI 只驗設定、全套以 M5 為準：M5 要綠，而且 M8 在 M5 最後一次推送之後才跑完。"""
+    twin = repo.glab_json("mr", "view", mr["source_branch"].replace("release/m8-prod-", "release/m5-prod-", 1), "-F", "json")
+    return pipeline_problem(twin) is None and \
+        moment(twin["head_pipeline"]["created_at"]) <= moment(mr["head_pipeline"]["finished_at"])
+
+
+def recorded(repo: Repo, commit: str, base: str) -> bool:
+    done = subprocess.run([sys.executable, VERIFY_RUN, "--check-record", "--repo", repo.path, "--ref", commit, "--into", base],
+                          capture_output=True, text=True, encoding="utf-8")
+    return done.returncode == 0
+
+
+def evidence_problem(item: BatchItem, mr: dict) -> Optional[str]:
+    ci = pipeline_problem(mr)
+    if ci and mr.get("head_pipeline"):
+        return ci
+    if recorded(item.repo, mr["sha"], item.base):
+        return None
+    if ci or not item.full_ci:
+        return "%s沒有完整驗收的通過紀錄（verify-run）" % ("沒有 CI，也" if ci else "CI 只驗打包，")
+    if mr["source_branch"].startswith("release/m8-prod-"):
+        try:
+            covered = m5_covers(item.repo, mr)
+        except (ToolError, KeyError, TypeError, ValueError):
+            covered = False
+        return None if covered else "M8 的 CI 可能只驗設定：同批 M5 的 MR 沒綠、找不到，或在 M8 跑完後又推過"
+    return None
+
+
+def check_merge(item: BatchItem) -> List[str]:
+    mr = item.repo.glab_json("mr", "view", item.iid, "-F", "json")
+    if not str(mr["sha"]).startswith(item.head):
+        return ["MR 的 commit 是 %s，清單寫 %s" % (str(mr["sha"])[:12], item.head)]
+    source = mr["source_branch"]
+    problems = []
+    if mr["state"] != "opened":
+        problems.append("MR 狀態是 %s" % mr["state"])
+    if mr["target_branch"] != item.station:
+        problems.append("MR 的目標是 %s" % mr["target_branch"])
+    if item.station.endswith("-prod") and not source.startswith(("release/%s-" % item.station, "hotfix/")):
+        problems.append("來源是 %s，這一站只收 release/%s-* 或 hotfix/*" % (source, item.station))
+    if mr["draft"]:
+        problems.append("MR 還是 Draft")
+    if mr["has_conflicts"]:
+        problems.append("MR 有衝突")
+    if mr.get("squash"):
+        problems.append("MR 設了 squash")
+    if not problems and mr["detailed_merge_status"] != "mergeable":
+        problems.append("GitLab 說還不能合併：%s" % mr["detailed_merge_status"])
+    evidence = evidence_problem(item, mr)
+    item.head = mr["sha"]
+    item.lines.append("!%s %s" % (item.iid, mr["title"]))
+    if mr.get("force_remove_source_branch"):
+        item.lines.append("合併後 GitLab 會刪除來源分支 %s" % source)
+    return problems + ([evidence] if evidence else [])
+
+
+def commit_subjects(repo: Repo, tips: List[str], since: str) -> List[str]:
+    return repo.git("log", "--reverse", "--no-merges", "--format=%s", *tips, "^%s" % since).splitlines()
+
+
+def check_tag(flow: Flow, item: BatchItem, content: str) -> List[str]:
+    prefix = tag_prefix(item.station)
+    tags = remote_tags(item.repo, prefix + "*")
+    if not item.iid and content in tags.values():
+        return ["%s 已經有 tag" % content[:12]]
+    numbered = re.compile(re.escape(prefix + flow.today) + r"\.(\d+)")
+    last = max([int(match.group(1)) for match in map(numbered.fullmatch, tags) if match], default=0)
+    wanted = "%s%s.%d" % (prefix, flow.today, last + 1)
+    if item.tag != wanted:
+        return ["tag 應為 %s" % wanted]
+    if item.repo.git_ok("rev-parse", "-q", "--verify", "refs/tags/%s" % item.tag):
+        return ["本機已有 %s（可能是上次中斷殘留，請確認後處理）" % item.tag]
+    chain = item.repo.git("rev-list", item.base).split()
+    tagged = set(tags.values())
+    previous = next((sha for sha in chain if sha in tagged), None)
+    if previous is None:
+        return ["找不到這一站的上一個 tag，第一次請手動打"]
+    titles = commit_subjects(item.repo, [item.base, content], previous)
+    earlier = commit_subjects(item.repo, [item.base], previous)
+    if earlier:
+        item.lines.append("站上早就合併、這次一起標進 tag（CI 不重查）：")
+        item.lines += ["- %s" % title for title in earlier]
+    station = prefix[:-1]
+    item.message = "%s 上線 %s\n\n%s\n" % (station, item.tag[len(prefix):], "\n".join("- %s" % title for title in titles))
+    return []
+
+
+def check_batch_item(flow: Flow, item: BatchItem) -> List[str]:
+    item.repo.git("fetch", "origin")
+    tip = station_tip(item.repo, item.station)
+    if not tip.startswith(item.base):
+        return ["%s 目前是 %s，清單寫 %s" % (item.station, tip[:12], item.base)]
+    item.base = tip
+    problems = check_merge(item) if item.iid else []
+    if problems:
+        return problems
+    content = item.head or item.base
+    if item.iid:
+        item.lines += ["- %s" % title for title in commit_subjects(item.repo, [content], tip)]
+    return check_tag(flow, item, content) if item.tag else []
+
+
+def merge_batch_item(item: BatchItem) -> str:
+    repo = item.repo
+    repo.git("fetch", "origin")
+    if station_tip(repo, item.station) != item.base:
+        raise ToolError("%s 在核對之後又前進了，沒有合併" % item.station)
+    merge = glab_step(repo, "mr", "merge", item.iid, "--sha=%s" % item.head, "--auto-merge=false", "--yes")
+    error = run_step(merge)
+    if error:
+        raise ToolError("合併指令失敗，GitLab 上可能已合，先查 MR 再決定：%s" % error)
+    mr = repo.glab_json("mr", "view", item.iid, "-F", "json")
+    commit = mr.get("merge_commit_sha")
+    if mr["state"] != "merged" or not commit:
+        raise ToolError("MR 沒有變成 merged（state=%s）" % mr["state"])
+    print("完成 %s %s：合併 !%s → %s" % (repo.name, item.station, item.iid, commit[:12]), flush=True)
+    repo.git("fetch", "origin")
+    if repo.git("rev-list", "--parents", "-n", "1", commit).split()[1:] != [item.base, item.head]:
+        raise ToolError("合併點 %s 的來源和清單不符，沒有打 tag" % commit[:12])
+    if not repo.git_ok("merge-base", "--is-ancestor", commit, station_tip(repo, item.station)):
+        raise ToolError("%s 上找不到合併點 %s" % (item.station, commit[:12]))
+    return commit
+
+
+def tag_batch_item(item: BatchItem, commit: str) -> None:
+    repo, ref = item.repo, "refs/tags/%s" % item.tag
+    error = run_step(git_step(repo.path, "tag", "-a", item.tag, "-F", "-", commit, stdin=item.message))
+    if error:
+        raise ToolError(error)
+    error = run_step(git_step(repo.path, "push", "origin", "%s:%s" % (ref, ref)))
+    landed = remote_tags(repo, item.tag + "*").get(item.tag)
+    if landed == commit:
+        return
+    repo.git("tag", "-d", item.tag)
+    raise ToolError(error or "遠端的 %s 是 %s，不是 %s" % (item.tag, landed, commit))
+
+
+def cmd_batch(flow: Flow) -> int:
+    items = parse_batch(flow)
+    broken = False
+    for item in items:
+        try:
+            problems = check_batch_item(flow, item)
+        except (ToolError, KeyError, TypeError, ValueError, OSError) as error:
+            problems = ["核對失敗：%s" % error]
+        broken = broken or bool(problems)
+        print("%s %s" % ("不符" if problems else "相符", visible(item.label)))
+        for line in problems or item.lines:
+            print("    %s" % visible(line))
+    if broken:
+        print("有項目不符，整批沒有執行")
+        return 1
+    if flow.dry_run:
+        print("dry-run：核對通過，沒有執行")
+        return 0
+    if not confirm(flow):
+        print("已中止，未做任何改動")
+        return 1
+    for index, item in enumerate(items):
+        step = "合併（或合併後核對）"
+        try:
+            commit = merge_batch_item(item) if item.iid else item.base
+            step = "打 tag"
+            if item.tag:
+                tag_batch_item(item, commit)
+                print("完成 %s %s：%s → %s" % (item.repo.name, item.station, item.tag, commit[:12]), flush=True)
+        except (ToolError, KeyError, TypeError, ValueError, OSError) as error:
+            print("停在 %s 的%s：%s" % (visible(item.label), step, visible(str(error), multiline=True)))
+            for left in items[index + 1:]:
+                print("沒做 %s" % visible(left.label))
+            return 1
+    print("整批完成")
+    return 0
+
+
 COMMANDS = {
     "status": cmd_status,
     "ready": lambda flow: cmd_set_draft(flow, draft=False),
@@ -711,6 +968,7 @@ COMMANDS = {
     "release": cmd_release,
     "merge": cmd_merge,
     "tag": cmd_tag,
+    "batch": cmd_batch,
 }
 
 
@@ -731,7 +989,8 @@ def load_group(name: str) -> Group:
         raise UsageError("群組 %s 的 mode 必須是 %s" % (name, " 或 ".join(RELEASE_MODES)))
     if raw["tag_style"] not in TAG_HEADLINES:
         raise UsageError("群組 %s 的 tag_style 必須是 %s" % (name, " 或 ".join(TAG_HEADLINES)))
-    return Group(name, raw["prod"], raw["mode"], raw["tag_style"], [Repo(p) for p in raw["repos"]])
+    return Group(name, raw["prod"], raw["mode"], raw["tag_style"], [Repo(p) for p in raw["repos"]],
+                 raw.get("batch", {}), raw.get("full_ci", []))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -741,6 +1000,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("group", help="設定檔裡的群組鍵（lottery、gold）")
     parser.add_argument("command", choices=sorted(COMMANDS))
+    parser.add_argument("items", nargs="*", help="batch 的項目")
     parser.add_argument("--dry-run", action="store_true", help="只印指令，不執行任何改動")
     parser.add_argument("--yes", action="store_true", help="跳過確認提示")
     parser.add_argument("--pick", help="選擇項目：<repo名>:<iid>（逗號分隔）或 all；不收畫面編號")
@@ -752,6 +1012,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         flow = Flow(load_group(args.group), args)
+        if args.items and args.command != "batch":
+            raise UsageError("只有 batch 收項目：%s" % " ".join(args.items))
+        if args.command == "batch" and args.dry_run:
+            return cmd_batch(flow)
         if args.command != "status" and not args.yes and not flow.interactive:
             raise UsageError("stdin 不是終端機，請加 --yes（搭配 --pick 選擇項目）")
         return COMMANDS[args.command](flow)

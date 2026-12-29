@@ -6,8 +6,7 @@ import tempfile
 import unittest
 
 SCRIPT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "impact-scan")
-LATER = "2027-01-05T12:00:00"
-EARLIER = "2026-12-01T12:00:00"
+DATE = "2027-01-05T12:00:00"
 
 
 class ImpactScan(unittest.TestCase):
@@ -39,8 +38,8 @@ class ImpactScan(unittest.TestCase):
         for branch in ["online", *prod]:
             self.publish(name, branch)
 
-    def git(self, name, *args, date=LATER):
-        env = dict(os.environ, GIT_AUTHOR_DATE=date, GIT_COMMITTER_DATE=date)
+    def git(self, name, *args):
+        env = dict(os.environ, GIT_AUTHOR_DATE=DATE, GIT_COMMITTER_DATE=DATE)
         done = subprocess.run(["git", "-C", os.path.join(self.root, name), "-c", "user.name=t", "-c", "user.email=t@example.com",
                                *args], check=True, capture_output=True, text=True, env=env)
         return done.stdout.strip()
@@ -51,22 +50,25 @@ class ImpactScan(unittest.TestCase):
         with open(target, "w", encoding="utf-8") as handle:
             handle.write(text)
 
-    def commit(self, name, message, date=LATER):
+    def commit(self, name, message):
         self.git(name, "add", "-A")
-        self.git(name, "commit", "-qm", message, date=date)
+        self.git(name, "commit", "-qm", message)
 
     def publish(self, name, branch, ref="HEAD"):
         self.git(name, "update-ref", "refs/remotes/origin/" + branch, ref)
 
-    def branch(self, name, files, slug="demo", date=LATER):
+    def branch(self, name, files, slug="demo"):
         self.git(name, "checkout", "-q", "-b", "feature/" + slug, "refs/remotes/origin/prod")
         for file, text in files.items():
             self.write(name, file, text)
-        self.commit(name, "feat: 改", date)
+        self.commit(name, "feat: 改")
 
     def merge(self, name, slug="demo"):
+        self.merge_ref(name, "feature/" + slug)
+
+    def merge_ref(self, name, branch):
         self.git(name, "checkout", "-q", "online")
-        self.git(name, "merge", "-q", "--no-ff", "-m", f"Merge branch 'feature/{slug}' into online：改", "feature/" + slug)
+        self.git(name, "merge", "-q", "--no-ff", "-m", f"Merge branch '{branch}' into online：改", branch)
 
     def run_tool(self, *args):
         env = dict(os.environ, IMPACT_SCAN_NEEDS=self.needs, IMPACT_SCAN_REPOS=self.repos_file)
@@ -111,11 +113,11 @@ class ImpactScan(unittest.TestCase):
         self.assertIn("m8_only.go", self.files("api"))
 
     def test_broken_repo_fails_and_saves_nothing(self):
-        self.git("web", "update-ref", "-d", "refs/remotes/origin/prod")
+        self.git("api", "update-ref", "-d", "refs/remotes/origin/m8-prod")
         code, out = self.scan()
         self.assertEqual(code, 2)
-        self.assertIn("web：找不到正式分支", out)
-        self.assertEqual(os.listdir(self.needs), ["done"])
+        self.assertIn("api：找不到正式分支 origin/m8-prod", out)
+        self.assertFalse(os.path.exists(os.path.join(self.needs, "demo.impact.json")))
 
     def test_failed_fetch_is_not_zero_hits(self):
         code, out = self.run_tool("scan", "demo", "--name", "人工入款")
@@ -195,18 +197,14 @@ class ImpactScan(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("api:later.go 是清單外的命中", out)
 
-    def test_missing_list_blocks_unless_exempt_or_started_earlier(self):
+    def test_missing_list_blocks_unless_exempt(self):
         self.branch("api", {"other.go": "y\n"})
         self.assertIn("沒有影響面清單", self.check("api")[1])
         note = os.path.join(self.needs, "demo.md")
-        for text, expected in (("影響面：不適用（）\n", 1), ("影響面：不適用\n", 1), ("影響面：不適用（只改文案）\n", 0)):
+        for text, expected in (("影響面：不適用（）\n", 1), ("影響面：不適用\n", 1), ("影響面：不適用（只改文案）\n", 0), ("- **影響面：不適用(只改文案)**\n", 0)):
             with open(note, "w", encoding="utf-8") as handle:
                 handle.write("# 需求\n" + text)
             self.assertEqual(self.check("api")[0], expected, text)
-        self.branch("web", {"src/other.vue": "y\n"}, slug="old", date=EARLIER)
-        code, out = self.check("web")
-        self.assertEqual(code, 0)
-        self.assertIn("前動工，不查", out)
 
     def test_finished_need_is_read_from_done(self):
         self.ready()
@@ -228,6 +226,160 @@ class ImpactScan(unittest.TestCase):
         del self.repos["api"]
         self.save_repos()
         self.assertEqual(self.check("api")[0], 2)
+
+    def test_queued_commit_is_recognised_after_branch_moved_or_squashed(self):
+        self.scan("--name", "人工入款")
+        for move in ("commit", "squash"):
+            with self.subTest(move):
+                self.branch("api", {"other.go": "y\n"}, slug=move)
+                self.write("api", "other.go", "z\n")
+                self.commit("api", "第二顆")
+                queued = self.git("api", "rev-parse", "HEAD")
+                if move == "commit":
+                    self.write("api", "other.go", "w\n")
+                    self.commit("api", "又一顆")
+                else:
+                    self.git("api", "reset", "-q", "--soft", "refs/remotes/origin/prod")
+                    self.git("api", "commit", "-qm", "壓成一顆")
+                self.git("api", "checkout", "-q", "--detach", queued)
+                code, out = self.check("api")
+                self.assertEqual(code, 1)
+                self.assertIn(f"{move}：沒有影響面清單", out)
+
+    def test_unrecognised_detached_commit_blocks_but_published_one_passes(self):
+        self.git("api", "checkout", "-q", "--detach", "refs/remotes/origin/prod")
+        self.assertEqual(self.check("api")[0], 0)
+        self.write("api", "other.go", "y\n")
+        self.commit("api", "沒有分支")
+        code, out = self.check("api")
+        self.assertEqual(code, 1)
+        self.assertIn("認不出這份內容屬於哪條分支", out)
+
+    def test_merge_source_is_found_whatever_the_message_says(self):
+        self.branch("api", {"other.go": "y\n"})
+        for subject in ("Merge feature/demo into online：改", "Merge remote-tracking branch 'origin/feature/demo' into online",
+                        "Merge branch 'feature/demo' into HEAD", "把 demo 合進來"):
+            with self.subTest(subject):
+                self.git("api", "checkout", "-q", "-B", "online", "refs/remotes/origin/online")
+                self.git("api", "merge", "-q", "--no-ff", "-m", subject, "feature/demo")
+                self.assertIn("demo：沒有影響面清單", self.check("api")[1])
+        self.git("api", "checkout", "-q", "-B", "m8-online", "refs/remotes/origin/prod")
+        self.git("api", "merge", "-q", "--no-ff", "-m", "Merge branch 'feature/demo' into m8-online", "feature/demo")
+        self.assertEqual(self.check("api")[0], 1)
+        self.git("api", "checkout", "-q", "-b", "release/1")
+        self.assertEqual(self.check("api")[0], 0)
+
+    def test_merge_from_unknown_source_blocks_and_production_merge_passes(self):
+        self.git("api", "checkout", "-q", "--detach", "refs/remotes/origin/prod")
+        self.write("api", "other.go", "y\n")
+        self.commit("api", "來路不明")
+        source = self.git("api", "rev-parse", "HEAD")
+        self.git("api", "checkout", "-q", "online")
+        self.git("api", "merge", "-q", "--no-ff", "-m", "合併", source)
+        code, out = self.check("api")
+        self.assertEqual(code, 1)
+        self.assertIn("認不出是哪條功能分支", out)
+        self.publish("api", "prod", source)
+        self.assertEqual(self.check("api")[0], 0)
+
+    def test_every_unpushed_need_is_checked_and_pushed_ones_are_not(self):
+        for slug in ("one", "two"):
+            self.branch("api", {slug + ".go": "y\n"}, slug=slug)
+            self.merge("api", slug)
+        out = self.check("api")[1]
+        self.assertIn("one：沒有影響面清單", out)
+        self.assertIn("two：沒有影響面清單", out)
+        self.publish("api", "online", "online^1")
+        self.assertNotIn("one：", self.check("api")[1])
+        self.publish("api", "online")
+        self.assertEqual(self.check("api")[0], 0)
+
+    def test_branch_cut_from_another_feature_does_not_borrow_its_changes(self):
+        self.branch("api", {"wallet.go": "ManualDeposit 2\n"}, slug="parent")
+        self.git("api", "checkout", "-q", "-b", "feature/demo")
+        self.write("api", "other.go", "y\n")
+        self.commit("api", "feat: 子")
+        self.ready()
+        self.assertEqual(self.check("api")[0], 0)
+        self.scan("--after", "parent")
+        self.assertIn("wallet.go 標了改，這條分支沒動到", self.check("api")[1])
+
+    def test_released_branch_still_counts_as_done(self):
+        self.ready()
+        self.branch("api", {"wallet.go": "ManualDeposit 2\n"})
+        self.merge("api")
+        self.branch("web", {"src/list.vue": "<p>人工入款 2</p>\n"})
+        self.git("web", "checkout", "-q", "-b", "release", "refs/remotes/origin/prod")
+        self.git("web", "merge", "-q", "--no-ff", "-m", "上線", "feature/demo")
+        for number in range(3):
+            self.write("web", "src/other.vue", str(number))
+            self.commit("web", "之後的上線")
+        self.publish("web", "prod")
+        code, out = self.check("api")
+        self.assertEqual(code, 0, out)
+
+    def test_branch_that_existed_before_rollout_is_listed_not_dated(self):
+        self.branch("api", {"other.go": "y\n"}, slug="old")
+        self.assertEqual(self.check("api")[0], 1)
+        with open(os.path.join(self.needs, "_impact-exempt.txt"), "w", encoding="utf-8") as handle:
+            handle.write("older\nold\n")
+        self.assertEqual(self.check("api")[0], 0)
+        self.git("api", "reset", "-q", "--soft", "refs/remotes/origin/prod")
+        self.git("api", "commit", "-qm", "壓成一顆")
+        self.assertEqual(self.check("api")[0], 0)
+
+    def test_wildcard_never_overwrites_a_decision(self):
+        self.scan()
+        self.run_tool("mark", "demo", "改", "api:wallet.go")
+        out = self.run_tool("mark", "demo", "不改", "--why", "無關", "api:*")[1]
+        self.assertIn("1 個已標過的檔沒動", out)
+        self.assertEqual(self.files("api")["wallet.go"]["do"], "改")
+        self.run_tool("mark", "demo", "不改", "--why", "看錯", "api:wallet.go")
+        self.assertEqual(self.files("api")["wallet.go"]["do"], "不改")
+
+    def test_zero_hit_terms_are_called_out(self):
+        out = self.scan("--name", "人工入款", "--name", "人工入賬")[1]
+        self.assertIn("「人工入賬」0 筆", out)
+        self.assertNotIn("「人工入款」0 筆", out)
+        self.assertNotIn("「ManualDeposit」0 筆", out)
+
+    def test_marked_change_survives_rescan_after_the_word_is_gone(self):
+        self.ready()
+        self.branch("web", {"src/list.vue": "<p>x</p>\n"})
+        self.publish("web", "prod")
+        self.scan()
+        self.assertEqual(self.files("web")["src/list.vue"]["do"], "改")
+
+    def test_renamed_file_counts_as_touched(self):
+        self.ready()
+        self.branch("api", {"other.go": "y\n"})
+        self.git("api", "mv", "wallet.go", "renamed.go")
+        self.assertEqual(self.check("api")[0], 0)
+
+    def test_hotfix_and_remote_only_branch_are_found(self):
+        self.ready()
+        self.branch("api", {"wallet.go": "ManualDeposit 2\n"})
+        self.git("api", "branch", "-m", "hotfix/demo")
+        self.merge_ref("api", "hotfix/demo")
+        self.branch("web", {"src/list.vue": "<p>人工入款 2</p>\n"})
+        self.publish("web", "hotfix/demo")
+        self.git("web", "checkout", "-q", "online")
+        self.git("web", "update-ref", "-d", "refs/heads/feature/demo")
+        code, out = self.check("api")
+        self.assertEqual(code, 0, out)
+
+    def test_parallel_marks_are_all_kept(self):
+        names = [f"f{number}.go" for number in range(12)]
+        for name in names:
+            self.write("api", name, "ManualDeposit\n")
+        self.commit("api", "多檔")
+        self.publish("api", "prod")
+        self.scan()
+        env = dict(os.environ, IMPACT_SCAN_NEEDS=self.needs, IMPACT_SCAN_REPOS=self.repos_file)
+        running = [subprocess.Popen([sys.executable, SCRIPT, "mark", "demo", "改", "api:" + name], env=env,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for name in names]
+        self.assertEqual({process.wait() for process in running}, {0})
+        self.assertEqual({self.files("api")[name]["do"] for name in names}, {"改"})
 
 
 if __name__ == "__main__":

@@ -2,32 +2,36 @@
 """impact-scan — 影響面掃描：改一個概念前，列出彩票群所有提到它的檔，逐檔交代改不改，驗收時核對。
 
 用法：
-  impact-scan scan  <slug> --code <程式名> [--code …] --name <中文顯示名> [--name …] [--no-fetch]
+  impact-scan scan  <slug> --code <程式名> [--code …] --name <中文顯示名> [--name …] [--after <slug>] [--no-fetch]
   impact-scan show  <slug> [--todo]
   impact-scan mark  <slug> 改|不改 [--why <原因>] <repo>:<路徑或萬用字元> [...]
   impact-scan check --repo <路徑>
 
 scan  在每個 repo 的全部正式分支找這些字（不分大小寫、當純文字），結果存 needs/<slug>.impact.json。重跑會累加
-      搜尋字，留下的檔保留原本的標記。中文名簡體、繁體寫法不同就各給一個；前端可能只寫數字代號，另外找。
-      任一 repo 抓不到或搜尋失敗就整個失敗，不當成 0 筆。
-mark  不改要附原因。萬用字元只在同一個 repo 內比對（* 會跨目錄）。
-check 放在各 repo 的 verify.json。需求由目前的功能分支得知；HEAD 是測試站分支時，取還沒推的
-      「Merge branch 'feature/<slug>' into <T>」。以下任一成立就紅：
-        沒有清單，需求檔也沒寫「影響面：不適用（原因）」（START 之前動工的分支不查）；
-        有檔沒標；標了改而這條分支沒動到；分支自己沒動到、卻是清單外的命中；
-        測試站分支上，別的 repo 標了改而那邊的同名分支沒動到。
-      功能分支上，別的 repo 還沒動只印 NOTE。
+      搜尋字，留下的檔保留原本的標記。0 筆的字會提醒：多半是打錯，或簡體、繁體寫法不同。前端可能只寫數字
+      代號，另外找。任一 repo 抓不到、少一條正式分支或搜尋失敗，就整個失敗，不當成 0 筆。
+      功能分支是從別條功能分支切出來的，用 --after 給那條的 slug，那條的改動才不會算成自己的。
+mark  不改要附原因。萬用字元（* 會跨目錄）只標還沒標的檔；要改掉已標的，寫完整路徑。
+check 放在各 repo 的 verify.json，看目前這份內容屬於哪個需求：
+        功能分支 → 那個需求。沒有分支的工作目錄 → 指向這顆 commit、或曾經停在這顆的分支。
+        其他分支（測試站分支等）→ 每一筆還沒推的 merge 各自的來源；release/* 不查。
+      以下任一成立就紅：認不出是哪個需求；沒有清單，需求檔也沒有獨立一行「影響面：不適用（原因）」；有檔沒標；
+      標了改而這條分支沒動到；分支沒動到、卻是清單外的命中；測試站分支上，別的 repo 標了改而那邊沒動到
+      （功能分支上只印 NOTE）。needs/_impact-exempt.txt 列的是這支程式上線前就有的分支，沒有清單也不查。
 
 exit：0 通過；1 有沒交代的檔；2 用法、環境或搜尋失敗。
 """
 import argparse
+import fcntl
 import fnmatch
 import json
 import os
 import re
 import subprocess
 import sys
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 
 HOME = os.path.expanduser("~")
 NEEDS = os.environ.get("IMPACT_SCAN_NEEDS", os.path.join(HOME, ".claude", "needs"))
@@ -38,16 +42,16 @@ SINGLE = {"test": "online", "prod": ["main"]}
 REPOS = {
     "lottery-platform": SITES, "game-core": SITES, "game-hub-v2": SITES, "forever": SITES, "auto-bet": SITES,
     "frontend": SITES, "backend": SITES, "m6_web": {"test": "online", "prod": ["prod", "m8-prod"]},
-    "draw-center": SINGLE, "draw-center-backend": SINGLE, "m6-member-scraper": SINGLE, "line-entry": SINGLE,
+    "draw-center": SINGLE, "draw-center-backend": SINGLE, "m6-member-scraper": SINGLE,
+    "line-entry": {"test": "dev", "prod": ["main"]},
 }
-START = "2026-12-30"
 EXCLUDE = [":(exclude,glob)**/" + name for name in ("*.md", "*.min.js", "package-lock.json", "pnpm-lock.yaml", "go.sum")]
 EXCLUDE += [":(exclude,top)docs", ":(exclude,top)dist"]
 TEST_FILE = re.compile(r"_test\.go$|\.(?:spec|test)\.[cm]?[jt]sx?$|(?:^|/)(?:tests?|__tests__|testdata)/")
 FEATURE = re.compile(r"(?:feature|hotfix)/(.+)")
-MERGE = re.compile(r"Merge branch '(?:feature|hotfix)/([^']+)' into '?([^\s'：:]+)")
+SOURCE = re.compile(r"(?:feature|hotfix)/([A-Za-z0-9][A-Za-z0-9._-]*)")
 SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
-NOT_APPLICABLE = re.compile(r"^影響面：不適用（[^）\s][^）]*）", re.MULTILINE)
+NOT_APPLICABLE = re.compile(r"^[\s>*-]*影響面[：:]\s*不適用[（(]\s*[^）)\s]", re.MULTILINE)
 CJK = re.compile(r"[\u4e00-\u9fff]")
 REMOTE = "refs/remotes/"
 CHANGE, KEEP = "改", "不改"
@@ -86,21 +90,32 @@ def exists(repo, ref):
     return run_git(repo, "rev-parse", "--verify", "--quiet", ref + "^{commit}")[0] == 0
 
 
+def is_ancestor(repo, ref, other):
+    code, _, err = run_git(repo, "merge-base", "--is-ancestor", ref, other)
+    if code > 1:
+        raise ScanError(f"{repo}：git merge-base 失敗：{err}")
+    return code == 0
+
+
 def prod_refs(name, spec):
     refs = [REMOTE + "origin/" + branch for branch in spec["prod"]]
-    found = [ref for ref in refs if exists(spec["path"], ref)]
-    if refs[0] not in found:
-        raise ScanError(f"{name}：找不到正式分支 {spec['prod'][0]}（{spec['path']}）")
-    return found
+    missing = [ref[len(REMOTE):] for ref in refs if not exists(spec["path"], ref)]
+    if missing:
+        raise ScanError(f"{name}：找不到正式分支 {'、'.join(missing)}（{spec['path']}）")
+    return refs
 
 
 def grep(repo, ref, terms):
     patterns = [arg for term in terms for arg in ("-e", term)]
-    code, out, err = run_git(repo, "grep", "-I", "-i", "-F", "-c", "-z", "--full-name", *patterns, ref, "--",
+    code, out, err = run_git(repo, "grep", "-I", "-i", "-F", "-o", "-n", "-z", "--full-name", *patterns, ref, "--",
                              ":(top)", *EXCLUDE)
     if code > 1 or err:
         raise ScanError(f"{repo}：在 {ref} 搜尋失敗：{err or code}")
-    return {name[len(ref) + 1:]: int(count) for name, count in re.findall(r"([^\0]+)\0(\d+)\n", out)}
+    lines, words = {}, Counter()
+    for name, number, match in re.findall(r"([^\0]+)\0(\d+)\0([^\n]*)\n", out):
+        lines.setdefault(name[len(ref) + 1:], set()).add(number)
+        words[match.lower()] += 1
+    return {path: len(numbers) for path, numbers in lines.items()}, words
 
 
 def scan_repo(name, spec, terms, fetch):
@@ -108,12 +123,20 @@ def scan_repo(name, spec, terms, fetch):
         git(spec["path"], "fetch", "--quiet", "origin")
     refs = prod_refs(name, spec)
     commits = {ref[len(REMOTE):]: git(spec["path"], "rev-parse", "--short", ref).strip() for ref in refs}
-    hits = {}
+    hits, words = {}, Counter()
     with ThreadPoolExecutor(len(refs)) as pool:
-        for found in pool.map(lambda ref: grep(spec["path"], ref, terms), refs):
-            for path, count in found.items():
+        for files, found in pool.map(lambda ref: grep(spec["path"], ref, terms), refs):
+            words |= found
+            for path, count in files.items():
                 hits[path] = max(count, hits.get(path, 0))
-    return name, {"refs": commits, "files": hits}
+    return {"refs": commits, "files": hits}, words
+
+
+@contextmanager
+def locked():
+    with open(os.path.join(NEEDS, ".impact-scan.lock"), "w") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
 
 
 def list_path(slug):
@@ -148,18 +171,25 @@ def merged(old, new):
     return old + [term for term in dict.fromkeys(new) if term not in old]
 
 
+def scan_all(terms, fetch):
+    with ThreadPoolExecutor(8) as pool:
+        futures = {name: pool.submit(scan_repo, name, spec, terms, fetch) for name, spec in repos().items()}
+    failures = [str(future.exception()) for future in futures.values() if future.exception()]
+    if failures:
+        raise ScanError("沒掃完，清單沒有存：\n  " + "\n  ".join(failures))
+    return {name: future.result() for name, future in futures.items()}
+
+
 def command_scan(args):
-    old = load(args.slug) or {"code": [], "name": [], "repos": {}}
-    data = {"code": merged(old["code"], args.code), "name": merged(old["name"], args.name), "repos": {}}
+    old = load(args.slug) or {"code": [], "name": [], "after": [], "repos": {}}
+    data = {key: merged(old[key], getattr(args, key)) for key in ("code", "name", "after")}
+    data["repos"] = {}
     terms = data["code"] + data["name"]
     if not terms or any(len(term.strip()) < 2 or "\n" in term for term in terms):
         raise ScanError("至少給一個 --code 或 --name，每個至少兩個字、不可換行")
-    with ThreadPoolExecutor(8) as pool:
-        futures = [pool.submit(scan_repo, name, spec, terms, not args.no_fetch) for name, spec in repos().items()]
-    failures = [str(future.exception()) for future in futures if future.exception()]
-    if failures:
-        raise ScanError("沒掃完，清單沒有存：\n  " + "\n  ".join(failures))
-    for name, result in (future.result() for future in futures):
+    words = Counter()
+    for name, (result, found) in scan_all(terms, not args.no_fetch).items():
+        words += found
         marks = old["repos"].get(name, {}).get("files", {})
         files = {path: dict({"do": "", "why": ""}, **dict(marks.get(path, {}), lines=count))
                  for path, count in result["files"].items()}
@@ -168,9 +198,18 @@ def command_scan(args):
     path = save(args.slug, data)
     show(data, False)
     print(f"清單：{path}")
+    report_terms(terms, words)
+    return 0
+
+
+def report_terms(terms, words):
+    counts = {term: sum(count for word, count in words.items() if term.lower() in word) for term in terms}
+    print("命中次數：" + "、".join(f"{term} {count}" for term, count in counts.items()))
+    for term in terms:
+        if not counts[term]:
+            print(f"注意：「{term}」0 筆，確認有沒有打錯，或要改用簡體、繁體另一種寫法")
     if not any(CJK.search(term) for term in terms):
         print("注意：沒有給中文顯示名，前台、後台多半只寫中文，會漏。加 --name 再掃一次")
-    return 0
 
 
 def show(data, todo):
@@ -205,19 +244,25 @@ def command_mark(args):
     data = required(args.slug)
     if args.decision == KEEP and not args.why.strip():
         raise ScanError("標「不改」要附 --why")
-    marked = set()
+    chosen, kept = set(), set()
     for target in args.targets:
         name, _, pattern = target.partition(":")
         files = data["repos"].get(name, {}).get("files", {})
-        matches = [pattern] if pattern in files else [path for path in files if fnmatch.fnmatchcase(path, pattern)]
+        if pattern in files:
+            chosen.add((name, pattern))
+            continue
+        matches = [path for path in files if fnmatch.fnmatchcase(path, pattern)]
         if not matches:
             raise ScanError(f"清單裡沒有符合 {target} 的檔，這次都沒標")
         for path in matches:
-            files[path].update({"do": args.decision, "why": args.why.strip()})
-            marked.add((name, path))
+            (kept if files[path]["do"] else chosen).add((name, path))
+    for name, path in chosen:
+        data["repos"][name]["files"][path].update({"do": args.decision, "why": args.why.strip()})
     save(args.slug, data)
+    if kept - chosen:
+        print(f"{len(kept - chosen)} 個已標過的檔沒動，要改就寫完整路徑")
     left = sum(not mark["do"] for entry in data["repos"].values() for mark in entry["files"].values())
-    print(f"標了 {len(marked)} 個檔為「{args.decision}」，還有 {left} 個未標")
+    print(f"標了 {len(chosen)} 個檔為「{args.decision}」，還有 {left} 個未標")
     return 0
 
 
@@ -229,17 +274,30 @@ def identify(repo, known):
     raise ScanError(f"{repo} 不是清單管的 repo")
 
 
-def fork_point(name, spec, ref):
-    return git(spec["path"], "merge-base", ref, *prod_refs(name, spec)).strip()
+def start_on(path, ref, prod):
+    """ref 已經併進 prod 時取併入之前的 prod，差異才仍是這條分支自己的改動。"""
+    if not is_ancestor(path, ref, prod):
+        return prod
+    commits = git(path, "rev-list", "--first-parent", f"{ref}..{prod}").split()
+    low, high = 0, len(commits) - 1
+    while low < high:
+        middle = (low + high + 1) // 2
+        if is_ancestor(path, ref, commits[middle]):
+            low = middle
+        else:
+            high = middle - 1
+    return commits[low] + "^1" if commits else prod
 
 
-def branch_files(name, spec, ref, worktree=None):
+def branch_files(name, spec, ref, after, worktree=None):
+    path = spec["path"]
+    starts = [start_on(path, ref, prod) for prod in prod_refs(name, spec)]
+    starts += [parent for parent in (feature_ref(path, slug) for slug in after) if parent]
+    base = git(path, "merge-base", ref, *starts).strip()
     flags = ("--no-renames", "--no-ext-diff", "--no-relative", "--name-only", "-z")
-    base = fork_point(name, spec, ref)
     if worktree is None:
-        return set(git(spec["path"], "diff", *flags, base, ref, "--").split("\0"))
-    untracked = git(worktree, "ls-files", "--others", "--exclude-standard", "--full-name", "-z", ":(top)")
-    return set((git(worktree, "diff", *flags, base, "--") + untracked).split("\0"))
+        return set(git(path, "diff", *flags, base, ref, "--").split("\0"))
+    return set(git(worktree, "diff", *flags, base, "--").split("\0"))
 
 
 def feature_ref(path, slug):
@@ -250,64 +308,92 @@ def feature_ref(path, slug):
     return None
 
 
+def branches_at(repo, commit):
+    """指向這顆 commit 的本機分支；都沒有就找曾經停在這顆的（送驗之後分支又往前走，或壓成一顆）。"""
+    names = git(repo, "for-each-ref", "--points-at", commit, "--format=%(refname:lstrip=2)", "refs/heads").split()
+    if names:
+        return names
+    every = git(repo, "for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads").split()
+    return [name for name in every if commit in run_git(repo, "rev-list", "-g", "refs/heads/" + name)[1].split()]
+
+
+def slugs_of(names):
+    return sorted({match.group(1) for match in map(FEATURE.fullmatch, names) if match})
+
+
+def merged_needs(repo, spec, branch):
+    origins = [REMOTE + "origin/" + name for name in (branch, spec["test"])]
+    base = next((ref for ref in origins if exists(repo, ref)), None)
+    if base is None:
+        raise ScanError(f"{repo}：找不到 origin/{spec['test']}")
+    known = [base] + [REMOTE + "origin/" + name for name in spec["prod"]]
+    groups, unknown = {}, []
+    log = git(repo, "log", "--first-parent", "--merges", "--format=%h%x00%P%x00%s", f"{base}..HEAD")
+    for short, parents, subject in (line.split("\0", 2) for line in log.splitlines()):
+        for source in parents.split()[1:]:
+            if any(is_ancestor(repo, source, ref) for ref in known):
+                continue
+            named = SOURCE.search(subject)
+            slugs = [named.group(1)] if named else slugs_of(branches_at(repo, source))
+            if slugs:
+                groups.setdefault(tuple(slugs), source)
+            else:
+                unknown.append(f"{short}「{subject}」認不出是哪條功能分支合進來的")
+    return [(list(slugs), source) for slugs, source in groups.items()], unknown
+
+
 def current_needs(repo, spec):
-    names = [git(repo, "branch", "--show-current").strip()]
-    if not names[0]:
-        names = git(repo, "for-each-ref", "--points-at", "HEAD", "--format=%(refname:lstrip=2)", "refs/heads").split()
-    test, remote = spec["test"], REMOTE + "origin/" + spec["test"]
-    slugs = {match.group(1) for match in map(FEATURE.fullmatch, names) if match}
-    if slugs and test not in names:
-        return sorted(slugs), False
-    if not exists(repo, remote):
-        raise ScanError(f"找不到 origin/{test}")
-    subjects = git(repo, "log", "--first-parent", "--merges", "--format=%s", f"{remote}..HEAD").splitlines()
-    found = [match for match in map(MERGE.match, subjects) if match and match.group(2) == test]
-    return sorted({match.group(1) for match in found}), True
-
-
-def started_before(name, spec, ref):
-    span = f"{fork_point(name, spec, ref)}..{ref}"
-    dates = git(spec["path"], "log", "--no-merges", "--date=short", "--format=%ad", span).split()
-    return bool(dates) and min(dates) < START
+    """回傳：每組可能的需求與它的 commit、認不出來的、是不是合併版。"""
+    head = git(repo, "rev-parse", "HEAD").strip()
+    branch = git(repo, "branch", "--show-current").strip()
+    names = [branch] if branch else branches_at(repo, head)
+    published = [REMOTE + "origin/" + name for name in (spec["test"], *spec["prod"])]
+    if not branch and any(exists(repo, ref) and is_ancestor(repo, head, ref) for ref in published):
+        return [], [], True
+    if not names:
+        return [], ["認不出這份內容屬於哪條分支"], False
+    if spec["test"] in names:
+        return (*merged_needs(repo, spec, spec["test"]), True)
+    if slugs_of(names):
+        return [(slugs_of(names), head)], [], False
+    if all(name.startswith("release/") for name in names):
+        return [], [], True
+    return (*merged_needs(repo, spec, names[0]), True)
 
 
 def exempt(slug):
+    old = os.path.join(NEEDS, "_impact-exempt.txt")
+    if os.path.exists(old):
+        with open(old, encoding="utf-8") as handle:
+            if slug in handle.read().split():
+                return "這支程式上線前就有的分支"
     for folder in (NEEDS, os.path.join(NEEDS, "done")):
         path = os.path.join(folder, slug + ".md")
         if os.path.exists(path):
             with open(path, encoding="utf-8") as handle:
-                return bool(NOT_APPLICABLE.search(handle.read()))
-    return False
+                return "需求檔寫明影響面不適用" if NOT_APPLICABLE.search(handle.read()) else ""
+    return ""
 
 
-def without_list(slug, name, spec, own):
-    if exempt(slug):
-        print(f"NOTE {slug}：需求檔寫明影響面不適用")
-    elif started_before(name, spec, own):
-        print(f"NOTE {slug}：{START} 前動工，不查")
-    else:
-        return [f"{slug}：沒有影響面清單。跑 impact-scan scan，或在需求檔寫「影響面：不適用（原因）」"]
-    return []
-
-
-def elsewhere(slug, other, wanted, known):
+def elsewhere(slug, other, wanted, known, after):
     if other not in known:
         return [f"{slug}：清單裡的 {other} 不在掃描範圍"]
     ref = feature_ref(known[other]["path"], slug)
-    done = branch_files(other, known[other], ref) if ref else set()
+    done = branch_files(other, known[other], ref, after) if ref else set()
     state = "沒動到" if ref else "還沒開"
     return [f"{slug}：{other}:{path} 標了改，那邊的分支{state}" for path in wanted if path not in done]
 
 
-def check_need(slug, name, repo, known, combined):
+def check_need(slug, name, repo, known, commit, combined):
     spec = known[name]
-    own = feature_ref(spec["path"], slug)
-    if own is None:
-        return [f"{slug}：{name} 找不到這條功能分支，無法核對"]
     data = load(slug)
     if data is None:
-        return without_list(slug, name, spec, own)
-    touched = branch_files(name, spec, own, None if combined else repo)
+        reason = exempt(slug)
+        if reason:
+            print(f"NOTE {slug}：{reason}，不查")
+            return []
+        return [f"{slug}：沒有影響面清單。跑 impact-scan scan，或在需求檔獨立一行寫「影響面：不適用（原因）」"]
+    touched = branch_files(name, spec, commit, data["after"], None if combined else repo)
     problems = []
     for other, entry in data["repos"].items():
         files = entry["files"]
@@ -316,13 +402,13 @@ def check_need(slug, name, repo, known, combined):
         if other == name:
             problems += [f"{slug}：{name}:{path} 標了改，這條分支沒動到" for path in wanted if path not in touched]
         elif wanted:
-            missing = elsewhere(slug, other, wanted, known)
+            missing = elsewhere(slug, other, wanted, known, data["after"])
             problems += missing if combined else []
             for line in [] if combined else missing:
                 print("NOTE " + line)
     listed = data["repos"].get(name, {}).get("files", {})
     problems += [f"{slug}：{name}:{path} 是清單外的命中，重跑 impact-scan scan 後標記"
-                 for path in grep(spec["path"], own, data["code"] + data["name"])
+                 for path in grep(spec["path"], commit, data["code"] + data["name"])[0]
                  if path not in listed and path not in touched]
     return problems
 
@@ -331,10 +417,13 @@ def command_check(args):
     known = repos()
     repo = git(args.repo, "rev-parse", "--show-toplevel").strip()
     name = identify(repo, known)
-    slugs, combined = current_needs(repo, known[name])
-    if not slugs:
+    groups, problems, combined = current_needs(repo, known[name])
+    if not groups and not problems:
         print("NOTE 目前的內容沒有對應到需求，不查")
-    problems = [line for slug in slugs for line in check_need(slug, name, repo, known, combined)]
+    for slugs, commit in groups:
+        results = [check_need(slug, name, repo, known, commit, combined) for slug in slugs]
+        if [] not in results:
+            problems += [line for result in results for line in result]
     for line in problems:
         print("[FAIL] " + line)
     print("== impact-scan done ==")
@@ -348,6 +437,7 @@ def main():
     scan.add_argument("slug")
     scan.add_argument("--code", action="append", default=[])
     scan.add_argument("--name", action="append", default=[])
+    scan.add_argument("--after", action="append", default=[])
     scan.add_argument("--no-fetch", action="store_true")
     scan.set_defaults(run=command_scan)
     display = commands.add_parser("show")
@@ -365,7 +455,10 @@ def main():
     check.set_defaults(run=command_check)
     args = parser.parse_args()
     try:
-        return args.run(args)
+        if args.command not in ("scan", "mark"):
+            return args.run(args)
+        with locked():
+            return args.run(args)
     except (ScanError, OSError) as error:
         print(f"impact-scan：{error}", file=sys.stderr)
         return 2

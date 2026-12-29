@@ -132,11 +132,11 @@ def rule(id, check, source, message):
 
 
 RULES = [
-    rule("sprintf-quoted-sql", sprintf_quoted_sql, "ledgers/lottery-platform.md:1032",
+    rule("sprintf-quoted-sql", sprintf_quoted_sql, "ledgers/archive/lottery-platform-20261229.md:1032",
          "不要用 fmt.Sprintf 把參數塞進帶引號的 SQL；改用 ? 佔位符並把參數交給驅動綁定。"),
-    rule("unchecked-commit", unchecked_commit, "ledgers/lottery-platform.md:1033",
+    rule("unchecked-commit", unchecked_commit, "ledgers/archive/lottery-platform-20261229.md:1033",
          "Commit 的錯誤必須檢查並回傳，寫成 if err := tx.Commit().Error; err != nil { return err }。"),
-    rule("money-float-input", money_float_input, "ledgers/lottery-platform.md:1034",
+    rule("money-float-input", money_float_input, "ledgers/archive/lottery-platform-20261229.md:1034",
          "請求 DTO 的金額欄位不得用 float64／float32，改用 decimal.Decimal 避免精度損失。"),
     rule("wallet-write-outside-tx", wallet_write_outside_tx,
          "lottery-platform docs/domain.md「帳變」：鎖錢包→改餘額→寫帳變同交易",

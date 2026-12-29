@@ -92,5 +92,5 @@ description: 工程任務的唯一流程：小改／大改兩級分流、派工�
 
 - commit 後停下，push 走 /push；公司 repo 續走 /feature-flow「上測試站」，到等「推上」或低風險自動推完為止。中途暫停或交接 → /wip。
 - 動到 API：repo 有 `bruno/` → /bruno-sync；改到前台（用戶端，非管理後台）API 契約，且同群組另有本次未改動的前端 repo 呼叫它 → 產簡潔對接文件 `<群組根>/<slug>-handoff.md`（群組根＝該群組各 repo 的共同上層目錄、不在任何 repo 內；推不出唯一一個就問 Mike），回報附路徑；只動後台 API 不產。
-- 知識寫回檔案、不寫進記憶：新確認的業務口徑與 Mike 的裁示 → `<主 checkout>/docs/domain.md` 對應節（附日期）；這次修掉的雷從 `~/.claude/ledgers/<repo>.md` 刪掉；途中發現的既有問題不擴大範圍，只有高風險（金流、認證、資料外洩、守衛可繞過）記進該檔對應節並告訴 Mike，其餘在回報提一句。
+- 知識寫回檔案、不寫進記憶：新確認的業務口徑與 Mike 的裁示 → `<主 checkout>/docs/domain.md` 對應節（附日期）；這次修掉的雷從 `~/.claude/ledgers/<repo>.md` 刪掉（別的 repo 帳本也記了同一顆就一併刪）；途中發現的既有問題不擴大範圍，只有高風險（金流、認證、資料外洩、守衛可繞過）記進該檔對應節並告訴 Mike，其餘在回報提一句。
 - 驗收不符或 reviewer 打回 → `~/.claude/projects/-Users-mike/memory/rejection-log.md` 記一行（任務、原因、家族）；同家族重複出現，優先補機械層（hook、lint、測試）而不是加文字。

@@ -465,9 +465,9 @@ class UsageTests(RepoTestCase):
             self.assertEqual(row[1], "2026-12-07")
             self.assertTrue(row[2])
         sources = {row[0]: row[2] for row in rows}
-        self.assertEqual(sources["sprintf-quoted-sql"], "ledgers/lottery-platform.md:1032")
-        self.assertEqual(sources["unchecked-commit"], "ledgers/lottery-platform.md:1033")
-        self.assertEqual(sources["money-float-input"], "ledgers/lottery-platform.md:1034")
+        self.assertEqual(sources["sprintf-quoted-sql"], "ledgers/archive/lottery-platform-20261229.md:1032")
+        self.assertEqual(sources["unchecked-commit"], "ledgers/archive/lottery-platform-20261229.md:1033")
+        self.assertEqual(sources["money-float-input"], "ledgers/archive/lottery-platform-20261229.md:1034")
 
     def test_line_separators_and_bidi_marks_are_escaped_in_output(self):
         sql = 'return fmt.Sprintf("SELECT 1 FROM t WHERE a = \'%s\' \u2028\u2029\u200e\u200f\u061c", g)'

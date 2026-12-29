@@ -52,7 +52,7 @@ git worktree add ../<repo名>-wt-<task-slug> -b wt/<需求slug>/<task-slug> feat
 5. **合併後重驗**：dev 前進過 → 在主 checkout 重跑本需求改動面的整套驗收（/work「驗收」；`verify-run --check-record --repo <主checkout> --ref HEAD` exit 0 時 verify-run 部分已驗、不重跑），主 checkout 有 `graft/` 先 `graft build --lsp --no-gitignore --no-ignore .`。失敗 → 不刪 feature 分支，`git revert <該顆>` 或掛待修回報。`~/.claude` 改到守衛檔 → 照 /guards「部署」重裝並探針，不通過不進第 6 步；`~/.claude` 每次合併後跑 `~/.claude/bin/codex-sync check`，有 DRIFT 就 `apply`（驗收紀錄沿用時不會重跑這項）。
 6. 通過 → `git branch -d feature/<需求slug>` ＋ 清 feature worktree（三步同階段三第 3 步）。
 7. **map delta**（`~/.claude/maps/` 有該 repo map 才做）：本需求觸及的條目逐條校正，「最後核對」戳更新為今日＋dev 新 hash。
-8. **三清**：刪本工程 `wip.md`（需求檔移到 `~/.claude/needs/done/`；未結裁示先寫進 `docs/domain.md`，沒有該檔才進 ADR 或 repo CLAUDE.md）、本案 memory 檔移至 `memory/archive/` 並刪索引行、刪 `~/.claude/e2e/specs/<repo>-<需求slug>/`（若有）。
+8. **三清**：刪本工程 `wip.md`（需求檔與同名的 `.html`、`.impact.json` 移到 `~/.claude/needs/done/`；未結裁示先寫進 `docs/domain.md`，沒有該檔才進 ADR 或 repo CLAUDE.md）、本案 memory 檔移至 `memory/archive/` 並刪索引行、刪 `~/.claude/e2e/specs/<repo>-<需求slug>/`（若有）。
 9. 停下。push 走 /push。
 
 **Commit 訊息**：標題一行 `<type>: <一句話>`；body 至多三行，只寫 diff 看不出的 why、風險、Mike 的裁示；不帶尾綴。

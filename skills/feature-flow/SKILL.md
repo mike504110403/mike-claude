@@ -25,7 +25,7 @@ description: 分支與 worktree 生命週期：主 checkout 恆站整合分支�
 1. /sync-dev 把 dev 拉到最新。
 2. `git worktree add ../<repo名>-feature-<需求slug> -b feature/<需求slug> dev`，接著：
    - `~/.claude/bin/trust-dir <worktree>`（否則裡面的 claude 卡在 trust dialog）。
-   - **未追蹤檔補齊**（wt/ worktree 同樣各做一次）：主 checkout 有 `graft/.graph/wiring.json` → 新 worktree 內 `graft build --lsp --no-gitignore --no-ignore .`；主 checkout 有未 tracked 的 `docs/domain.md` → 確認被 ignore（沒有就在 `.git/info/exclude` 補 `/docs/domain.md`）後 `mkdir -p <worktree>/docs && ln -s <主checkout 絕對路徑>/docs/domain.md <worktree>/docs/domain.md`。
+   - **未追蹤檔補齊**（wt/ worktree 同樣各做一次）：主 checkout 有 `graft/.graph/wiring.json` → 新 worktree 內 `graft build --lsp --no-gitignore --no-ignore .`。
 3. 在 `wip.md`「進行中」記一行（多需求並行時必記；彩票群改記需求檔，見 /work）：需求、feature 分支、**切自 hash**（`git -C <主checkout> rev-parse dev`；公司 repo 為起點 ref）。
 4. 個人 repo 的 feature 分支不推 remote。前端專案依 lock 檔裝依賴（`pnpm install --frozen-lockfile`），確認 `node_modules/.bin/` 有驗證工具。
 

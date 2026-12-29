@@ -23,7 +23,6 @@ description: 彩票群的地端 prod 資料副本——查生產環境資料、l
 
 - 來源:`slave-wx-prod-rds...ap-east-1.rds.amazonaws.com` 的 `m5_prod`,**2026-12-24 09:51 起、10:38 完成** mysqldump `--single-transaction`(InnoDB 同一時間點一致;dump 檔 17.7GB,匯入 51 分鐘)。
 - 全量匯出:1,668 張表、23.4GB,含分區/備份表;無 view／routine／definer。users 85,463 列、user_rebate 1,710,175 列;migration ledger 隨副本帶入=prod 真實帳。
-- 前一版(2026-08-20)快照時 prod 已知狀態:GA 自助綁定開關=開、zimu808 停用+佔位密鑰、跨合營商髒帳號(裁示:不修資料程式適用)、超額鏈存在——12-24 版未重查。
 - **superAdmin 密碼是 prod 真密碼**(seed migration 只在帳號不存在時建立,不覆蓋)——地端要用 `168wxadmin888` 登入需手動重設:用 repo 的 `utils.BcryptHash("168wxadmin888")` 產 hash 後 `UPDATE admin SET password=... WHERE username='superAdmin';`(2026-08-20 已做)。GA 未綁(ga_secret 空)不擋登入。
 
 ## 環境等價性(與 prod 的已知差異)
@@ -48,5 +47,6 @@ description: 彩票群的地端 prod 資料副本——查生產環境資料、l
 - 起 forever 前 de-fang 必須已生效(providers status=1 =0 筆),否則會對 AG/OKAI/CR 真端點發請求。
 - **三方外溢**:`status=0` 擋不住一鍵回收(停用廠商照樣轉出)。刷副本或起棧後、觸發三方轉帳或查餘額前,確認 `providers` 的 api_endpoint 與 additional_data 內 URL 已改成 `http://127.0.0.1:1`,不含真站 host。
 - 效能結論不可從 3312 外推 prod(缺第二批索引),要在 3311 驗;查詢慢先懷疑 prepared statement 計畫翻轉,用 PREPARE/EXECUTE 重現。
+- 起棧後:前台 `.env` 預設指正式站,不可裸跑 vite,要帶 `VITE_API_URL=http://localhost:8080/api`;登入圖形驗證碼的答案在 Redis `captcha:front:<id>`;期號不對就重啟 game-hub-v2(MySQL 斷線後它的遊戲迴圈會退出而程序不死)。
 - 3310 與 dc-m5 雙棧同跑會撐爆 Docker 記憶體。
 - dump 檔用完可刪(12-24 版佔 17.7GB);刷新程序以本 skill 為準。

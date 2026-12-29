@@ -201,7 +201,7 @@ class ImpactScan(unittest.TestCase):
         self.branch("api", {"other.go": "y\n"})
         self.assertIn("沒有影響面清單", self.check("api")[1])
         note = os.path.join(self.needs, "demo.md")
-        for text, expected in (("影響面：不適用（）\n", 1), ("影響面：不適用\n", 1), ("影響面：不適用（只改文案）\n", 0), ("- **影響面：不適用(只改文案)**\n", 0)):
+        for text, expected in (("影響面：不適用（）\n", 1), ("影響面：不適用\n", 1), ("影響面：不適用（原因）\n", 1), ("影響面：不適用（只改文案）\n", 0), ("- **影響面：不適用(只改文案)**\n", 0)):
             with open(note, "w", encoding="utf-8") as handle:
                 handle.write("# 需求\n" + text)
             self.assertEqual(self.check("api")[0], expected, text)
@@ -278,7 +278,7 @@ class ImpactScan(unittest.TestCase):
         self.git("api", "merge", "-q", "--no-ff", "-m", "合併", source)
         code, out = self.check("api")
         self.assertEqual(code, 1)
-        self.assertIn("認不出是哪條功能分支", out)
+        self.assertIn("認不出是哪條分支", out)
         self.publish("api", "prod", source)
         self.assertEqual(self.check("api")[0], 0)
 
@@ -303,6 +303,46 @@ class ImpactScan(unittest.TestCase):
         self.assertEqual(self.check("api")[0], 0)
         self.scan("--after", "parent")
         self.assertIn("wallet.go 標了改，這條分支沒動到", self.check("api")[1])
+
+    def test_parent_branch_new_files_do_not_block_the_child(self):
+        self.branch("api", {"parent_new.go": "ManualDeposit\n"}, slug="parent")
+        self.git("api", "checkout", "-q", "-b", "feature/demo")
+        self.write("api", "wallet.go", "ManualDeposit 2\n")
+        self.commit("api", "feat: 子")
+        self.ready()
+        self.assertEqual(self.scan("--after", "parent")[0], 0)
+        code, out = self.check("api")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.scan("--after", "typo")[0], 2)
+
+    def test_shared_main_line_is_opened_up(self):
+        self.git("api", "checkout", "-q", "-b", "main", "refs/remotes/origin/prod")
+        self.write("api", "ci.yml", "x\n")
+        self.commit("api", "共用設定")
+        self.git("api", "checkout", "-q", "-b", "m8-online", "refs/remotes/origin/prod")
+        self.git("api", "merge", "-q", "--no-ff", "-m", "Merge branch 'main' into m8-online", "main")
+        self.assertEqual(self.check("api")[0], 0)
+        self.branch("api", {"other.go": "y\n"})
+        self.git("api", "checkout", "-q", "main")
+        self.git("api", "merge", "-q", "--no-ff", "-m", "Merge branch 'feature/demo' into main", "feature/demo")
+        self.git("api", "checkout", "-q", "m8-online")
+        self.git("api", "merge", "-q", "--no-ff", "-m", "Merge branch 'main' into m8-online", "main")
+        self.assertIn("demo：沒有影響面清單", self.check("api")[1])
+
+    def test_merged_branch_wins_over_a_name_in_the_message(self):
+        self.branch("api", {"other.go": "y\n"})
+        self.git("api", "checkout", "-q", "online")
+        self.git("api", "merge", "-q", "--no-ff", "-m", "合併，取代 feature/elsewhere", "feature/demo")
+        self.assertIn("demo：沒有影響面清單", self.check("api")[1])
+
+    def test_unreadable_content_is_an_error_not_zero_hits(self):
+        blob = self.git("web", "rev-parse", "origin/prod:src/list.vue")
+        path = os.path.join(self.root, "web", ".git", "objects", blob[:2], blob[2:])
+        os.chmod(path, 0o600)
+        os.remove(path)
+        code, out = self.scan("--name", "人工入款")
+        self.assertEqual(code, 2)
+        self.assertIn("搜尋失敗", out)
 
     def test_released_branch_still_counts_as_done(self):
         self.ready()

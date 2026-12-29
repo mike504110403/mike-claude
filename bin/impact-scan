@@ -14,7 +14,7 @@ scan  在每個 repo 的全部正式分支找這些字（不分大小寫、當�
 mark  不改要附原因。萬用字元（* 會跨目錄）只標還沒標的檔；要改掉已標的，寫完整路徑。
 check 放在各 repo 的 verify.json，看目前這份內容屬於哪個需求：
         功能分支 → 那個需求。沒有分支的工作目錄 → 指向這顆 commit、或曾經停在這顆的分支。
-        其他分支（測試站分支等）→ 每一筆還沒推的 merge 各自的來源；release/* 不查。
+        其他分支（測試站分支等）→ 每一筆還沒推的 merge 各自的來源（來源是 main 這類分支就往裡面找）；release/* 不查。
       以下任一成立就紅：認不出是哪個需求；沒有清單，需求檔也沒有獨立一行「影響面：不適用（原因）」；有檔沒標；
       標了改而這條分支沒動到；分支沒動到、卻是清單外的命中；測試站分支上，別的 repo 標了改而那邊沒動到
       （功能分支上只印 NOTE）。needs/_impact-exempt.txt 列的是這支程式上線前就有的分支，沒有清單也不查。
@@ -48,10 +48,11 @@ REPOS = {
 EXCLUDE = [":(exclude,glob)**/" + name for name in ("*.md", "*.min.js", "package-lock.json", "pnpm-lock.yaml", "go.sum")]
 EXCLUDE += [":(exclude,top)docs", ":(exclude,top)dist"]
 TEST_FILE = re.compile(r"_test\.go$|\.(?:spec|test)\.[cm]?[jt]sx?$|(?:^|/)(?:tests?|__tests__|testdata)/")
-FEATURE = re.compile(r"(?:feature|hotfix)/(.+)")
-SOURCE = re.compile(r"(?:feature|hotfix)/([A-Za-z0-9][A-Za-z0-9._-]*)")
+KINDS = ("feature", "hotfix", "fix", "chore")
+FEATURE = re.compile(rf"(?:{'|'.join(KINDS)})/(.+)")
+SOURCE = re.compile(rf"\b(?:{'|'.join(KINDS)})/([A-Za-z0-9][A-Za-z0-9._-]*)")
 SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
-NOT_APPLICABLE = re.compile(r"^[\s>*-]*影響面[：:]\s*不適用[（(]\s*[^）)\s]", re.MULTILINE)
+NOT_APPLICABLE = re.compile(r"^[\s>*-]*影響面[：:]\s*不適用[（(]\s*(?!原因\s*[）)])[^）)\s]", re.MULTILINE)
 CJK = re.compile(r"[\u4e00-\u9fff]")
 REMOTE = "refs/remotes/"
 CHANGE, KEEP = "改", "不改"
@@ -187,6 +188,9 @@ def command_scan(args):
     terms = data["code"] + data["name"]
     if not terms or any(len(term.strip()) < 2 or "\n" in term for term in terms):
         raise ScanError("至少給一個 --code 或 --name，每個至少兩個字、不可換行")
+    for slug in data["after"]:
+        if not any(feature_ref(spec["path"], slug) for spec in repos().values()):
+            raise ScanError(f"--after {slug}：哪個 repo 都沒有這條功能分支")
     words = Counter()
     for name, (result, found) in scan_all(terms, not args.no_fetch).items():
         words += found
@@ -302,9 +306,9 @@ def branch_files(name, spec, ref, after, worktree=None):
 
 def feature_ref(path, slug):
     for prefix in ("refs/heads/", REMOTE + "origin/"):
-        for kind in ("feature/", "hotfix/"):
-            if exists(path, prefix + kind + slug):
-                return prefix + kind + slug
+        for kind in KINDS:
+            if exists(path, f"{prefix}{kind}/{slug}"):
+                return f"{prefix}{kind}/{slug}"
     return None
 
 
@@ -327,18 +331,23 @@ def merged_needs(repo, spec, branch):
     if base is None:
         raise ScanError(f"{repo}：找不到 origin/{spec['test']}")
     known = [base] + [REMOTE + "origin/" + name for name in spec["prod"]]
-    groups, unknown = {}, []
-    log = git(repo, "log", "--first-parent", "--merges", "--format=%h%x00%P%x00%s", f"{base}..HEAD")
-    for short, parents, subject in (line.split("\0", 2) for line in log.splitlines()):
-        for source in parents.split()[1:]:
-            if any(is_ancestor(repo, source, ref) for ref in known):
-                continue
-            named = SOURCE.search(subject)
-            slugs = [named.group(1)] if named else slugs_of(branches_at(repo, source))
-            if slugs:
-                groups.setdefault(tuple(slugs), source)
-            else:
-                unknown.append(f"{short}「{subject}」認不出是哪條功能分支合進來的")
+    groups, unknown, pending, seen = {}, [], ["HEAD"], set()
+    while pending:
+        outside = ["^" + ref for ref in known]
+        log = git(repo, "log", "--first-parent", "--merges", "--format=%h%x00%P%x00%s", pending.pop(), *outside)
+        for short, parents, subject in (line.split("\0", 2) for line in log.splitlines()):
+            for source in parents.split()[1:]:
+                if source in seen or any(is_ancestor(repo, source, ref) for ref in known):
+                    continue
+                seen.add(source)
+                names, named = branches_at(repo, source), SOURCE.search(subject)
+                slugs = slugs_of(names) or ([named.group(1)] if named else [])
+                if slugs:
+                    groups.setdefault(tuple(slugs), source)
+                elif names:
+                    pending.append(source)
+                else:
+                    unknown.append(f"{short}「{subject}」認不出是哪條分支合進來的")
     return [(list(slugs), source) for slugs, source in groups.items()], unknown
 
 
@@ -406,7 +415,9 @@ def check_need(slug, name, repo, known, commit, combined):
             problems += missing if combined else []
             for line in [] if combined else missing:
                 print("NOTE " + line)
-    listed = data["repos"].get(name, {}).get("files", {})
+    listed = set(data["repos"].get(name, {}).get("files", {}))
+    for parent in (feature_ref(spec["path"], other) for other in data["after"]):
+        listed |= branch_files(name, spec, parent, []) if parent else set()
     problems += [f"{slug}：{name}:{path} 是清單外的命中，重跑 impact-scan scan 後標記"
                  for path in grep(spec["path"], commit, data["code"] + data["name"])[0]
                  if path not in listed and path not in touched]

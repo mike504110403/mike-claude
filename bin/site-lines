@@ -14,7 +14,9 @@ lines  每個 repo 每一站：正式線目前的 commit 有沒有上線 tag、�
        沒有自動收尾（.gitlab-ci/release_finish.sh）的 repo 只列出、不算缺漏。能看到的只有 git：tag 打了不代表伺服器已更新。
 
 repo 是 ROOT 底下、origin 列在 hooks/branch_policy.json 的主 checkout。分支已被 CI 刪掉的，從合併訊息找它的內容。
-認不出來的情況：好幾顆 squash 成一顆、或 cherry-pick 時解過衝突的會顯示「缺」；沒有用 git revert（訊息沒有 This reverts commit）的退版看不出來。
+認不出來的情況：退版後用 cherry-pick 加回的仍顯示「已退版」；快轉（不是合併）進線的可能顯示「沒有改動」；
+分支後來合別條線時解過衝突的顯示「舊版」（要再合一次才算，判不準不當作有）；
+好幾顆 squash 成一顆、或 cherry-pick 時解過衝突的會顯示「缺」；沒有用 git revert（訊息沒有 This reverts commit）的退版看不出來。
 exit code：0 沒有缺漏、1 有缺漏或找不到需求、2 判不出（抓不到遠端、git 失敗、用法錯）。
 環境變數 SITE_LINES_ROOT 供測試。
 """
@@ -58,7 +60,8 @@ def git(repo, *args, ok=(0,)):
 
 
 def base_slug(branch, split=False):
-    return guard.need_slugs(branch, split)[-1]
+    slug = guard.declared_sites(branch, split)[0][:-len(".md")]
+    return guard.need_names(slug, False)[-1]
 
 
 class Merge(NamedTuple):
@@ -137,11 +140,25 @@ class Repo:
     def own_between(self, source, before):
         return self.commits(("--first-parent", "--no-merges", source, "^" + before))
 
-    def own_commits(self, commit):
-        """這條分支自己的 commit：從它被合併的地方、或還沒收到它的正式線與共用主線往回算，取最小的一份。"""
-        befores = [merge.before for merges in self.merges.values() for merge in merges if merge.source == commit]
-        befores += [self.tip(name) for name in self.lines() if name not in self.policy.tests]
-        return min(filter(None, (self.own_between(commit, before) for before in befores)), key=len, default=set())
+    def base_content(self, name, branch, commit):
+        """這條分支還沒進 name 的 commit 裡，屬於別條正式線或共用主線、不是由這條分支帶進那裡的。"""
+        lines = [line for line in self.lines() if line != name and line not in self.policy.tests]
+        new = self.commits((commit, "^" + self.tip(name), *("^" + self.tip(line) for line in lines)))
+        brought = set()
+        for line in lines:
+            for merge in self.merges[line]:
+                if merge.source == commit or merge.branch == branch:
+                    brought |= self.commits((merge.source, "^" + merge.before))
+        return self.commits((commit, "^" + self.tip(name))) - new - brought
+
+    def plain_merge(self, commit):
+        """重做一次合併，結果一樣才算沒有在合併時另外改內容。"""
+        parents = git(self.path, "rev-list", "--parents", "-n", "1", commit).split()[1:]
+        redone = git(self.path, "merge-tree", "--write-tree", *parents, ok=(0, 1)) if len(parents) == 2 else None
+        return redone is not None and redone == git(self.path, "rev-parse", commit + "^{tree}")
+
+    def has(self, commit):
+        return git(self.path, "cat-file", "-t", commit, ok=(0, 128)) == "commit"
 
     def reverted(self, name):
         """被這條線上的 revert 拿掉、之後沒有再加回來的 commit → 拿掉它的那顆 revert。"""
@@ -159,7 +176,7 @@ class Repo:
             self.taken_back[name] = found = {}
             for target in undone:
                 for revert, before in standing(target):
-                    if before and git(self.path, "cat-file", "-e", before + "^{commit}", ok=(0, 1, 128)) is not None:
+                    if before and self.has(target) and self.has(before):
                         found.update(dict.fromkeys(self.commits((target, "^" + before)), revert))
                     found[target] = revert
         return self.taken_back[name]
@@ -173,16 +190,22 @@ class Repo:
         return any(one in reverted and reverted[one] not in own for one in own)
 
     def same_content(self, name, branch, commit):
-        every = self.own_commits(commit)
-        own = every & self.commits((commit, "^" + self.tip(name)))
-        if not every or (own != every and self.withdrawn(name, branch, commit)):
+        """還沒進 name 的每一顆都有相同的改動在 name 上，而且沒有在合併時另外改內容；判不準就不算。"""
+        ahead, base = self.commits((commit, "^" + self.tip(name))), self.base_content(name, branch, commit)
+        merges = (ahead - base) & self.commits(("--merges", commit, "^" + self.tip(name)))
+        own, entered = ahead - base - merges, self.merged_before(name, branch)
+        if commit in base or not (own or entered) or (entered and self.withdrawn(name, branch, commit)):
+            return False
+        if not all(self.plain_merge(merge) for merge in merges):
             return False
         marked = git(self.path, "rev-list", "--cherry-mark", "--no-merges", f"{self.tip(name)}...{commit}").split()
         same = {one[1:] for one in marked if one.startswith("=")}
         return own <= same and not (same - own) & self.reverted(name).keys()
 
     def untouched(self, branch, commit):
-        return not any(self.merged_before(name, branch) for name in self.lines()) and any(commit in self.commits(("--first-parent", self.tip(name))) for name in self.lines())
+        if any(self.merged_before(name, branch) for name in self.lines()):
+            return False
+        return any(commit in self.commits(("--first-parent", self.tip(name))) for name in self.lines())
 
     def state(self, name, branch, commit):
         if self.untouched(branch, commit):
@@ -212,7 +235,7 @@ class Repo:
 
 
 def load_repos(fetch):
-    policies, repos = guard.load_policies(), []
+    policies, repos = guard.load_policies(strict=True), []
     if not os.path.isdir(ROOT):
         raise LineError(f"找不到 {ROOT}")
     for name in sorted(os.listdir(ROOT)):
@@ -249,7 +272,7 @@ def newest_only(branches):
     """同一個 repo 重開成 -v2 的，只看版次最高的那條；每站各開一條的 repo 每站各看一條，不看還沒分站的舊分支。"""
     chosen = {}
     for entry in branches:
-        version = re.search(r"-v(\d+)$", entry[1])
+        version = re.search(r"-v(\d+)(?:-m[58])?$", entry[1])
         rank, key = (int(version.group(1)) if version else 1, entry[3]), (entry[0].name, site_suffix(entry[0], entry[1]))
         if key not in chosen or rank > chosen[key][0]:
             chosen[key] = (rank, entry)
@@ -278,6 +301,9 @@ def inspect(branches):
         for kind, lines in (("test", tests), ("prod", prods)):
             gaps[kind] += [f"{repo.name} {line}" + (f"（{cells[line]}）" if cells[line] != "缺" else "")
                            for line in lines if not cells[line].startswith("有")]
+        if not sites:
+            for kind in gaps:
+                gaps[kind].append(f"{repo.name}（這個 repo 只給 {'、'.join(site.name for site in repo.sites)}，跟需求檔的站別對不上）")
         waiting = any(not cells[line].startswith("有") for line in prods)
         rows.append((repo.name, branch, cells, repo.releases(commit) if waiting else []))
     for repo, assumed, seen in covered.values():

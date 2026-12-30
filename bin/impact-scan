@@ -70,12 +70,12 @@ class ScanError(Exception):
 def lines_of(policy, path):
     prods = list(dict.fromkeys([policy.prod] + [site.prod for site in policy.sites]))
     also = ([policy.shared] if policy.shared else []) + sorted(policy.tests - {policy.test})
-    return {"path": path, "test": policy.test, "prod": prods, "also": also}
+    return {"path": path, "test": policy.test, "prod": prods, "also": also, "split": policy.split}
 
 
 def repos():
     if not REPOS_FILE:
-        policies = guard.load_policies()
+        policies = guard.load_policies(strict=True)
         missing = [name for name, key in REPOS.items() if HOST + key not in policies]
         if missing:
             raise ScanError(f"branch_policy.json 沒有 {'、'.join(missing)}")
@@ -332,6 +332,27 @@ def feature_ref(path, slug):
     return None
 
 
+def need_refs(path, slug, split):
+    """這個需求在 repo 裡的分支：重開成 -v2 的看最高版次；每站各開一條的每站一條。"""
+    newest = {}
+    for prefix in (REMOTE + "origin/", "refs/heads/"):
+        for name in git(path, "for-each-ref", "--format=%(refname)", prefix).split():
+            found = FEATURE.fullmatch(name[len(prefix):])
+            if not found or slug not in guard.need_names(found.group(1), split):
+                continue
+            version = re.search(r"-v(\d+)", found.group(1)[len(slug):])
+            site = guard.SITE_SUFFIX.search(found.group(1)[len(slug):]) if split else None
+            key, rank = site.group(1) if site else "", int(version.group(1)) if version else 1
+            if rank >= newest.get(key, (0, ""))[0]:
+                newest[key] = (rank, name)
+    return [name for _, name in newest.values()]
+
+
+def on_line(repo, commit, refs):
+    """commit 是不是這些線自己走過的點（不含合併進來的分支）。"""
+    return any(commit in git(repo, "rev-list", "--first-parent", ref).split() for ref in refs)
+
+
 def branches_at(repo, commit):
     """指向這顆 commit 的本機分支；都沒有就找曾經停在這顆的（送驗之後分支又往前走，或壓成一顆）。"""
     names = git(repo, "for-each-ref", "--points-at", commit, "--format=%(refname:lstrip=2)", "refs/heads").split()
@@ -341,8 +362,13 @@ def branches_at(repo, commit):
     return [name for name in every if commit in run_git(repo, "rev-list", "-g", "refs/heads/" + name)[1].split()]
 
 
-def slugs_of(names):
-    return sorted({match.group(1) for match in map(FEATURE.fullmatch, names) if match})
+def need_of(slug, split):
+    """分支名對應的需求：有清單或寫明不適用的那個；都沒有就用分支名本身。"""
+    return next((name for name in guard.need_names(slug, split) if load(name) is not None or exempt(name)), slug)
+
+
+def slugs_of(names, spec):
+    return sorted({need_of(match.group(1), spec.get("split")) for match in map(FEATURE.fullmatch, names) if match})
 
 
 def merged_needs(repo, spec, branch):
@@ -361,10 +387,10 @@ def merged_needs(repo, spec, branch):
                     continue
                 seen.add(source)
                 named = SOURCE.search(subject)
-                if not named and any(is_ancestor(repo, source, ref) for ref in also_refs(spec)):
+                if not named and on_line(repo, source, also_refs(spec)):
                     continue
                 names = branches_at(repo, source)
-                slugs = slugs_of(names) or ([named.group(1)] if named else [])
+                slugs = slugs_of(names, spec) or ([need_of(named.group(1), spec.get("split"))] if named else [])
                 if slugs:
                     groups.setdefault(tuple(slugs), source)
                 elif names:
@@ -379,15 +405,16 @@ def current_needs(repo, spec):
     head = git(repo, "rev-parse", "HEAD").strip()
     branch = git(repo, "branch", "--show-current").strip()
     names = [branch] if branch else branches_at(repo, head)
-    published = [REMOTE + "origin/" + name for name in (spec["test"], *spec["prod"])] + also_refs(spec)
-    if not branch and any(exists(repo, ref) and is_ancestor(repo, head, ref) for ref in published):
+    published = [REMOTE + "origin/" + name for name in (spec["test"], *spec["prod"])]
+    if not branch and (any(exists(repo, ref) and is_ancestor(repo, head, ref) for ref in published)
+                       or on_line(repo, head, also_refs(spec))):
         return [], [], True
     if not names:
         return [], ["認不出這份內容屬於哪條分支"], False
     if spec["test"] in names:
         return (*merged_needs(repo, spec, spec["test"]), True)
-    if slugs_of(names):
-        return [(slugs_of(names), head)], [], False
+    if slugs_of(names, spec):
+        return [(slugs_of(names, spec), head)], [], False
     if all(name.startswith("release/") for name in names):
         return [], [], True
     return (*merged_needs(repo, spec, names[0]), True)
@@ -410,9 +437,9 @@ def exempt(slug):
 def elsewhere(slug, other, wanted, known, after):
     if other not in known:
         return [f"{slug}：清單裡的 {other} 不在掃描範圍"]
-    ref = feature_ref(known[other]["path"], slug)
-    done = branch_files(other, known[other], ref, after) if ref else set()
-    state = "沒動到" if ref else "還沒開"
+    refs = need_refs(known[other]["path"], slug, known[other].get("split"))
+    done = set().union(*(branch_files(other, known[other], ref, after) for ref in refs))
+    state = "沒動到" if refs else "還沒開"
     return [f"{slug}：{other}:{path} 標了改，那邊的分支{state}" for path in wanted if path not in done]
 
 

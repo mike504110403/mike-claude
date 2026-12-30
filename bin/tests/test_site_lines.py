@@ -206,6 +206,90 @@ class SiteLines(unittest.TestCase):
         code, out = self.run_tool("need", "fresh")
         self.assertEqual((code, set(self.cells(out).values())), (1, {"沒有改動"}), out)
 
+    def move(self, ref, repo="game-core"):
+        self.git(repo, "update-ref", "refs/remotes/origin/" + ref, "HEAD")
+
+    def advance(self, slug, name, text, start=None):
+        """在 slug（或 start）上加一顆只寫 name 的 commit。"""
+        self.git("game-core", "checkout", "-q", "--detach", "origin/" + (start or "feature/" + slug))
+        with open(os.path.join(self.root, "game-core", name), "w", encoding="utf-8") as handle:
+            handle.write(text)
+        self.git("game-core", "add", "-A")
+        self.git("game-core", "commit", "-qm", name)
+        self.move("feature/" + slug)
+
+    def pick_onto(self, line, commit):
+        self.git("game-core", "checkout", "-q", "--detach", "origin/" + line)
+        self.git("game-core", "cherry-pick", commit, date="1700000000 +0000")
+        self.move(line)
+
+    def test_reopened_branch_with_a_changed_commit_is_missing(self):
+        self.declare("demo", "兩站")
+        self.advance("demo", "a.txt", "bug\n", start="main")
+        self.advance("demo", "b.txt", "b\n")
+        self.merge("demo", "online")
+        self.advance("demo-v2", "a.txt", "fixed\n", start="main")
+        self.merge("demo-v2", "m8-online")
+        self.advance("demo-v2", "b.txt", "b\n")
+        self.merge("demo-v2", "m8-online")
+        self.assertEqual(self.cells(self.run_tool("need", "demo")[1])["online"], "缺")
+
+    def test_content_from_a_side_branch_must_be_there_too(self):
+        self.declare("side", "M5／M6")
+        self.feature("side", "m5-prod")
+        self.feature("part", "m5-prod")
+        self.git("game-core", "checkout", "-q", "--detach", "origin/feature/side")
+        self.git("game-core", "merge", "-q", "--no-ff", "-m", "Merge part", "origin/feature/part")
+        self.move("feature/side")
+        self.pick_onto("m5-prod", "origin/feature/side^1")
+        self.assertEqual(self.cells(self.run_tool("need", "side")[1])["m5-prod"], "缺")
+
+    def test_content_changed_while_merging_the_base_is_an_old_version(self):
+        self.declare("evil", "M5／M6")
+        self.feature("evil", "m5-prod")
+        self.merge("evil", "online")
+        self.grow("game-core", "m5-prod")
+        self.git("game-core", "checkout", "-q", "--detach", "origin/feature/evil")
+        self.git("game-core", "merge", "-q", "--no-ff", "--no-commit", "origin/m5-prod")
+        self.commit("game-core", "evil.txt")
+        self.move("feature/evil")
+        code, out = self.run_tool("need", "evil", "--want", "test")
+        self.assertEqual((code, self.cells(out)["online"]), (1, "舊版"), out)
+
+    def test_part_that_only_reached_the_shared_line_still_counts(self):
+        self.declare("steps", "兩站")
+        self.feature("steps", "main")
+        self.merge("steps", "main")
+        self.advance("steps", "second.txt", "2\n")
+        self.pick_onto("m8-prod", "origin/feature/steps")
+        self.assertEqual(self.cells(self.run_tool("need", "steps")[1])["m8-prod"], "缺")
+
+    def test_repo_that_does_not_serve_the_site_is_a_gap(self):
+        self.make("frontend", "kabo/lottory/frontend/frontend", ("m5-prod", "online"))
+        self.declare("ui", "M8")
+        self.feature("ui", "m5-prod", repo="frontend")
+        code, out = self.run_tool("need", "ui")
+        self.assertEqual(code, 1, out)
+        self.assertIn("frontend（這個 repo 只給 m5", out)
+
+    def test_revert_message_naming_an_unknown_commit_is_ignored(self):
+        self.declare("ghost", "M5／M6")
+        self.feature("ghost", "m5-prod")
+        self.merge("ghost", "online", "m5-prod")
+        self.git("game-core", "checkout", "-q", "--detach", "origin/online")
+        text = f"x\n\nThis reverts commit {'a' * 40}, reversing\nchanges made to {self.git('game-core', 'rev-parse', 'seed')}."
+        self.git("game-core", "commit", "-q", "--allow-empty", "-m", text)
+        self.move("online")
+        code, out = self.run_tool("need", "ghost")
+        self.assertEqual(code, 0, out)
+
+    def test_branch_that_took_in_dev_is_reported(self):
+        self.git("game-core", "update-ref", "refs/remotes/origin/dev", "seed")
+        self.grow("game-core", "dev")
+        self.declare("usesdev", "M5／M6")
+        self.feature("usesdev", "dev")
+        self.assertEqual(self.cells(self.run_tool("need", "usesdev")[1])["m5-prod"], "夾帶 dev")
+
     def test_fast_forwarded_branch_is_not_taken_for_an_empty_one(self):
         self.declare("ff", "兩站")
         self.feature("ff", "main")
@@ -265,6 +349,10 @@ class SiteLines(unittest.TestCase):
         self.merge("bet-m8", "m8-prod", repo="auto-bet")
         self.assertEqual(self.run_tool("need", "bet")[0], 0, self.run_tool("need", "bet")[1])
         self.assertEqual(self.run_tool("need", "bet-m8")[0], 0)
+        self.feature("bet-v2-m8", "m8-prod", repo="auto-bet")
+        code, out = self.run_tool("need", "bet")
+        self.assertEqual(code, 1, out)
+        self.assertIn("auto-bet 看的是 feature/bet-v2-m8", out)
 
     def test_odd_merge_titles_do_not_break_the_tool(self):
         self.declare("odd", "M5／M6")

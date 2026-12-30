@@ -160,8 +160,12 @@ def need_slugs(branch, split):
     found = WORK_BRANCH.fullmatch(branch or "")
     if not found:
         return []
-    slugs = [found.group(1), re.sub(r"-v\d+$", "", found.group(1))]
-    return list(dict.fromkeys(slugs + ([SITE_SUFFIX.sub("", found.group(1))] if split else [])))
+    return need_names(found.group(1), split)
+
+
+def need_names(slug, split):
+    names = [slug, re.sub(r"-v\d+$", "", slug)]
+    return list(dict.fromkeys(names + ([re.sub(r"(?:-v\d+|-m5|-m8)+$", "", slug)] if split else [])))
 
 
 def declared_sites(branch, split=False):
@@ -195,7 +199,8 @@ def network_path(url):
     return parse_remote(url)[1]
 
 
-def load_policies():
+def load_policies(strict=False):
+    """strict 給查詢工具用：sites 格式壞就報錯；hook 只提醒，壞的當沒有分站。"""
     with open(POLICY_FILE, encoding="utf-8") as f:
         repos = json.load(f)["repos"]
     policies = {}
@@ -209,6 +214,8 @@ def load_policies():
             try:
                 shared, sites = parse_sites(entry)
             except (AttributeError, KeyError, TypeError, ValueError):
+                if strict:
+                    raise ValueError(f"branch_policy.json 的 {key} 分站設定壞了")
                 shared, sites = None, ()
             policies[repo_identity(key)] = Policy(test, prod, frozenset(forbidden), shared, sites)
     return policies
@@ -409,7 +416,7 @@ def merged_into_other(repo, current, refs):
             return (f"分支鐵則：{merged} 是單一站的正式線，不得合進 {current}。",
                     f"兩站都要的改動從 {policy.shared or policy.prod} 開功能分支，分別合進各站")
         if names and merged in policy.lines and merged != line:
-            return (f"分支鐵則：{current} 的站別對應 {line}，不得合進 {merged}（會被 GitLab 判夾帶別站內容）。",
+            return (f"分支鐵則：{current} 的站別對應 {line}，不得合進 {merged}（會夾帶別站內容或漏上一站）。",
                     f"請改用：git fetch origin && git merge origin/{line}")
     return None
 

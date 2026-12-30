@@ -114,6 +114,47 @@ class ImpactScan(unittest.TestCase):
         code, out = self.run_tool("check", "--repo", os.path.join(self.root, "api"))
         self.assertEqual(code, 0, out)
 
+    def test_unnamed_merge_and_detached_feature_are_still_checked(self):
+        self.repos["api"]["also"] = ["m8-online"]
+        self.save_repos()
+        check = ("check", "--repo", os.path.join(self.root, "api"))
+        self.git("api", "checkout", "-q", "-b", "feature/demo")
+        self.write("api", "other.go", "y\n")
+        self.commit("api", "feat: 改")
+        self.assertEqual(self.scan()[0], 0)
+        self.git("api", "checkout", "-q", "-b", "m8-online", "online")
+        self.git("api", "merge", "-q", "--no-ff", "-m", "合併本批", "feature/demo")
+        self.publish("api", "m8-online")
+        self.git("api", "checkout", "-q", "--detach", "feature/demo")
+        self.assertEqual(self.run_tool(*check)[0], 1)
+        self.git("api", "checkout", "-q", "online")
+        self.git("api", "merge", "-q", "--no-ff", "-m", "合併本批上測試站", "feature/demo")
+        self.assertEqual(self.run_tool(*check)[0], 1)
+
+    def test_reopened_and_per_site_branches_use_the_list_of_their_need(self):
+        self.assertEqual(self.scan("--name", "人工入款")[0], 0)
+        for marks in (("改", "api:wallet.go"), ("不改", "--why", "x", "api:wallet_test.go", "web:src/list.vue")):
+            code, out = self.run_tool("mark", "demo", *marks)
+            self.assertEqual(code, 0, out)
+        self.branch("api", {"wallet.go": "ManualDeposit // 改\n"}, slug="demo-m5")
+        check = ("check", "--repo", os.path.join(self.root, "api"))
+        code, out = self.run_tool(*check)
+        self.assertEqual((code, "demo-m5：沒有影響面清單" in out), (1, True), out)
+        self.repos["api"]["split"] = True
+        self.save_repos()
+        code, out = self.run_tool(*check)
+        self.assertEqual(code, 0, out)
+        self.git("api", "branch", "-m", "feature/demo-m5", "feature/demo-v2")
+        code, out = self.run_tool(*check)
+        self.assertEqual(code, 0, out)
+        self.run_tool("mark", "demo", "改", "web:src/list.vue")
+        self.merge("api", "demo-v2")
+        code, out = self.run_tool(*check)
+        self.assertEqual((code, "還沒開" in out), (1, True), out)
+        self.branch("web", {"src/list.vue": "<p>人工入款 改</p>\n"}, slug="demo-v2")
+        code, out = self.run_tool(*check)
+        self.assertEqual(code, 0, out)
+
     def test_repo_lines_come_from_the_branch_policy(self):
         loader = importlib.machinery.SourceFileLoader("impact_scan", SCRIPT)
         module = importlib.util.module_from_spec(importlib.util.spec_from_loader("impact_scan", loader))

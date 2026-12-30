@@ -434,6 +434,8 @@ def site_cases(root):
     run("allow", "git branch hotfix/both-m5 origin/m5-prod", at_repo=auto)
     run("allow", "git branch hotfix/both-m8-v2 origin/m8-prod", at_repo=auto)
     run("deny", "git branch hotfix/both-m8 origin/m5-prod", at_repo=auto, says="origin/m8-prod")
+    run("deny", "git branch hotfix/both-v2 origin/m5-prod", at_repo=auto, says="hotfix/both-v2-m5")
+    run("allow", "git branch hotfix/both-v2-m5 origin/m5-prod", at_repo=auto)
     run("allow", "git branch hotfix/real-m8 origin/m5-prod", at_repo=auto)
     run("deny", "git branch hotfix/half origin/m5-prod", says="origin/m8-prod")
     run("deny", "git branch hotfix/both-m8 origin/m8-prod", says="needs/both-m8.md")

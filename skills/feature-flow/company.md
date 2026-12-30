@@ -59,7 +59,7 @@
 
 **盯 CI**（只有彩票後端；每次推完功能分支都做）：
 1. 每次推送用 `glab ci status --branch=refs/merge-requests/<MR 編號>/head` 查最新 SHA 與 jobs。自動作業仍在跑才用 `watch_pull_request` 監看並重查，無監看工具就回報。手動鎖不列入等待。
-2. 依上測試站第 3 步判讀。當次 SHA 的 `affected_verify_mr` 或 `full_verify_mr` 必須成功（舊版分拆的全套 job 需全綠）。確認只有防誤合鎖時可續走測試流程，不能視為正式流水線成功。無流水線、驗證缺漏或狀態不明均停查，本機驗收不能替代。
+2. 依上測試站第 3 步判讀。當次 SHA 的 `affected_verify_mr` 或 `full_verify_mr` 必須成功（舊版分拆的全套 job 需全綠）。確認只有防誤合鎖時可續走測試流程，不能視為正式流水線成功。MR 目標是 `main` 時 CI 只做分支安檢、沒有這兩個 job（12-30 核過），改以功能分支的本機完整驗收 `verify-run --record` 為準。其餘無流水線、驗證缺漏或狀態不明均停查，本機驗收不能替代。
 3. CI 紅→ 用 `cd <主checkout> && glab ci trace <job> --pipeline-id=<編號>` 單獨一條讀日誌，找出根因（先重現，照 /work），重開或沿用 feature worktree 修正、補測試 → 新增一顆 commit → 重跑基本驗收 → 重推同一條功能分支，回到本節 1。大改的修正照樣要 review。
 4. runner、下載、服務起不來這類與程式無關的失敗 → 不改程式、不計入連紅，請 Mike 在 GitLab 流水線頁按 Retry（守衛不讓大腦觸發 CI）；watch 留著不 unwatch，結束回合等重跑結果。
 5. 停下找 Mike：同一需求連紅 3 次；要改計畫外的行為或動到 migration；只能靠刪測試、放寬斷言、加 `allowed-skips.txt` 才會綠；`branch_rules_prod_mr` 紅（先查 Draft 與分支來源，夾帶 T 才重開分支）；MR 與 P 衝突。

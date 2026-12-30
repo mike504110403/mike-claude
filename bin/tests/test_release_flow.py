@@ -175,6 +175,7 @@ class RepoFixture:
 
     def commit(self, cwd, message, files):
         for path, content in files.items():
+            os.makedirs(os.path.dirname(os.path.join(cwd, path)), exist_ok=True)
             with open(os.path.join(cwd, path), "w") as handle:
                 handle.write(content)
         git(cwd, "add", "-A")

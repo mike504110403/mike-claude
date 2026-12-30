@@ -83,6 +83,22 @@ class Batch(unittest.TestCase):
         again = self.batch("alpha:m5-prod@%s:tag:m5-prod-%s.2" % (tip[:12], TODAY))
         self.assertIn("已經有 tag", again.stdout)
 
+    def test_station_finished_by_ci_takes_no_tag(self):
+        repo = self.fixture["alpha"]
+        repo.add_branch("ci", [("ci: 收尾", {".gitlab-ci/release_finish.sh": "x\n"})])
+        git(repo.work, "push", "-q", "origin", "refs/heads/ci:refs/heads/" + STATION)
+        _, iid, head = self.release("alpha")
+        before = self.fixture.snapshot()
+        self.assertUntouched(self.batch(self.item(repo, iid, head)), before, "由 CI 在合併後自動打")
+        done = self.batch(self.item(repo, iid, head, tag=None))
+        self.assertEqual(0, done.returncode, done.stdout + done.stderr)
+        for command in ("ready", "release", "merge", "tag"):
+            before = self.fixture.snapshot()
+            refused = self.fixture.run(command, "--yes", "--pick=all")
+            self.assertEqual(2, refused.returncode, refused.stdout + refused.stderr)
+            self.assertIn("由 CI 打 tag", refused.stderr)
+            self.assertEqual(before, self.fixture.snapshot())
+
     def test_dry_run_lists_without_changing_anything(self):
         alpha = self.release("alpha")
         before = self.fixture.snapshot()

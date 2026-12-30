@@ -9,7 +9,7 @@ description: 把要改動的專案的整合分支（個人 repo 為 dev，雙站
 
 args 有給路徑就用該路徑；沒給就用當前專案根目錄。多 repo 任務對每個要改動的 repo 各跑一次。
 
-先比對目標站別；M8 專用需求若只登記 M5，僅 fetch，禁止切換或整合到預設 online，照 /feature-flow 停在 Draft。其餘 repo 在 `~/.claude/hooks/branch_policy.json` 內（雙站公司 repo）→ 下文的「dev」一律代入該 repo 的 T（第 4 步主 checkout 原站別的分支也照切，這是 /feature-flow 的首次套用）；第 3 步的 fetch 同時更新 `origin/<P>`。
+需求的 T 是 `m8-online` → 對 worktree `<repo>-m8-online` 做，下文的「dev」代入 `m8-online`，不切主 checkout。其餘 repo 在 `~/.claude/hooks/branch_policy.json` 內（雙站公司 repo）→ 下文的「dev」一律代入該 repo 的 T（第 4 步主 checkout 原站別的分支也照切，這是 /feature-flow 的首次套用）；第 3 步的 fetch 同時更新 `origin/<P>`。
 
 ## 步驟
 

@@ -52,8 +52,8 @@ class LowRisk(unittest.TestCase):
         self.branch("a", files, message)
         self.merge("a")
 
-    def judge(self, repo=None, **env):
-        done = subprocess.run([sys.executable, SCRIPT, "--repo", repo or self.repo], env=dict(os.environ, **env),
+    def judge(self, repo=None, line=None, **env):
+        done = subprocess.run([sys.executable, SCRIPT, "--repo", repo or self.repo, *(["--line", line] if line else [])], env=dict(os.environ, **env),
                               capture_output=True, text=True, timeout=60)
         return done.returncode, done.stdout + done.stderr
 
@@ -66,6 +66,16 @@ class LowRisk(unittest.TestCase):
         self.need({ABOUT: "<p>關於我們</p>\n", "src/utils/b.test.mts": "assert.equal(3, 3)\n",
                    "src/assets/logo.png": b"\x89PNG\x00\x01"})
         self.assertEqual(self.judge(), (0, "LOW\n"))
+
+    def test_other_site_test_line_is_judged_on_its_own_batch(self):
+        self.git("branch", "m8-online", "online")
+        self.git("update-ref", "refs/remotes/origin/m8-online", "online")
+        self.need({ABOUT: "<p>關於我們</p>\n"})
+        self.assertEqual(self.judge(line="m8-online")[0], 2)
+        self.git("checkout", "-q", "m8-online")
+        self.git("merge", "-q", "--no-ff", "-m", "Merge branch 'feature/a' into m8-online：文案", "feature/a")
+        self.assertEqual(self.judge(line="m8-online"), (0, "LOW\n"))
+        self.assertEqual(self.judge(line="m8-prod")[0], 2)
 
     def test_sensitive_words_are_high_wherever_they_appear(self):
         for path, text, message in (

@@ -16,7 +16,7 @@ description: 分支與 worktree 生命週期：主 checkout 恆站整合分支�
 
 | 類型 | 判定 | 走法 |
 | --- | --- | --- |
-| 雙站公司 repo | origin URL 正規化 path 在 `~/.claude/hooks/branch_policy.json` 的 `repos` 內；T＝`test`（測試站）、P＝`prod`（正式站）、`forbidden_bases`＝禁用分支（含 T） | `company.md`「公司 repo（雙站）」取代階段一第 1～3 步與階段四；階段二、三照舊 |
+| 雙站公司 repo | origin URL 正規化 path 在 `~/.claude/hooks/branch_policy.json` 的 `repos` 內；T＝`test`（測試站）、P＝`prod`（正式站）、`sites`／`shared`＝分站的線（見 company.md 的站別表）、`forbidden_bases`＝禁用分支（含 T） | `company.md`「公司 repo（雙站）」取代階段一第 1～3 步與階段四；階段二、三照舊 |
 | 單站公司 repo | 不在上表、但 `hooks/prod_targets.json` 的 `remotes` 把主線列為正式（例：RushPay、tgbot_admin、tgbot_front） | `company.md`「公司 repo（單站）」 |
 | 其他（個人 repo、`~/.claude`） | 以上皆非 | 階段一～四原文 |
 

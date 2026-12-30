@@ -1229,6 +1229,19 @@ class TestSiteGate(FeatureBranchCase):
         for src in (head, "online", "HEAD"):
             self.assertAllowed(self.push_cmd(src=src))
 
+    def test_every_site_test_line_needs_a_record(self):
+        self.merged()
+        sites = {"m5": {"test": "online", "prod": "m5-prod"}, "m8": {"test": "m8-online", "prod": "m8-prod"}, "m9": {"prod": "m9-prod"}}
+        self.assertAllowed(self.push_cmd("m8-online"))
+        self.use_policy(self.policy(self.bare, sites=sites))
+        for dst in ("online", "m8-online", "M8-Online"):
+            self.assertDenied(self.push_cmd(dst), "測試站閘門")
+        self.record(self.repo)
+        self.assertAllowed(self.push_cmd("m8-online"))
+        for broken in ([], {"m8": "x"}, {"m8": {"test": 1}}, None):
+            self.use_policy(self.policy(self.bare, sites=broken))
+            self.assertDenied(self.push_cmd("m8-online"), "測試站閘門無法判定")
+
     def test_a_commit_added_after_verification_is_denied(self):
         self.merged()
         self.record(self.repo)

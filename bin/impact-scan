@@ -37,11 +37,11 @@ HOME = os.path.expanduser("~")
 NEEDS = os.environ.get("IMPACT_SCAN_NEEDS", os.path.join(HOME, ".claude", "needs"))
 REPOS_FILE = os.environ.get("IMPACT_SCAN_REPOS")
 GROUP = os.path.join(HOME, "Documents", "kabo", "lottery")
-SITES = {"test": "online", "prod": ["m5-prod", "m8-prod"]}
+SITES = {"test": "online", "prod": ["m5-prod", "m8-prod"], "also": ["main", "m8-online"]}
 SINGLE = {"test": "online", "prod": ["main"]}
 REPOS = {
     "lottery-platform": SITES, "game-core": SITES, "game-hub-v2": SITES, "forever": SITES, "auto-bet": SITES,
-    "frontend": SITES, "backend": SITES, "m6_web": {"test": "online", "prod": ["prod", "m8-prod"]},
+    "frontend": SITES, "backend": SITES, "m6_web": {**SITES, "prod": ["prod", "m8-prod"]},
     "draw-center": SINGLE, "draw-center-backend": SINGLE, "m6-member-scraper": SINGLE,
     "line-entry": {"test": "dev", "prod": ["main"]},
 }
@@ -104,6 +104,11 @@ def prod_refs(name, spec):
     if missing:
         raise ScanError(f"{name}：找不到正式分支 {'、'.join(missing)}（{spec['path']}）")
     return refs
+
+
+def also_refs(spec):
+    """不搜尋、但分支可能從那裡開或已經推到那裡的線：兩站共用的主線與另一站的測試線。"""
+    return [ref for ref in (REMOTE + "origin/" + name for name in spec.get("also", [])) if exists(spec["path"], ref)]
 
 
 def grep(repo, ref, terms):
@@ -295,7 +300,7 @@ def start_on(path, ref, prod):
 
 def branch_files(name, spec, ref, after, worktree=None):
     path = spec["path"]
-    starts = [start_on(path, ref, prod) for prod in prod_refs(name, spec)]
+    starts = [start_on(path, ref, prod) for prod in prod_refs(name, spec) + also_refs(spec)]
     starts += [parent for parent in (feature_ref(path, slug) for slug in after) if parent]
     base = git(path, "merge-base", ref, *starts).strip()
     flags = ("--no-renames", "--no-ext-diff", "--no-relative", "--name-only", "-z")
@@ -330,7 +335,7 @@ def merged_needs(repo, spec, branch):
     base = next((ref for ref in origins if exists(repo, ref)), None)
     if base is None:
         raise ScanError(f"{repo}：找不到 origin/{spec['test']}")
-    known = [base] + [REMOTE + "origin/" + name for name in spec["prod"]]
+    known = [base] + [REMOTE + "origin/" + name for name in spec["prod"]] + also_refs(spec)
     groups, unknown, pending, seen = {}, [], ["HEAD"], set()
     while pending:
         outside = ["^" + ref for ref in known]
@@ -356,7 +361,7 @@ def current_needs(repo, spec):
     head = git(repo, "rev-parse", "HEAD").strip()
     branch = git(repo, "branch", "--show-current").strip()
     names = [branch] if branch else branches_at(repo, head)
-    published = [REMOTE + "origin/" + name for name in (spec["test"], *spec["prod"])]
+    published = [REMOTE + "origin/" + name for name in (spec["test"], *spec["prod"])] + also_refs(spec)
     if not branch and any(exists(repo, ref) and is_ancestor(repo, head, ref) for ref in published):
         return [], [], True
     if not names:

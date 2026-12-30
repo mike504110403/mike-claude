@@ -16,7 +16,11 @@ batch 的項目（commit 都寫 12 碼以上的 hash，核准題目會原樣列�
   <repo>:<站點>@<站點目前的 commit>:mr<編號>@<MR 的 commit>[:<tag>]   合併，有寫 tag 就接著打在合併點
   <repo>:<站點>@<站點目前的 commit>:tag:<tag>                          只在站點目前的 commit 打 tag
 全部項目先核對：commit 相符、不是 Draft、GitLab 判定可合併、M5／M8 只收該站的 release/ 與 hotfix/、tag 是今天的下一號；
+合併後由 CI 自動打 tag 的站（origin/<站點> 有 .gitlab-ci/release_finish.sh）不收 tag 項目；
 驗收證據要 CI 沒紅，而且那顆 commit 有 verify-run 通過紀錄（含 e2e），只有設定檔 full_ci 列的 repo 可以只憑 CI。有一項不符就整批不執行；之後照順序執行，每步核對結果，任一步失敗就停、後面不做。--dry-run 只核對並列清單。
+
+有 repo 由 CI 收尾的群組，ready、release、merge、tag 一律拒絕：單功能 MR 維持 Draft，合併後的 tag、合回測試線與清分支都由 CI 做，
+結果用 `site-lines lines` 核對。
 
 設定檔預設為與腳本同目錄的 release-flow.json，RELEASE_FLOW_CONFIG 可覆寫；
 RELEASE_FLOW_TODAY=YYYY-MM-DD 可覆寫「今天」（預設 Asia/Taipei）。
@@ -847,6 +851,8 @@ def commit_subjects(repo: Repo, tips: List[str], since: str) -> List[str]:
 
 
 def check_tag(flow: Flow, item: BatchItem, content: str) -> List[str]:
+    if ci_finishes(item.repo, item.station):
+        return ["%s 的 tag 由 CI 在合併後自動打，清單不要寫 tag" % item.station]
     prefix = tag_prefix(item.station)
     tags = remote_tags(item.repo, prefix + "*")
     if not item.iid and content in tags.values():
@@ -921,6 +927,24 @@ def tag_batch_item(item: BatchItem, commit: str) -> None:
         return
     repo.git("tag", "-d", item.tag)
     raise ToolError(error or "遠端的 %s 是 %s，不是 %s" % (item.tag, landed, commit))
+
+
+CI_FINISH = ".gitlab-ci/release_finish.sh"
+LEFT_TO_CI = frozenset({"ready", "release", "merge", "tag"})
+
+
+def ci_finishes(repo: Repo, station: str) -> bool:
+    return repo.git_ok("cat-file", "-e", "origin/%s:%s" % (station, CI_FINISH))
+
+
+def refuse_work_of_ci(flow: Flow, command: str) -> None:
+    if command not in LEFT_TO_CI:
+        return
+    flow.sync()
+    handled = [repo.name for repo in flow.live() if ci_finishes(repo, flow.prod)]
+    if handled:
+        raise UsageError("%s 不能用：%s 上線後由 CI 打 tag、合回測試線、清分支，單功能 MR 要維持 Draft"
+                         % (command, "、".join(handled)))
 
 
 def cmd_batch(flow: Flow) -> int:
@@ -1018,6 +1042,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             return cmd_batch(flow)
         if args.command != "status" and not args.yes and not flow.interactive:
             raise UsageError("stdin 不是終端機，請加 --yes（搭配 --pick 選擇項目）")
+        refuse_work_of_ci(flow, args.command)
         return COMMANDS[args.command](flow)
     except UsageError as error:
         print("錯誤：%s" % visible(str(error), multiline=True), file=sys.stderr)

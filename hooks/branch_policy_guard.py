@@ -2,11 +2,15 @@
 """PreToolUse hook（Bash、Monitor）：公司 repo 的分支鐵則提醒，違規的 git 指令 deny 並給兩行 reason（違反哪條、改用什麼指令）。
 只做政策提醒、不是安全邊界：壞 payload、解析失敗、git 失敗、判不出 repo、不在 branch_policy.json、逾時一律放行。
 對照表 branch_policy.json 只從本檔所在目錄讀；key 是 origin URL 的 host/path，forbidden_bases 是不准當起點、也不准合進別的分支的分支。
+分站的 repo 另有 sites（站名 → 該站的 test、prod；沒有測試線就不寫 test）與 shared（兩站共用、不部署的主線）；test、prod 是預設站。
+需求給哪站寫在 ~/.claude/needs/<slug>.md（或 needs/done/）的一行「站別：M5／M6」「站別：M8」「站別：兩站」，slug 是分支名去掉 feature/、hotfix/ 與 -v2 這類尾碼。
 
 判定（逐段，任一段違規即 deny）：
 - R1 從禁止起點開分支：switch -c/-C、checkout -b/-B、branch <new>、worktree add 的起點指到 forbidden_bases，或省略起點而當前分支在其中。
 - R2 把禁止分支合進別的分支：僅同名同步例外，merge／pull／rebase 的 ref 指到 forbidden_bases。
-- R3 合進測試站沒帶 --no-ff：當前分支是測試站，merge 的 ref 不指到測試站也不指到正式站而缺 --no-ff。
+- R3 合進測試站沒帶 --no-ff：當前分支是任一站的測試線，merge 的 ref 不是這條線自己、該站正式線或共用主線而缺 --no-ff。
+- R4 分站 repo 開 feature/、hotfix/ 的起點與站別不符，或起點是某條線而需求檔沒寫站別；起點不是任何一條線時不判。
+- R5 站別正式線互相合併：別站的正式線合進這一站的線或共用主線；需求已寫站別的功能分支，合進不是自己起點的線。
 
 已知漏抓：upstream 為測試站的分支直接 `git pull`；在測試站上 `git pull origin feature/x`；ref 寫成 `T~0`、`T^`、`@{u}`、`-`、
 `FETCH_HEAD`；`reset --hard origin/T`、`cherry-pick` 一段測試站；同一條指令內 HEAD 變動後的段；`--git-dir=`、`--work-tree=`、
@@ -73,6 +77,9 @@ PULL_VALUES = frozenset({"-s", "-X", "-j", "-o", "-m", "-F", "--strategy", "--st
                          "--shallow-since", "--shallow-exclude", "--jobs", "--server-option", "--negotiation-tip",
                          "--upload-pack", "--message", "--file", "--into-name", "--cleanup"})
 REBASE_VALUES = frozenset({"--onto", "-s", "-X", "-x", "-C", "--exec", "--strategy", "--strategy-option", "--whitespace"})
+WORK_BRANCH = re.compile(r"(?:feature|hotfix)/([A-Za-z0-9][A-Za-z0-9._-]*)")
+SITE_FIELD = re.compile(r"^站別：[ \t]*([^\s；;（(]+)", re.MULTILINE)
+SITE_CHOICES = {"M5／M6": frozenset({"m5"}), "M8": frozenset({"m8"}), "兩站": frozenset({"m5", "m8"})}
 FAST_FORWARD_OPTIONS = frozenset({"--ff", "--no-ff", "--ff-only"})
 
 
@@ -80,10 +87,32 @@ class Undetermined(Exception):
     pass
 
 
+class Site(NamedTuple):
+    name: str
+    test: Optional[str]
+    prod: str
+
+
 class Policy(NamedTuple):
     test: str
     prod: str
     forbidden: frozenset
+    shared: Optional[str] = None
+    sites: tuple = ()
+
+    @property
+    def tests(self):
+        return {self.test} | {site.test for site in self.sites if site.test}
+
+    @property
+    def lines(self):
+        return ({self.shared} if self.shared else set()) | {self.prod} | {site.prod for site in self.sites}
+
+    def start_line(self, names):
+        """需求給 names 這些站時，功能分支該從哪條線開。"""
+        if len(names) > 1:
+            return self.shared or self.prod
+        return next((site.prod for site in self.sites if site.name in names), self.prod)
 
 
 class GitCall(NamedTuple):
@@ -115,6 +144,34 @@ def parse_remote(url):
     return found.group("host").casefold(), repo_identity(found.group("path"))
 
 
+def declared_sites(branch):
+    """回 (需求檔名, 站名集合)；不是功能分支兩項都是 None，沒寫或寫錯站別時第二項是 None。"""
+    found = WORK_BRANCH.fullmatch(branch or "")
+    if not found:
+        return None, None
+    slugs = list(dict.fromkeys((found.group(1), re.sub(r"-v\d+$", "", found.group(1)))))
+    for slug in slugs:
+        for folder in ("needs", "needs/done"):
+            try:
+                with open(os.path.join(os.path.expanduser("~/.claude"), folder, slug + ".md"), encoding="utf-8") as f:
+                    text = f.read()
+            except (OSError, UnicodeDecodeError):
+                continue
+            written = SITE_FIELD.search(text)
+            return slug + ".md", SITE_CHOICES.get(written.group(1).replace("/", "／")) if written else None
+    return slugs[-1] + ".md", None
+
+
+def parse_sites(entry):
+    sites, shared = entry.get("sites", {}), entry.get("shared")
+    if not isinstance(sites, dict) or not isinstance(shared, (str, type(None))):
+        raise ValueError("sites 或 shared 格式錯")
+    parsed = tuple(Site(name, site.get("test"), site["prod"]) for name, site in sites.items())
+    if not all(isinstance(site.prod, str) and isinstance(site.test, (str, type(None))) for site in parsed):
+        raise ValueError("sites 格式錯")
+    return shared, parsed
+
+
 def network_path(url):
     return parse_remote(url)[1]
 
@@ -130,7 +187,11 @@ def load_policies():
             continue
         if isinstance(test, str) and isinstance(prod, str) and isinstance(forbidden, list) \
                 and all(isinstance(name, str) for name in forbidden):
-            policies[repo_identity(key)] = Policy(test, prod, frozenset(forbidden))
+            try:
+                shared, sites = parse_sites(entry)
+            except (AttributeError, KeyError, TypeError, ValueError):
+                shared, sites = None, ()
+            policies[repo_identity(key)] = Policy(test, prod, frozenset(forbidden), shared, sites)
     return policies
 
 
@@ -158,9 +219,11 @@ class Repo:
         head = git_output(self.top, "rev-parse", "--verify", "-q", "HEAD")
         if not head:
             raise Undetermined("HEAD")
-        test = self.policy.test
-        tips = git_output(self.top, "for-each-ref", "--format=%(objectname)", *self.refs_of(test))
-        return test if head in (tips or "").split() else ""
+        for test in (self.policy.test, *sorted(self.policy.tests - {self.policy.test})):
+            tips = git_output(self.top, "for-each-ref", "--format=%(objectname)", *self.refs_of(test))
+            if head in (tips or "").split():
+                return test
+        return ""
 
     @property
     def current(self):
@@ -240,11 +303,22 @@ def scan(args, value_options, refs_after_separator=False):
     return Scan(positional, options)
 
 
-def from_forbidden(repo, new, start, fix):
+def bad_start(repo, new, start, command):
+    policy = repo.policy
     source = repo.current if start is None else repo.branch_of(start)
-    if source == new or source not in repo.policy.forbidden:
+    need, names = declared_sites(new) if policy.sites else (None, None)
+    line = policy.start_line(names) if names else policy.prod
+    if source != new and source in policy.forbidden:
+        return f"分支鐵則：不得從測試站／禁用分支 {source} 開新分支。", f"請改用：{command} origin/{line}"
+    if not need or source not in policy.lines:
         return None
-    return f"分支鐵則：不得從測試站／禁用分支 {source} 開新分支。", f"請改用：{fix}"
+    if not names:
+        return (f"分支鐵則：這個 repo 分站，開 {new} 前要先寫明需求給哪站。",
+                f"請先在 ~/.claude/needs/{need} 寫一行「站別：M5／M6」「站別：M8」或「站別：兩站」（不確定就問 Mike），再重跑")
+    if source == line:
+        return None
+    return (f"分支鐵則：{need} 寫的站別要從 {line} 開，不是 {source}（開錯會被 GitLab 判夾帶別站內容）。",
+            f"請改用：{command} origin/{line}")
 
 
 def create_rule(value_options, create_flags, command):
@@ -254,7 +328,7 @@ def create_rule(value_options, create_flags, command):
         if new is None:
             return None
         start = found.positional[0] if found.positional else None
-        return from_forbidden(repo, new, start, f"{command} {new} origin/{repo.policy.prod}")
+        return bad_start(repo, new, start, f"{command} {new}")
 
     return rule
 
@@ -263,7 +337,7 @@ def branch_rule(repo, args):
     if not 1 <= len(args) <= 2 or any(arg.startswith("-") for arg in args):
         return None
     start = args[1] if len(args) == 2 else None
-    return from_forbidden(repo, args[0], start, f"git branch {args[0]} origin/{repo.policy.prod}")
+    return bad_start(repo, args[0], start, f"git branch {args[0]}")
 
 
 def worktree_rule(repo, args):
@@ -281,15 +355,34 @@ def worktree_rule(repo, args):
         new = os.path.basename(path.rstrip("/"))
         if repo.has_local_branch(new):
             return None
-    return from_forbidden(repo, new, start, f"git worktree add -b {new} {path} origin/{repo.policy.prod}")
+    return bad_start(repo, new, start, f"git worktree add -b {new} {path}")
+
+
+def crosses_sites(policy, current, merged):
+    owner = next((site for site in policy.sites if site.prod == merged), None)
+    if owner is None:
+        return False
+    if current == policy.shared:
+        return True
+    return any(current in (site.test, site.prod) for site in policy.sites) and current not in (owner.test, owner.prod)
 
 
 def merged_into_other(repo, current, refs):
+    policy = repo.policy
+    names = declared_sites(current)[1] if policy.sites else None
+    line = policy.start_line(names) if names else policy.prod
     hit = repo.forbidden_hit(refs, current)
-    if hit is None:
-        return None
-    return (f"分支鐵則：{hit} 不得合進其他分支（目前在 {current or 'detached HEAD'}）。",
-            f"請改用：git fetch origin && git merge origin/{repo.policy.prod}")
+    if hit is not None:
+        return (f"分支鐵則：{hit} 不得合進其他分支（目前在 {current or 'detached HEAD'}）。",
+                f"請改用：git fetch origin && git merge origin/{line}")
+    for merged in map(repo.branch_of, refs) if policy.sites else ():
+        if crosses_sites(policy, current, merged):
+            return (f"分支鐵則：{merged} 是單一站的正式線，不得合進 {current}。",
+                    f"兩站都要的改動從 {policy.shared or policy.prod} 開功能分支，分別合進各站")
+        if names and merged in policy.lines and merged != line:
+            return (f"分支鐵則：{current} 的站別對應 {line}，不得合進 {merged}（會被 GitLab 判夾帶別站內容）。",
+                    f"請改用：git fetch origin && git merge origin/{line}")
+    return None
 
 
 def merge_rule(repo, args):
@@ -299,13 +392,15 @@ def merge_rule(repo, args):
         return None
     current = repo.current
     violation = merged_into_other(repo, current, refs)
-    if violation or current != repo.policy.test:
+    if violation or current not in repo.policy.tests:
         return violation
-    exempt = {repo.policy.test, repo.policy.prod}
+    exempt = {current, repo.policy.shared} | {site.prod for site in repo.policy.sites if site.test == current}
+    if current == repo.policy.test:
+        exempt.add(repo.policy.prod)
     fast_forward = [name for name, _ in found.options if name in FAST_FORWARD_OPTIONS]
     if all(repo.branch_of(ref) in exempt for ref in refs) or fast_forward[-1:] == ["--no-ff"]:
         return None
-    return (f"分支鐵則：功能分支合進測試站 {repo.policy.test} 必須帶 --no-ff。",
+    return (f"分支鐵則：功能分支合進測試站 {current} 必須帶 --no-ff。",
             f"請改用：git merge --no-ff {' '.join(refs)}")
 
 

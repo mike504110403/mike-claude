@@ -16,7 +16,7 @@ description: ~/.claude 守衛（bash_guard／file_guard／remote_access_guard／
 | `hooks/file_guard.py` | managed | `Edit\|Write\|MultiEdit\|NotebookEdit` | 受保護路徑（`PROTECTED_NAMES`）與對話紀錄的寫入 |
 | `hooks/answer_guard.py` | managed | `mcp__.*__(t3_pending_request(_respond)?\|tool_call)` | 擋代答核准題 |
 | `hooks/codex_guard.py` | Codex managed | `Bash\|apply_patch\|mcp__.*` | 把 Codex 的呼叫轉給上列守衛；ask、判不出、守衛故障一律 deny，沒有問卷核准 |
-| `hooks/branch_policy_guard.py` | 使用者層 | `Bash\|Monitor` | 公司 repo 分支鐵則提醒；壞 payload、判不出一律放行，不是安全邊界 |
+| `hooks/branch_policy_guard.py` | 使用者層 | `Bash\|Monitor` | 公司 repo 分支鐵則提醒（含彩票需求的站別與起點，讀 `needs/<slug>.md` 的「站別：」）；壞 payload、判不出一律放行，不是安全邊界 |
 
 managed 守衛連同 `hooks/approval.py`、`hooks/push_command.py`、`hooks/prod_targets.json`、`hooks/branch_policy.json`、`bin/gate-evidence`、`bin/push-plan`、`bin/verify-run`（以 `bin/install-guards` 的 `GUARD_FILES` 為準）由 root 擁有的 `/Library/Application Support/ClaudeCode/guards` 執行；`onFailure: block`，bypass 與 `disableAllHooks` 關不掉。Codex 由 `/etc/codex/requirements.toml` 掛同一套（install-guards codex 產生）。
 
@@ -48,7 +48,7 @@ managed 守衛連同 `hooks/approval.py`、`hooks/push_command.py`、`hooks/prod
 
 ## 證據閘門
 
-- **合併前 verify-run**：任何 repo 合到受保護分支而 `verify-run` 紀錄缺 → deny、不可核准，先在 feature worktree 補 `verify-run --record`；verify.json 有 `e2e_paths` 且分支改到，缺 `e2e-run` 紀錄同樣 deny；只認 `[cd X &&] git [-C X] merge [--ff-only|--no-ff|--no-edit|-m <msg>]... <branch>`。會產生 merge commit 的：在公司 repo 測試站（`hooks/branch_policy.json` 的 `test`）放行，由下一條把關；其他受保護分支 ask。
+- **合併前 verify-run**：任何 repo 合到受保護分支而 `verify-run` 紀錄缺 → deny、不可核准，先在 feature worktree 補 `verify-run --record`；verify.json 有 `e2e_paths` 且分支改到，缺 `e2e-run` 紀錄同樣 deny；只認 `[cd X &&] git [-C X] merge [--ff-only|--no-ff|--no-edit|-m <msg>]... <branch>`。會產生 merge commit 的：在公司 repo 測試站（`hooks/branch_policy.json` 的 `test`，含 `sites` 各站的）放行，由下一條把關；其他受保護分支 ask。
 - **push 前 gate-evidence**：非正式路徑（恰為 `[cd <tok> && ]git -C <絕對路徑> push <remote> <src>:<dst>`、dst 不命中 `hooks/prod_targets.json`）跑 `gate-evidence check`，dst 是公司 repo 測試站時另要求 src 有 `verify-run` 通過紀錄（沒有 verify.json 的 repo 不檢查），`branch_policy.json` 該 repo 有 `regression` 的（彩票前後台）再要求該回歸組的 `e2e-run` 紀錄（這時沒有 verify.json 也算缺）；都齊放行、缺或判不出 deny 不可核准；其他形狀走正式路徑（目的端是測試站時同樣要紀錄，缺了不可核准），reason 附證據判定，照 /push 處理。只是字面提到 push 不擋。
 
 ## 問卷核准

@@ -4,7 +4,17 @@
 
 ## 公司 repo（雙站）
 
-公司專案（含彩票）只從該站正式分支 P 開 `feature/<slug>` 或 `hotfix/<slug>`，單功能 MR 一律 Draft 指向 P，測試另以 `--no-ff` 合進 T。依 `~/.claude/hooks/branch_policy.json` 核對 P、T 與禁用起點，再查遠端；分站不明先問 Mike。M8 專用改動以 `m8-prod` 為 P，MR 指向 `m8-prod`。若政策表、同步及驗收工具未明確支援該站 P／T（如 `m8-prod`／`m8-online`），只做第 1～3 步，停在 Draft 回報，禁用先合後推、低風險自動流程與預設 M5 的 T，不合、不推測試站。守衛只涵蓋部分命令。
+公司專案（含彩票）只從該站正式分支 P 開 `feature/<slug>` 或 `hotfix/<slug>`，單功能 MR 一律 Draft 指向 P，測試另以 `--no-ff` 合進 T。依 `~/.claude/hooks/branch_policy.json` 核對 P、T 與禁用起點，再查遠端。守衛只涵蓋部分命令。
+
+**分站的 repo**（對照表有 `sites`，主管 12-29 定案）：計畫卡與需求檔各寫一行「站別：M5／M6」「站別：M8」或「站別：兩站」，不確定先問 Mike；沒寫或起點不符，守衛擋。下文的 P、T 依站別代入：
+
+| 站別 | P（起點與 MR 目標） | T（測試） | 上正式 |
+| --- | --- | --- | --- |
+| M5／M6 | 對照表的 `prod` | `online` | `release/<P>-*` |
+| M8 | `m8-prod` | `m8-online` | `release/m8-prod-*` |
+| 兩站 | `main`（沒有共用主線的用 `prod`） | `online`、`m8-online` 各走一次第 4～8 步 | 先 `release/main-*`，再兩站各自的 `release/*` |
+
+沒有 `sites` 的 repo 照它唯一的 P、T。T 是 `m8-online` 時，第 4～8 步的主 checkout 改用固定的 worktree `<repo>-m8-online`（沒有就 `worktree add ../<repo>-m8-online m8-online`）；目前只有 m6_web 推了會部署，其他 repo 要回報「M8 測試站還看不到」。
 
 **首次套用**：主 checkout 不在 T（例：彩票原站 dev）→ 跑 /sync-dev，由它確認乾淨並切到 T；這是主 checkout 唯一一次切換。
 
@@ -25,7 +35,7 @@
 **低風險自動上測試站**（架構試跑，只限彩票後端、前台、後台）：四條全成立就跳過第 7 步的等待、直接做第 8 步，推完才回報；任一不成立或判不準就等「推上」。
 - 計畫卡（小改為第一句宣告）寫「風險：低」：不碰錢、下注、開獎、返點、報表口徑、權限、登入、會員個資，也不屬 CLAUDE.md 一律大改的類別。
 - 本批只有這一個需求（跨 repo 同名分支算同一個），起點是 `origin/<P>`、不是別條功能分支。
-- 每個 repo 都合好、驗完後，`~/.claude/bin/low-risk --repo <主checkout>` 都印 `LOW`、exit 0；全部查完才推第一個。印 HIGH 或 UNKNOWN 就等「推上」，不得改寫 commit 訊息或拆批去過。
+- 每個 repo 都合好、驗完後，`~/.claude/bin/low-risk --repo <主checkout>`（M8 加 `--line m8-online`）都印 `LOW`、exit 0；全部查完才推第一個。印 HIGH 或 UNKNOWN 就等「推上」，不得改寫 commit 訊息或拆批去過。
 - 第 6 步全過、沒有任何 waive 或驗證債；大改另需 review 通過。
 四條是對「正要推的那顆 T」判的：退掉重合、解過衝突或 T 有任何變動就全部重判。
 
@@ -42,7 +52,7 @@
 5. **合併結果核對**（本批全部合完後整批比一次）：`migrations.go` 沒有重複的註冊行（兩邊註冊位置不同時，合併會留下兩行）；`git -C <主checkout> diff --diff-filter=D --name-only origin/<T> HEAD` 列出的刪除逐一對本批功能自己的改動，T 專屬的設定檔被刪（P 已刪而 T 仍要用的，如 `config/config-prod.yml`）→ `git -C <主checkout> checkout origin/<T> -- <檔>` 還原後另開一顆 commit，不 amend；`.gitlab-ci.yml` 衝突取 T 版。
 6. **驗合併版**：對本機 T 重跑整套驗收。有 verify.json 的要留下紀錄，否則推 T 會被守衛擋；紀錄只在乾淨 checkout 寫得進去（有未追蹤檔也不行），所以能接 verify-queue 的跑 `verify-queue submit --repo <主checkout> --ref <T>`，其餘開 `git -C <主checkout> worktree add --detach ../<repo名>-verify <T>`、裝依賴、`verify-run --repo <該 worktree> --record`，看到 `RECORDED` 或 `REUSED` 才算。本批含彩票前台（frontend）或後台（backend）→ 接著（先拿 `local-stack` 的 lane）在該 worktree 起 dev server（API 指向 /local-stack 以 T 起的棧，前台帶 `VITE_API_URL=http://127.0.0.1:8080/api`、後台帶 `VITE_APP_BASE_API=http://localhost:8080/api`），前後台不同時跑（地端資料庫撐不住），跑 `E2E_WORKERS=2 ~/.claude/bin/e2e-run --repo <該 worktree> --spec <frontend|backend>-regression --base-url <地端位址>`，印 `RECORDED` 才算過（缺了守衛擋推 T）。都跑完才關 dev server、`/local-stack down` 並放掉 `local-stack` 的 lane、移除該 worktree。graft 圖重建同階段四第 5 步。失敗 → 照下方「退掉重合」→ 本批某功能造成的：該功能回分支修（新增一顆 commit）、從第 2 步重走，其餘功能照常重合；T 上別人的 commit 造成的：停下回報 Mike。
 7. **回報、放掉 lane、等 Mike 說「推上」**（低風險自動的跳過等待，直接第 8 步）：每張 MR 連結、合併版驗收結果、各分支 commit 清單（即 /push 盤點）、測試站要驗什麼（逐功能列操作路徑與預期結果）。
-8. **推 T 一次**：Mike 說「推上」→ 重新拿 lane、`git -C <主checkout> fetch origin`；`merge-base --is-ancestor origin/<T> <T>` 與本批每條功能分支的 `merge-base --is-ancestor <功能分支> <T>` 都 exit 0，且 `log --first-parent origin/<T>..<T>` 只有本批的 merge 與第 5 步的還原，且 `~/.claude/bin/impact-scan check --repo <主checkout>` exit 0（彩票群；清單在驗收後改過，紀錄看不出來。沒標的補標後重跑這條就好，標了改卻沒動到才回分支修）→ 照 /push「上測試站」推。任一不符（等待時別條線或別人推過）→ 退掉重合、重跑第 4～6 步，通過就推，不必再等「推上」（只限 Mike 已說過的；低風險自動的要重判四條）；Mike 只點名其中幾個功能 → 退掉重合，只合點名的，其餘等下一次。推完放掉 lane、回報測試站可驗。
+8. **推 T 一次**：Mike 說「推上」→ 重新拿 lane、`git -C <主checkout> fetch origin`；`merge-base --is-ancestor origin/<T> <T>` 與本批每條功能分支的 `merge-base --is-ancestor <功能分支> <T>` 都 exit 0，且 `log --first-parent origin/<T>..<T>` 只有本批的 merge 與第 5 步的還原，且 `~/.claude/bin/impact-scan check --repo <主checkout>` exit 0（彩票群；清單在驗收後改過，紀錄看不出來。沒標的補標後重跑這條就好，標了改卻沒動到才回分支修）→ 照 /push「上測試站」推。任一不符（等待時別條線或別人推過）→ 退掉重合、重跑第 4～6 步，通過就推，不必再等「推上」（只限 Mike 已說過的；低風險自動的要重判四條）；Mike 只點名其中幾個功能 → 退掉重合，只合點名的，其餘等下一次。推完放掉 lane，彩票群跑 `~/.claude/bin/site-lines need <slug> --want test`，exit 0 才回報測試站可驗，有缺就照它列的站補。
 9. 清本批 feature worktree（`worktree remove` → `worktree prune`），本地與遠端功能分支都保留；map delta 照階段四第 7 步。
 
 **退掉重合**（只在拿著合併的 lane 時做）：`git -C <主checkout> log --first-parent --oneline origin/<T>..<T>` 只有大腦自己合的 merge 與第 5 步的還原，記下其中的功能分支 → 單獨一次呼叫 `git -C <主checkout> reset --hard origin/<T>`，再從第 4 步合要上的功能。
@@ -62,7 +72,7 @@
 ### 上正式站（負責人統一發版）
 
 - 測試站驗收通過後，交發版負責人依站別挑單（彩票 M5、M8 分開核對，獨立服務依其 P），即使單功能或緊急修補也只由負責人組 `release/*` 總發版 MR，完整測試與必要流水線成功後合進 P。不得用 `[skip ci]`、`[ci skip]` 或 `ci.skip`。取消需求通知負責人，待定期重置 T，不自行退版。
-- 依公告，合併後由 GitLab CI 打 Tag、同步 P 回對應 T（若有）、刪已上線的遠端 feature/hotfix 分支並收掉 Draft MR。逐項查證，異常回報負責人，不手動補做、不用舊 `release-flow` 變更 MR、合併或打標。後續修改從最新 P 另開。
+- 依公告，合併後由 GitLab CI 打 Tag、同步 P 回對應 T（若有）、刪已上線的遠端 feature/hotfix 分支並收掉 Draft MR。彩票群用 `~/.claude/bin/site-lines need <slug>` 查需求缺哪站、`site-lines lines` 查 tag 與合回，其他逐項查證；異常回報負責人，不手動補做、不用 `release-flow` 變更 MR、合併或打標。後續修改從最新 P 另開。
 - Mike 通知已上線：`git -C <主checkout> fetch origin` → `git -C <主checkout> merge-base --is-ancestor <功能分支> origin/<P>` exit 0 才算落地 → 三清照階段四第 8 步（本地分支留著，負責人處理遠端）；不是 exit 0（例：負責人用 squash 合）→ 回報 Mike 確認，不卡流程。
 
 ### 禁止（公司 repo）

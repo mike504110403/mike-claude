@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """low-risk — 主 checkout 上合好的這一批，能不能不等 Mike 說「推上」就上測試站（架構試跑）。
 
-用法：low-risk --repo <主checkout>
+用法：low-risk --repo <主checkout> [--line <T>]
 
-比較範圍由程式決定：origin/<T>..<T>，T 取自 branch_policy.json。全部成立才 exit 0 印 LOW；
+比較範圍由程式決定：origin/<T>..<T>，T 取自 branch_policy.json；M8 的測試線用 --line m8-online 指定。全部成立才 exit 0 印 LOW；
 任一不成立 exit 1 印 HIGH 與原因；判不出（含 T 沒接在 origin/<T> 後面、沒有改動）exit 2，照 HIGH 處理。
   1. origin 只有一個推送位址，而且是彩票後端、前台、後台之一。
   2. 這批只有一條功能分支的 merge，而且沒有夾帶別條功能分支的 commit。
@@ -143,11 +143,14 @@ def content_reasons(repo, key, base, head):
     return found
 
 
-def reasons(repo):
+def reasons(repo, line):
     key = repo_key(repo)
     if key not in PRODUCT_PATHS or key not in load_policies():
         return [f"不在試跑範圍：{key or '推送位址不只一個'}"]
-    test = load_policies()[key].test
+    policy = load_policies()[key]
+    test = line or policy.test
+    if test not in policy.tests:
+        raise ValueError(f"{test} 不是這個 repo 的測試線")
     base = git(repo, "rev-parse", "--verify", f"refs/remotes/origin/{test}^{{commit}}").strip()
     head = git(repo, "rev-parse", "--verify", f"refs/heads/{test}^{{commit}}").strip()
     if git(repo, "merge-base", base, head).strip() != base:
@@ -158,7 +161,9 @@ def reasons(repo):
 def main():
     parser = argparse.ArgumentParser(prog="low-risk")
     parser.add_argument("--repo", required=True)
-    found = reasons(parser.parse_args().repo)
+    parser.add_argument("--line")
+    args = parser.parse_args()
+    found = reasons(args.repo, args.line)
     print("HIGH " + "；".join(found) if found else "LOW")
     return 1 if found else 0
 

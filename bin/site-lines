@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+"""site-lines — 彩票群每個需求在各 repo 走到哪、缺哪一站；以及各站正式線的收尾有沒有做完。只讀，唯一的寫入是 git fetch。
+
+用法：
+  site-lines need [<slug>…] [--want test|prod] [--days 30] [--no-fetch]
+  site-lines lines [--no-fetch]
+
+need   依需求檔的「站別」列出該進的線與現況；不給 slug 就列遠端功能分支裡還沒走完、--days 天內動過的需求。
+       有＝最新內容已在這條線；舊版＝進過，但分支之後又改（或以前有同名分支）；缺＝還沒進；夾帶＝進不了，GitLab 會判帶到別站或測試線的內容，
+       要從正確的線重開；空白＝這個需求不用進。站別沒寫時只列現況，不判缺漏。
+       --want test 要求每一站的測試線都有最新內容，--want prod 再加共用主線與每一站的正式線。
+lines  每個 repo 每一站：正式線目前的 commit 有沒有上線 tag、有沒有合回測試線、共用主線還有幾顆沒上這一站。
+       沒有自動收尾（.gitlab-ci/release_finish.sh）的 repo 只列出、不算缺漏。能看到的只有 git：tag 打了不代表伺服器已更新。
+
+repo 是 ROOT 底下、origin 列在 hooks/branch_policy.json 的主 checkout。分支已被 CI 刪掉的，從合併訊息找它的內容。
+認不出來的情況：用 squash 或 cherry-pick 上去的內容會顯示「缺」。
+exit code：0 沒有缺漏、1 有缺漏或找不到需求、2 判不出（抓不到遠端、git 失敗、用法錯）。
+環境變數 SITE_LINES_ROOT 供測試。
+"""
+import argparse
+import os
+import re
+import subprocess
+import sys
+import time
+import unicodedata
+from concurrent.futures import ThreadPoolExecutor
+
+HERE = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(HERE, "hooks"))
+import branch_policy_guard as guard
+
+ROOT = os.environ.get("SITE_LINES_ROOT") or os.path.expanduser("~/Documents/kabo/lottery")
+REMOTE = "refs/remotes/origin/"
+GIT_ENV = {"GIT_SSH_COMMAND": "ssh -o BatchMode=yes", **os.environ, "GIT_TERMINAL_PROMPT": "0"}
+FETCHES_AT_ONCE = 6
+BLANK = ""
+
+
+class LineError(Exception):
+    pass
+
+
+def git(repo, *args, ok=(0,)):
+    try:
+        done = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True, env=GIT_ENV, timeout=90,
+                              stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        raise LineError(f"{repo}：git {args[0]} 逾時")
+    if done.returncode not in ok:
+        raise LineError(f"{repo}：git {' '.join(args[:3])} 失敗：{done.stderr.strip()[:200]}")
+    return done.stdout.strip() if done.returncode == 0 else None
+
+
+def base_slug(slug):
+    return re.sub(r"-v\d+$", "", slug)
+
+
+class Repo:
+    def __init__(self, name, policy):
+        self.name, self.policy = name, policy
+        self.path = os.path.join(ROOT, name)
+        self.refs, self.merges, self.pools = {}, {}, {}
+        self.sites = policy.sites or (guard.Site("m5", policy.test, policy.prod),)
+
+    def load(self, fetch):
+        if fetch:
+            git(self.path, "fetch", "--quiet", "--prune", "origin")
+        listed = git(self.path, "for-each-ref", "--format=%(refname)%00%(objectname)%00%(committerdate:unix)", REMOTE)
+        for line in listed.splitlines():
+            ref, commit, date = line.split("\0")
+            self.refs[ref[len(REMOTE):]] = (commit, int(date))
+        missing = [name for name in self.lines() if name not in self.refs]
+        if missing:
+            raise LineError(f"{self.name}：origin 沒有 {'、'.join(missing)}")
+        for name in self.lines():
+            log = git(self.path, "log", "--merges", "--max-count=600", "--format=%H%x00%P%x00%ct%x00%s", self.tip(name))
+            self.merges[name] = [line.split("\0", 3) for line in log.splitlines()]
+        return self
+
+    def lines(self):
+        shared = [self.policy.shared] if self.policy.shared else []
+        return list(dict.fromkeys([site.test for site in self.sites if site.test] + shared + [site.prod for site in self.sites]))
+
+    def tip(self, name):
+        return self.refs[name][0]
+
+    def contains(self, name, commit):
+        return git(self.path, "merge-base", "--is-ancestor", commit, self.tip(name), ok=(0, 1)) is not None
+
+    def branches(self):
+        """遠端的功能分支與已合併後被刪掉的：分支名 → (commit, 時間)。"""
+        found = {name: value for name, value in self.refs.items() if guard.WORK_BRANCH.fullmatch(name)}
+        for merges in self.merges.values():
+            for _, parents, date, subject in merges:
+                named = re.match(r"Merge branch '((?:feature|hotfix)/[^']+)'", subject)
+                sources = parents.split()[1:]
+                if named and len(sources) == 1 and named.group(1) not in self.refs:
+                    if int(date) > found.get(named.group(1), ("", 0))[1]:
+                        found[named.group(1)] = (sources[0], int(date))
+        return found
+
+    def merged_before(self, name, branch):
+        return any(subject.startswith(f"Merge branch '{branch}'") for _, _, _, subject in self.merges[name])
+
+    def commits(self, spec):
+        if spec not in self.pools:
+            self.pools[spec] = set(git(self.path, "rev-list", *spec).split())
+        return self.pools[spec]
+
+    def carried(self, name, commit):
+        """照 GitLab 的 branch_rules.sh：這條分支進 name 會帶到哪些線的內容。"""
+        shared = self.policy.shared
+        known = ["^" + self.tip(line) for line in dict.fromkeys([name] + ([shared] if shared else []))]
+        mine = self.commits((commit, *known))
+        others = [(site.prod, ()) for site in self.sites if site.prod != name]
+        others += [(test, ("--first-parent",)) for test in sorted(self.policy.tests)]
+        return [other for other, flags in others if other in self.refs and mine & self.commits((*flags, self.tip(other), *known))]
+
+    def state(self, name, branch, commit):
+        if self.contains(name, commit):
+            return "有"
+        if name not in self.policy.tests:
+            carried = self.carried(name, commit)
+            if carried:
+                return "夾帶 " + "、".join(carried)
+        return "舊版" if self.merged_before(name, branch) else "缺"
+
+    def releases(self, commit):
+        """含有這顆 commit、自己還沒併進目標線的 release 分支。"""
+        found = []
+        for name, (tip, _) in sorted(self.refs.items()):
+            target = next((line for line in self.lines() if name.startswith(f"release/{line}-")), None)
+            if target and not self.contains(target, tip) and \
+                    git(self.path, "merge-base", "--is-ancestor", commit, tip, ok=(0, 1)) is not None:
+                found.append(name)
+        return found
+
+    def finished_by_ci(self, name):
+        return git(self.path, "cat-file", "-t", f"{self.tip(name)}:.gitlab-ci/release_finish.sh", ok=(0, 128)) is not None
+
+
+def load_repos(fetch):
+    policies, repos = guard.load_policies(), []
+    if not os.path.isdir(ROOT):
+        raise LineError(f"找不到 {ROOT}")
+    for name in sorted(os.listdir(ROOT)):
+        path = os.path.join(ROOT, name)
+        if not os.path.isdir(os.path.join(path, ".git")):
+            continue
+        url = git(path, "config", "--get", "remote.origin.url", ok=(0, 1))
+        try:
+            policy = policies.get("/".join(guard.parse_remote(url or "")))
+        except guard.Undetermined:
+            continue
+        if policy:
+            repos.append(Repo(name, policy))
+    if not repos:
+        raise LineError(f"{ROOT} 底下沒有 branch_policy.json 登記的 repo")
+    with ThreadPoolExecutor(FETCHES_AT_ONCE) as pool:
+        return list(pool.map(lambda repo: repo.load(fetch), repos))
+
+
+def needs_of(repos):
+    needs = {}
+    for repo in repos:
+        for branch, (commit, date) in repo.branches().items():
+            slug = guard.WORK_BRANCH.fullmatch(branch)
+            if slug:
+                needs.setdefault(base_slug(slug.group(1)), []).append((repo, branch, commit, date))
+    return needs
+
+
+def newest_only(branches):
+    """同一個 repo 重開成 -v2 的，只看版次最高的那條。"""
+    chosen = {}
+    for entry in branches:
+        version = re.search(r"-v(\d+)$", entry[1])
+        rank = (int(version.group(1)) if version else 1, entry[3])
+        if entry[0].name not in chosen or rank > chosen[entry[0].name][0]:
+            chosen[entry[0].name] = (rank, entry)
+    return [entry for _, entry in sorted(chosen.values(), key=lambda pair: pair[1][0].name)]
+
+
+def wanted_lines(repo, names):
+    """(測試線, 共用主線與正式線)；沒有分站的 repo 不管給哪站都走自己那一組。"""
+    sites = [site for site in repo.sites if site.name in names] if repo.policy.sites else list(repo.sites)
+    shared = [repo.policy.shared] if repo.policy.shared and len(sites) > 1 else []
+    return [site.test for site in sites if site.test], shared + [site.prod for site in sites]
+
+
+def inspect(slug, branches):
+    names = guard.declared_sites("feature/" + slug)[1]
+    rows, gaps = [], {"test": [], "prod": []}
+    for repo, branch, commit, _ in newest_only(branches):
+        tests, prods = wanted_lines(repo, names or {site.name for site in repo.sites})
+        cells = {line: repo.state(line, branch, commit) for line in tests + prods}
+        for kind, lines in (("test", tests), ("prod", prods)):
+            gaps[kind] += [f"{repo.name} {line}" + (f"（{cells[line]}）" if cells[line] != "缺" else "")
+                           for line in lines if cells[line] != "有"]
+        rows.append((repo.name, branch, cells, repo.releases(commit) if any(cells[line] != "有" for line in prods) else []))
+    return names, rows, gaps
+
+
+def width(text):
+    return sum(2 if unicodedata.east_asian_width(char) in "WF" else 1 for char in text)
+
+
+def table(rows):
+    sizes = [max(width(row[index]) for row in rows) for index in range(len(rows[0]))]
+    for row in rows:
+        print("  " + "  ".join(cell + " " * (size - width(cell)) for cell, size in zip(row, sizes)).rstrip())
+
+
+SITE_NAMES = {frozenset({"m5"}): "M5／M6", frozenset({"m8"}): "M8", frozenset({"m5", "m8"}): "兩站"}
+COLUMNS = ["online", "m8-online", "main", "m5-prod", "prod", "m8-prod"]
+
+
+def show(slug, names, rows, gaps):
+    print(f"== {slug}｜站別：{SITE_NAMES[names] if names else '沒寫，只列現況'} ==")
+    used = [line for line in COLUMNS if any(line in cells for _, _, cells, _ in rows)]
+    used += sorted({line for _, _, cells, _ in rows for line in cells} - set(used))
+    table([["repo", *used]] + [[name, *(cells.get(line, BLANK) for line in used)] for name, _, cells, _ in rows])
+    for name, branch, _, releases in rows:
+        if releases:
+            print(f"  {name} 已排進 {'、'.join(releases)}")
+        if branch != "feature/" + slug:
+            print(f"  {name} 看的是 {branch}")
+    if names:
+        for kind, label in (("test", "測試站"), ("prod", "正式站")):
+            print(f"  {label}：" + ("缺 " + "、".join(gaps[kind]) if gaps[kind] else "都有了"))
+
+
+def cmd_need(args):
+    needs = needs_of(load_repos(not args.no_fetch))
+    slugs = [base_slug(slug) for slug in args.slug]
+    absent = [slug for slug in slugs if slug not in needs]
+    if absent:
+        print(f"找不到分支：{'、'.join(absent)}（遠端沒有 feature/ 或 hotfix/，合併紀錄裡也沒有）")
+    recent = time.time() - args.days * 86400
+    picked = [slug for slug in slugs if slug in needs] or ([] if slugs else sorted(
+        slug for slug, branches in needs.items() if any(date >= recent and branch in repo.refs for repo, branch, _, date in branches)))
+    bad, finished = bool(absent), 0
+    for slug in dict.fromkeys(picked):
+        names, rows, gaps = inspect(slug, needs[slug])
+        open_gaps = gaps["test"] + gaps["prod"]
+        if not slugs and not open_gaps:
+            finished += 1
+            continue
+        show(slug, names, rows, gaps)
+        judged = gaps["test"] + (gaps["prod"] if args.want != "test" else [])
+        bad = bad or not names or bool(judged)
+    if finished:
+        print(f"另有 {finished} 個需求的分支還在，但該進的線都有了")
+    return 1 if bad else 0
+
+
+def cmd_lines(args):
+    rows, bad = [["repo", "正式線", "commit", "上線 tag", "合回測試線", "main 還沒上的"]], False
+    for repo in load_repos(not args.no_fetch):
+        for site in repo.sites:
+            tip = repo.tip(site.prod)
+            prefix = site.prod if site.prod.endswith("-prod") else "prod"
+            tags = [tag for tag in git(repo.path, "tag", "--points-at", tip).split()
+                    if re.fullmatch(re.escape(prefix) + r"-\d{4}-\d\d-\d\d\.\d+", tag)]
+            back = "沒有測試線" if not site.test else "有" if repo.contains(site.test, tip) else "缺"
+            waiting = BLANK
+            if repo.policy.shared:
+                waiting = git(repo.path, "rev-list", "--count", "--no-merges", f"{tip}..{repo.tip(repo.policy.shared)}")
+            automatic = repo.finished_by_ci(site.prod)
+            bad = bad or automatic and (not tags or back == "缺")
+            by_hand = "" if automatic else "（沒有自動收尾）"
+            rows.append([repo.name, site.prod, tip[:8], tags[-1] if tags else "缺" + by_hand, back, waiting])
+    table(rows)
+    return 1 if bad else 0
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="site-lines", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    need = commands.add_parser("need")
+    need.add_argument("slug", nargs="*")
+    need.add_argument("--want", choices=("test", "prod"), default="prod")
+    need.add_argument("--days", type=int, default=30)
+    for command in (need, commands.add_parser("lines")):
+        command.add_argument("--no-fetch", action="store_true")
+    args = parser.parse_args()
+    return cmd_need(args) if args.command == "need" else cmd_lines(args)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except LineError as error:
+        print(f"判不出：{error}", file=sys.stderr)
+        sys.exit(2)

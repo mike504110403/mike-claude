@@ -360,6 +360,7 @@ def main():
 
     check(SLOWEST < 3.0, f"every run finishes within 3s (slowest {SLOWEST:.2f}s)")
     timeout_cases(root, lot)
+    site_cases(root)
     policy_cases()
     shutil.rmtree(root, ignore_errors=True)
     print(f"{len(FAILURES)} failed")
@@ -382,6 +383,63 @@ def timeout_cases(root, repo):
         check(process.returncode == 0 and not out, f"git hangs: hook exits 0 silently (run {number}, rc {process.returncode})")
 
 
+def site_table(path):
+    if path == "kabo/lottory/backend/auto-bet":
+        return None, {"m5": {"test": "online", "prod": "m5-prod"}, "m8": {"prod": "m8-prod"}}
+    if path in ("apollo/m6_web", "kabo/lottory/frontend/backend",
+                *(f"kabo/lottory/backend/{name}" for name in ("forever", "game-core", "game-hub-v2", "lottery-platform"))):
+        prod = "prod" if path == "apollo/m6_web" else "m5-prod"
+        return "main", {"m5": {"test": "online", "prod": prod}, "m8": {"test": "m8-online", "prod": "m8-prod"}}
+    return None, None
+
+
+def site_cases(root):
+    home = os.path.join(root, "home")
+    needs = os.path.join(home, ".claude", "needs")
+    os.makedirs(os.path.join(needs, "done"))
+    for slug, text in {"m5": "# x\n站別：M5/M6\n", "m8": "站別：M8；備註\n", "both": "點頭：\n站別： 兩站（主管定案）\n",
+                       "none": "# 沒寫\n", "typo": "站別：全部\n", "done/old": "站別：兩站\n"}.items():
+        with open(os.path.join(needs, slug + ".md"), "w", encoding="utf-8") as f:
+            f.write(text)
+    env = dict(os.environ, HOME=home)
+    url = f"git@{HOST}:kabo/lottory/backend/game-core.git"
+    repo = make_repo(root, "sites", url, "online", "m5-prod", extra=("dev", "m8-online", "m8-prod", "main", "feature/both",
+                                                                     "feature/m8", "feature/m5", "feature/none"))
+    auto = make_repo(root, "auto", f"git@{HOST}:kabo/lottory/backend/auto-bet.git", "online", "m5-prod", extra=("m8-prod", "main"))
+
+    def run(want, command, head="keep", at_repo=repo, says=""):
+        at(at_repo, head)
+        done = run_hook(payload_of(command, at_repo), env=env)
+        check((is_deny(done) and says in done.stdout) if want == "deny" else is_allow(done), f"sites {want} {says}: {command} on {head}")
+
+    starts = {"m5": "m5-prod", "m8": "m8-prod", "both": "main", "both-v2": "main", "old": "main"}
+    for slug, line in starts.items():
+        for start in ("main", "m5-prod", "m8-prod"):
+            run("allow" if start == line else "deny", f"git worktree add ../wt-{slug} -b feature/new-{slug} origin/{start}"
+                .replace("feature/new-", "hotfix/"), says="" if start == line else f"origin/{line}")
+    run("deny", "git switch -c hotfix/both origin/m8-online", says="origin/main")
+    run("allow", "git switch -c hotfix/both origin/feature/x")
+    run("deny", "git switch -c hotfix/both", "m5-prod", says="origin/main")
+    for slug in ("none", "typo", "missing"):
+        run("deny", f"git checkout -b hotfix/{slug} origin/m5-prod", says=f"needs/{slug}.md")
+    for name in ("release/m8-prod-2027-01-01", "wt/none/a", "chore/none"):
+        run("allow", f"git branch {name} origin/m8-prod")
+    run("allow", "git branch hotfix/both origin/m5-prod", at_repo=auto)
+    run("allow", "git branch hotfix/m8 origin/m8-prod", at_repo=auto)
+    run("deny", "git branch hotfix/both origin/main", at_repo=auto)
+
+    for head, merged in (("m5-prod", "m8-prod"), ("m8-prod", "m5-prod"), ("online", "m8-prod"), ("m8-online", "m5-prod"),
+                         ("main", "m5-prod"), ("main", "m8-prod"), ("feature/both", "m5-prod"), ("feature/m8", "main"),
+                         ("feature/m5", "m8-prod")):
+        run("deny", f"git merge --no-ff origin/{merged}", head)
+    for head, merged in (("m5-prod", "main"), ("m8-prod", "main"), ("online", "m5-prod"), ("m8-online", "m8-prod"), ("online", "main"),
+                         ("m8-online", "main"), ("feature/both", "main"), ("feature/m8", "m8-prod"), ("feature/none", "m5-prod")):
+        run("allow", f"git merge origin/{merged}", head)
+    for head in ("online", "m8-online", "detached:m8-online"):
+        run("deny", "git merge feature/x", head, says="--no-ff")
+        run("allow", "git merge --no-ff feature/x", head)
+
+
 def policy_cases():
     spec = importlib.util.spec_from_file_location("branch_policy_guard", HOOK)
     module = importlib.util.module_from_spec(spec)
@@ -394,6 +452,7 @@ def policy_cases():
          "online", "m5-prod", {"online", "dev"}),
         (["kabo/lottory/drawing-center/api", "kabo/lottory/drawing-center/backend",
           "kabo/lottory/backend/m6-member-scraper"], "online", "main", {"online", "dev"}),
+        (["apollo/m6_web"], "online", "prod", {"online", "dev"}),
         (["kabo/lottory/backend/auto-bet"], "online", "m5-prod", {"online", "dev", "main"}),
         (["gold-price/gold-price", "gold-price/frontend/gold_frontend", "gold-price/frontend/gold_backend",
           "gold-price/academy/academy-api", "gold-price/academy/academy-frontend", "gold-price/activity/activity-api",
@@ -404,8 +463,8 @@ def policy_cases():
         (["kabo/lottory/line-entry", "secretcard/backend/secret-card-system"], "dev", "main", {"dev"}),
     ]
     expected = {f"{HOST}/{path}": (test, prod, forbidden | {"dev", "online", "m8-online"}) for paths, test, prod, forbidden in groups for path in paths}
-    check(len(expected) == 25, "policy table lists 25 repos")
-    check(set(repos) == set(expected), "policy keys equal the 25 repos")
+    check(len(expected) == 26, "policy table lists 26 repos")
+    check(set(repos) == set(expected), "policy keys equal the 26 repos")
     for key, entry in repos.items():
         path = key.partition("/")[2]
         check(key == f"{HOST}/{module.network_path(f'git@{HOST}:{path}.git')}", f"policy key normalized: {key}")
@@ -413,6 +472,7 @@ def policy_cases():
         want = expected.get(key)
         check(want is not None and (entry["test"], entry["prod"], set(entry["forbidden_bases"])) == want,
               f"policy entry matches table: {key}")
+        check((entry.get("shared"), entry.get("sites")) == site_table(path), f"policy sites match table: {key}")
 
 
 if __name__ == "__main__":

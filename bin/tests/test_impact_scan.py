@@ -70,6 +70,27 @@ class ImpactScan(unittest.TestCase):
         self.git(name, "checkout", "-q", "online")
         self.git(name, "merge", "-q", "--no-ff", "-m", f"Merge branch '{branch}' into online：改", branch)
 
+    def test_shared_line_and_other_test_line_do_not_count_as_own_changes(self):
+        self.repos["api"]["also"] = ["main", "m8-online", "nowhere"]
+        self.save_repos()
+        self.git("api", "checkout", "-q", "-b", "main")
+        self.write("api", "wallet.go", "ManualDeposit // 別人改的\n")
+        self.commit("api", "別的需求")
+        for line in ("main", "m8-online"):
+            self.publish("api", line)
+        self.git("api", "checkout", "-q", "-b", "feature/demo")
+        self.write("api", "other.go", "y\n")
+        self.commit("api", "feat: 改")
+        self.assertEqual(self.scan()[0], 0)
+        self.assertEqual(self.run_tool("mark", "demo", "改", "api:wallet.go")[0], 0)
+        self.run_tool("mark", "demo", "不改", "--why", "x", "api:README.md", "web:src/list.vue")
+        code, out = self.run_tool("check", "--repo", os.path.join(self.root, "api"))
+        self.assertEqual(code, 1, out)
+        self.assertIn("wallet.go", out)
+        self.git("api", "checkout", "-q", "main")
+        self.git("api", "checkout", "-q", "--detach")
+        self.assertEqual(self.run_tool("check", "--repo", os.path.join(self.root, "api"))[0], 0)
+
     def run_tool(self, *args):
         env = dict(os.environ, IMPACT_SCAN_NEEDS=self.needs, IMPACT_SCAN_REPOS=self.repos_file)
         done = subprocess.run([sys.executable, "-I", SCRIPT, *args], capture_output=True, text=True, env=env)

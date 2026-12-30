@@ -122,7 +122,7 @@ ClaudeCode）只在整條或內層切不開、或有段會換掉本 shell 目錄
    submodule.recurse 有設且值不是 no／false（不分大小寫）、push.pushOption 有設（任何值）→ 正式（與 remote.* 同一次
    `git config --get-regexp` 讀出）。
    prod_targets.json 只從本檔所在目錄讀，缺檔、讀不到或格式錯、任何 git 呼叫失敗、URL 不合文法 → 正式。非正式路徑跑測試站閘門與 gate-evidence：都過 → 不擋，任一缺或無法判定 → deny、不可核准（逾時或預算用完時下一步是稍後重跑）。
-   測試站閘門（test_site_phase，正式路徑也跑，缺或無法判定就不可核准）：branch_policy.json（只從本檔所在目錄讀）有 key 的 path 等於任一 push URL 的 path、且 `test` 等於
+   測試站閘門（test_site_phase，正式路徑也跑，缺或無法判定就不可核准）：branch_policy.json（只從本檔所在目錄讀）有 key 的 path 等於任一 push URL 的 path、且 `test` 或 `sites` 任一站的 `test` 等於
    目的分支（不分大小寫）才檢查，`verify-run --check-record --repo <repo> --ref <src>` exit 0 或 3（repo 沒有 verify.json）→ 過，
    1 → 缺，其他或對照表讀不到、格式錯 → 無法判定。該 key 有 `regression`（e2e 回歸組目錄名）→ 加帶 `--regression <名>`，
    3 與 4（這個 tree 沒有該組的 e2e-run 通過或 waive 紀錄）→ 缺。其餘一律走正式路徑：證據齊且快照一致附快照的 hash 指令
@@ -1246,11 +1246,17 @@ def push_paths(repo, remote, budget):
     return {path for url in push_urls(repo, remote, budget) for path in remote_paths(url)}
 
 
+def test_lines(policy):
+    """預設站與各站（sites）的測試線；沒有測試線的站不寫 test。"""
+    sites = policy["sites"].values() if "sites" in policy else ()
+    return {policy["test"].casefold()} | {site["test"].casefold() for site in sites if site.get("test", "") != ""}
+
+
 def test_site_policies(repo, remote, branch, budget):
     with open(BRANCH_POLICY, encoding="utf-8") as f:
-        listed = [(key_path(key), policy["test"].casefold(), policy) for key, policy in json.load(f)["repos"].items()]
+        listed = [(key_path(key), test_lines(policy), policy) for key, policy in json.load(f)["repos"].items()]
     paths = push_paths(repo, remote, budget)
-    return [policy for path, test, policy in listed if path in paths and test == branch.casefold()]
+    return [policy for path, tests, policy in listed if path in paths and branch.casefold() in tests]
 
 
 def is_test_site(repo, remote, branch, budget):

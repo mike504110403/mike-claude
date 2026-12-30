@@ -194,6 +194,7 @@ class Flow:
         self.interactive = sys.stdin.isatty()
         self.today = os.environ.get("RELEASE_FLOW_TODAY") or datetime.datetime.now(TAIPEI).strftime("%Y-%m-%d")
         self.failures: Dict[str, str] = {}
+        self.synced = False
 
     @property
     def prod(self) -> str:
@@ -203,6 +204,9 @@ class Flow:
         return [repo for repo in self.group.repos if repo.path not in self.failures]
 
     def sync(self) -> None:
+        if self.synced:
+            return
+        self.synced = True
         for repo in self.group.repos:
             print("同步 %s ..." % repo.name)
             try:
@@ -851,7 +855,7 @@ def commit_subjects(repo: Repo, tips: List[str], since: str) -> List[str]:
 
 
 def check_tag(flow: Flow, item: BatchItem, content: str) -> List[str]:
-    if ci_finishes(item.repo, item.station):
+    if ci_finishes(item.repo, "origin/" + item.station) or ci_finishes(item.repo, content):
         return ["%s 的 tag 由 CI 在合併後自動打，清單不要寫 tag" % item.station]
     prefix = tag_prefix(item.station)
     tags = remote_tags(item.repo, prefix + "*")
@@ -933,15 +937,15 @@ CI_FINISH = ".gitlab-ci/release_finish.sh"
 LEFT_TO_CI = frozenset({"ready", "release", "merge", "tag"})
 
 
-def ci_finishes(repo: Repo, station: str) -> bool:
-    return repo.git_ok("cat-file", "-e", "origin/%s:%s" % (station, CI_FINISH))
+def ci_finishes(repo: Repo, commit: str) -> bool:
+    return repo.git_ok("cat-file", "-e", "%s:%s" % (commit, CI_FINISH))
 
 
 def refuse_work_of_ci(flow: Flow, command: str) -> None:
     if command not in LEFT_TO_CI:
         return
     flow.sync()
-    handled = [repo.name for repo in flow.live() if ci_finishes(repo, flow.prod)]
+    handled = [repo.name for repo in flow.live() if ci_finishes(repo, "origin/" + flow.prod)]
     if handled:
         raise UsageError("%s 不能用：%s 上線後由 CI 打 tag、合回測試線、清分支，單功能 MR 要維持 Draft"
                          % (command, "、".join(handled)))

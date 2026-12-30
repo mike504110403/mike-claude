@@ -13,7 +13,7 @@
     ],
     "batch": {
       "/Users/mike/Documents/kabo/lottery/lottery-platform": ["m5-prod", "m8-prod"],
-      "/Users/mike/Documents/kabo/lottery/frontend": ["m5-prod", "m8-prod"],
+      "/Users/mike/Documents/kabo/lottery/frontend": ["m5-prod"],
       "/Users/mike/Documents/kabo/lottery/backend": ["m5-prod", "m8-prod"],
       "/Users/mike/Documents/kabo/lottery/game-hub-v2": ["m5-prod", "m8-prod"],
       "/Users/mike/Documents/kabo/lottery/game-core": ["m5-prod", "m8-prod"],

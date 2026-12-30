@@ -385,7 +385,9 @@ def timeout_cases(root, repo):
 
 def site_table(path):
     if path == "kabo/lottory/backend/auto-bet":
-        return None, {"m5": {"test": "online", "prod": "m5-prod"}, "m8": {"prod": "m8-prod"}}
+        return None, {"m5": {"test": "online", "prod": "m5-prod"}, "m8": {"test": None, "prod": "m8-prod"}}
+    if path == "kabo/lottory/frontend/frontend":
+        return None, {"m5": {"test": "online", "prod": "m5-prod"}}
     if path in ("apollo/m6_web", "kabo/lottory/frontend/backend",
                 *(f"kabo/lottory/backend/{name}" for name in ("forever", "game-core", "game-hub-v2", "lottery-platform"))):
         prod = "prod" if path == "apollo/m6_web" else "m5-prod"
@@ -398,7 +400,8 @@ def site_cases(root):
     needs = os.path.join(home, ".claude", "needs")
     os.makedirs(os.path.join(needs, "done"))
     for slug, text in {"m5": "# x\n站別：M5/M6\n", "m8": "站別：M8；備註\n", "both": "點頭：\n站別： 兩站（主管定案）\n",
-                       "none": "# 沒寫\n", "typo": "站別：全部\n", "done/old": "站別：兩站\n"}.items():
+                       "none": "# 沒寫\n", "typo": "站別：全部\n", "done/old": "站別：兩站\n", "half": "站別:M8，先不上 M5\n",
+                       "real-m8": "站別：M5／M6\n"}.items():
         with open(os.path.join(needs, slug + ".md"), "w", encoding="utf-8") as f:
             f.write(text)
     env = dict(os.environ, HOME=home)
@@ -407,10 +410,12 @@ def site_cases(root):
                                                                      "feature/m8", "feature/m5", "feature/none"))
     auto = make_repo(root, "auto", f"git@{HOST}:kabo/lottory/backend/auto-bet.git", "online", "m5-prod", extra=("m8-prod", "main"))
 
+    front = make_repo(root, "front", f"git@{HOST}:kabo/lottory/frontend/frontend.git", "online", "m5-prod", extra=("m8-prod", "main"))
+
     def run(want, command, head="keep", at_repo=repo, says=""):
         at(at_repo, head)
         done = run_hook(payload_of(command, at_repo), env=env)
-        check((is_deny(done) and says in done.stdout) if want == "deny" else is_allow(done), f"sites {want} {says}: {command} on {head}")
+        check((is_deny(done) and says in json.loads(done.stdout)["hookSpecificOutput"]["permissionDecisionReason"]) if want == "deny" else is_allow(done), f"sites {want} {says}: {command} on {head}")
 
     starts = {"m5": "m5-prod", "m8": "m8-prod", "both": "main", "both-v2": "main", "old": "main"}
     for slug, line in starts.items():
@@ -424,7 +429,22 @@ def site_cases(root):
         run("deny", f"git checkout -b hotfix/{slug} origin/m5-prod", says=f"needs/{slug}.md")
     for name in ("release/m8-prod-2027-01-01", "wt/none/a", "chore/none"):
         run("allow", f"git branch {name} origin/m8-prod")
-    run("allow", "git branch hotfix/both origin/m5-prod", at_repo=auto)
+    run("deny", "git branch hotfix/both origin/m5-prod", at_repo=auto, says="hotfix/both-m8 從 origin/m8-prod")
+    run("deny", "git branch hotfix/both origin/main", at_repo=auto, says="每站各開一條")
+    run("allow", "git branch hotfix/both-m5 origin/m5-prod", at_repo=auto)
+    run("allow", "git branch hotfix/both-m8-v2 origin/m8-prod", at_repo=auto)
+    run("deny", "git branch hotfix/both-m8 origin/m5-prod", at_repo=auto, says="origin/m8-prod")
+    run("allow", "git branch hotfix/real-m8 origin/m5-prod", at_repo=auto)
+    run("deny", "git branch hotfix/half origin/m5-prod", says="origin/m8-prod")
+    run("deny", "git branch hotfix/both-m8 origin/m8-prod", says="needs/both-m8.md")
+    for slug, start in (("both", "main"), ("both", "m8-prod"), ("m5", "m8-prod"), ("m5", "main")):
+        run("deny", f"git worktree add ../x -b hotfix/{slug} origin/{start}", at_repo=front, says="origin/m5-prod")
+    run("deny", "git branch hotfix/m8 origin/m5-prod", at_repo=front, says="不含這個 repo 的站")
+    for slug in ("both", "m5"):
+        run("allow", f"git branch hotfix/{slug} origin/m5-prod", at_repo=front)
+    run("deny", "git merge origin/m8-prod", "m5-prod", at_repo=front)
+    for ref in ("refs/remotes/stale/feature/x", "remotes/stale/x"):
+        run("deny", f"git merge {ref}", "online", at_repo=auto, says="--no-ff")
     run("allow", "git branch hotfix/m8 origin/m8-prod", at_repo=auto)
     run("deny", "git branch hotfix/both origin/main", at_repo=auto)
 
@@ -448,8 +468,9 @@ def policy_cases():
         repos = json.load(f)["repos"]
     groups = [
         (["kabo/lottory/backend/forever", "kabo/lottory/backend/game-core", "kabo/lottory/backend/game-hub-v2",
-          "kabo/lottory/backend/lottery-platform", "kabo/lottory/frontend/frontend", "kabo/lottory/frontend/backend"],
+          "kabo/lottory/backend/lottery-platform", "kabo/lottory/frontend/backend"],
          "online", "m5-prod", {"online", "dev"}),
+        (["kabo/lottory/frontend/frontend"], "online", "m5-prod", {"main", "m8-prod"}),
         (["kabo/lottory/drawing-center/api", "kabo/lottory/drawing-center/backend",
           "kabo/lottory/backend/m6-member-scraper"], "online", "main", {"online", "dev"}),
         (["apollo/m6_web"], "online", "prod", {"online", "dev"}),

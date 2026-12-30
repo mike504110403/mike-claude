@@ -1231,16 +1231,33 @@ class TestSiteGate(FeatureBranchCase):
 
     def test_every_site_test_line_needs_a_record(self):
         self.merged()
-        sites = {"m5": {"test": "online", "prod": "m5-prod"}, "m8": {"test": "m8-online", "prod": "m8-prod"}, "m9": {"prod": "m9-prod"}}
+        sites = {"m5": {"test": "online", "prod": "m5-prod"}, "m8": {"test": "m8-online", "prod": "m8-prod"}, "m9": {"test": None, "prod": "m9-prod"}}
         self.assertAllowed(self.push_cmd("m8-online"))
         self.use_policy(self.policy(self.bare, sites=sites))
         for dst in ("online", "m8-online", "M8-Online"):
             self.assertDenied(self.push_cmd(dst), "測試站閘門")
         self.record(self.repo)
         self.assertAllowed(self.push_cmd("m8-online"))
-        for broken in ([], {"m8": "x"}, {"m8": {"test": 1}}, None):
+        for broken in ([], {}, {"m8": "x"}, {"m8": {"test": 1}}, {"m8": {"prod": "m8-prod"}}, {"m8": {"test": ""}},
+                       {"m8": {"test": "m8-online "}}, None):
             self.use_policy(self.policy(self.bare, sites=broken))
             self.assertDenied(self.push_cmd("m8-online"), "測試站閘門無法判定")
+
+    def test_other_site_test_line_is_protected_like_the_default_one(self):
+        sites = {"m5": {"test": "online", "prod": "m5-prod"}, "m8": {"test": "m8-online", "prod": "m8-prod"}}
+        self.use_policy(self.policy(self.bare, sites=sites))
+        git(self.repo, "checkout", "-q", "-b", "m8-online")
+        self.assertDenied(self.merge_cmd(), "沒有 verify-run 通過紀錄")
+        self.record(self.wt)
+        self.assertAllowed(self.merge_cmd())
+        git(self.repo, "checkout", "-q", "-b", "scratch")
+        self.assertAllowed(self.merge_cmd())
+
+    def test_other_site_test_line_stays_open_when_the_default_one_is_open(self):
+        self.write_config('{"commands":[{"name":"ok","cmd":"true"}],"protected_branches":["dev"]}')
+        self.use_policy(self.policy(self.bare, sites={"m8": {"test": "m8-online", "prod": "m8-prod"}}))
+        git(self.repo, "checkout", "-q", "-b", "m8-online")
+        self.assertAllowed(self.merge_cmd())
 
     def test_a_commit_added_after_verification_is_denied(self):
         self.merged()
@@ -1320,7 +1337,10 @@ class ProductionPushGate(PushShapeCase):
     DRAW_API = "kabo/lottory/drawing-center/api"
     MAIN_ONLY = ("github.com/kay5124/RushPay", "159.138.24.198/apollo/tgbot_admin", "159.138.24.198/apollo/tgbot_front",
                  "git.dnspod8.com/secretcard/backend/secret-card-system",
-                 "git.dnspod8.com/kabo/lottory/backend/m6-member-scraper", "git.dnspod8.com/kabo/lottory/line-entry")
+                 "git.dnspod8.com/kabo/lottory/backend/m6-member-scraper", "git.dnspod8.com/kabo/lottory/line-entry",
+                 "git.dnspod8.com/apollo/m6_web", "git.dnspod8.com/kabo/lottory/frontend/backend",
+                 "git.dnspod8.com/kabo/lottory/frontend/frontend",
+                 *(f"git.dnspod8.com/kabo/lottory/backend/{name}" for name in ("lottery-platform", "game-core", "game-hub-v2", "forever")))
 
     def test_nonprod_push_with_complete_evidence_is_allowed(self):
         for dst in ("dev", "main", "feature-x", "release/1.2", "online"):

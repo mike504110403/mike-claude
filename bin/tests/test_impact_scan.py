@@ -1,3 +1,5 @@
+import importlib.machinery
+import importlib.util
 import json
 import os
 import subprocess
@@ -90,6 +92,42 @@ class ImpactScan(unittest.TestCase):
         self.git("api", "checkout", "-q", "main")
         self.git("api", "checkout", "-q", "--detach")
         self.assertEqual(self.run_tool("check", "--repo", os.path.join(self.root, "api"))[0], 0)
+
+    def test_second_site_is_still_checked_after_the_first_one_was_published(self):
+        self.repos["api"]["also"] = ["main", "m8-online"]
+        self.save_repos()
+        self.git("api", "checkout", "-q", "-b", "feature/demo")
+        self.write("api", "other.go", "y\n")
+        self.commit("api", "feat: 改")
+        self.assertEqual(self.scan()[0], 0)
+        self.git("api", "branch", "main", "online")
+        self.git("api", "branch", "m8-online", "online")
+        for line in ("main", "m8-online"):
+            self.git("api", "checkout", "-q", line)
+            self.git("api", "merge", "-q", "--no-ff", "-m", f"Merge branch 'feature/demo' into {line}：改", "feature/demo")
+            self.publish("api", line)
+            self.merge_ref("api", "feature/demo")
+            code, out = self.run_tool("check", "--repo", os.path.join(self.root, "api"))
+            self.assertEqual(code, 1, (line, out))
+            self.git("api", "reset", "-q", "--hard", "HEAD~1")
+        self.git("api", "merge", "-q", "--no-ff", "-m", "Merge branch 'main' into online", "main")
+        code, out = self.run_tool("check", "--repo", os.path.join(self.root, "api"))
+        self.assertEqual(code, 0, out)
+
+    def test_repo_lines_come_from_the_branch_policy(self):
+        loader = importlib.machinery.SourceFileLoader("impact_scan", SCRIPT)
+        module = importlib.util.module_from_spec(importlib.util.spec_from_loader("impact_scan", loader))
+        loader.exec_module(module)
+        lines = {name: (spec["test"], spec["prod"], spec["also"]) for name, spec in module.repos().items()}
+        self.assertEqual(lines["game-core"], ("online", ["m5-prod", "m8-prod"], ["main", "m8-online"]))
+        self.assertEqual(lines["m6_web"], ("online", ["prod", "m8-prod"], ["main", "m8-online"]))
+        self.assertEqual(lines["frontend"], ("online", ["m5-prod"], []))
+        self.assertEqual(lines["auto-bet"], ("online", ["m5-prod", "m8-prod"], []))
+        with open(os.path.join(os.path.dirname(SCRIPT), "release-flow.json"), encoding="utf-8") as handle:
+            batch = json.load(handle)["lottery"]["batch"]
+        self.assertLessEqual({os.path.basename(path) for path in batch}, set(lines))
+        for path, stations in batch.items():
+            self.assertEqual(stations, lines[os.path.basename(path)][1], path)
 
     def run_tool(self, *args):
         env = dict(os.environ, IMPACT_SCAN_NEEDS=self.needs, IMPACT_SCAN_REPOS=self.repos_file)

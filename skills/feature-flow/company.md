@@ -6,15 +6,15 @@
 
 公司專案（含彩票）只從該站正式分支 P 開 `feature/<slug>` 或 `hotfix/<slug>`，單功能 MR 一律 Draft 指向 P，測試另以 `--no-ff` 合進 T。依 `~/.claude/hooks/branch_policy.json` 核對 P、T 與禁用起點，再查遠端。守衛只涵蓋部分命令。
 
-**分站的 repo**（對照表有 `sites`，主管 12-29 定案）：計畫卡與需求檔各寫一行「站別：M5／M6」「站別：M8」或「站別：兩站」，不確定先問 Mike；沒寫或起點不符，守衛擋。下文的 P、T 依站別代入：
+**分站的 repo**（對照表有 `sites`，主管 12-29 定案；frontend 只給 M5）：計畫卡與需求檔各寫一行「站別：M5／M6」「站別：M8」或「站別：兩站」，不確定先問 Mike；沒寫或起點不符，守衛擋。下文的 P、T 依站別代入：
 
 | 站別 | P（起點與 MR 目標） | T（測試） | 上正式 |
 | --- | --- | --- | --- |
 | M5／M6 | 對照表的 `prod` | `online` | `release/<P>-*` |
 | M8 | `m8-prod` | `m8-online` | `release/m8-prod-*` |
-| 兩站 | `main`（沒有共用主線的用 `prod`） | `online`、`m8-online` 各走一次第 4～8 步 | 先 `release/main-*`，再兩站各自的 `release/*` |
+| 兩站 | `main` | `online`、`m8-online` 各走一次第 4～8 步 | 先 `release/main-*`，再兩站各自的 `release/*` |
 
-沒有 `sites` 的 repo 照它唯一的 P、T。T 是 `m8-online` 時，第 4～8 步的主 checkout 改用固定的 worktree `<repo>-m8-online`（沒有就 `worktree add ../<repo>-m8-online m8-online`）；目前只有 m6_web 推了會部署，其他 repo 要回報「M8 測試站還看不到」。
+沒有 `sites` 的 repo 照它唯一的 P、T。auto-bet 沒有共用主線，兩站都要就每站各開一條：`feature/<slug>-m5`、`feature/<slug>-m8`，各從該站 P 開、各上各的（M8 沒有測試線）。T 是 `m8-online` 時，第 4～8 步的主 checkout 改用固定的 worktree `<repo>-m8-online`（沒有就 `worktree add ../<repo>-m8-online m8-online`）；目前只有 m6_web 推了會部署，其他 repo 要回報「M8 測試站還看不到」。
 
 **首次套用**：主 checkout 不在 T（例：彩票原站 dev）→ 跑 /sync-dev，由它確認乾淨並切到 T；這是主 checkout 唯一一次切換。
 
@@ -73,7 +73,7 @@
 
 - 測試站驗收通過後，交發版負責人依站別挑單（彩票 M5、M8 分開核對，獨立服務依其 P），即使單功能或緊急修補也只由負責人組 `release/*` 總發版 MR，完整測試與必要流水線成功後合進 P。不得用 `[skip ci]`、`[ci skip]` 或 `ci.skip`。取消需求通知負責人，待定期重置 T，不自行退版。
 - 依公告，合併後由 GitLab CI 打 Tag、同步 P 回對應 T（若有）、刪已上線的遠端 feature/hotfix 分支並收掉 Draft MR。彩票群用 `~/.claude/bin/site-lines need <slug>` 查需求缺哪站、`site-lines lines` 查 tag 與合回，其他逐項查證；異常回報負責人，不手動補做、不用 `release-flow` 變更 MR、合併或打標。後續修改從最新 P 另開。
-- Mike 通知已上線：`git -C <主checkout> fetch origin` → `git -C <主checkout> merge-base --is-ancestor <功能分支> origin/<P>` exit 0 才算落地 → 三清照階段四第 8 步（本地分支留著，負責人處理遠端）；不是 exit 0（例：負責人用 squash 合）→ 回報 Mike 確認，不卡流程。
+- Mike 通知已上線：`git -C <主checkout> fetch origin` → `git -C <主checkout> merge-base --is-ancestor <功能分支> origin/<P>` exit 0 才算落地（彩票群改看 `~/.claude/bin/site-lines need <slug>` exit 0：進了 `main` 不等於上線） → 三清照階段四第 8 步（本地分支留著，負責人處理遠端）；不是 exit 0（例：負責人用 squash 合）→ 回報 Mike 確認，不卡流程。
 
 ### 禁止（公司 repo）
 

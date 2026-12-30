@@ -1056,7 +1056,8 @@ def probe_merge_record(request, budget):
     protected = protected_branches(p.stdout)
     if protected is None:
         return MergeVerdict(Evidence.UNDECIDED, cli_output(p))
-    if current_branch(repo, budget) not in protected:
+    current = current_branch(repo, budget)
+    if current not in protected and not protected_as_test_line(repo, current, protected, budget):
         return MergeVerdict(Evidence.SKIPPED, "目前分支不在受保護清單")
     shown = one_line(branch)
     if p.returncode == 1:
@@ -1072,6 +1073,14 @@ def probe_merge_record(request, budget):
         return MergeVerdict(Evidence.UNDECIDED,
                             f"refname 有歧義：{one_line(request.operand)} 解析到的 commit 不是 refs/heads/{shown}（同名 tag 等）")
     return MergeVerdict(Evidence.COMPLETE, f"{shown} 的 verify-run 紀錄與 tree 相符")
+
+
+def protected_as_test_line(repo, current, protected, budget):
+    """預設測試線受保護時，其他站的測試線同樣受保護；沒有 origin 或讀不出對照表就照 verify.json 的清單。"""
+    try:
+        return any(policy["test"] in protected for policy in test_site_policies(repo, "origin", current, budget))
+    except (Undetermined, OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
 
 
 def merge_verdict_of(build_request, non_simple, budget):
@@ -1247,9 +1256,15 @@ def push_paths(repo, remote, budget):
 
 
 def test_lines(policy):
-    """預設站與各站（sites）的測試線；沒有測試線的站不寫 test。"""
-    sites = policy["sites"].values() if "sites" in policy else ()
-    return {policy["test"].casefold()} | {site["test"].casefold() for site in sites if site.get("test", "") != ""}
+    """預設站與各站（sites）的測試線；沒有測試線的站要明寫 null，缺鍵、空字串、前後空白都算設定壞。"""
+    named = [policy["test"]]
+    if "sites" in policy:
+        named += [site["test"] for site in policy["sites"].values() if site["test"] is not None]
+        if not policy["sites"]:
+            raise ValueError("branch_policy.json 的 sites 是空的")
+    if any(not name or name != name.strip() for name in named):
+        raise ValueError("branch_policy.json 的 test 格式錯")
+    return {name.casefold() for name in named}
 
 
 def test_site_policies(repo, remote, branch, budget):

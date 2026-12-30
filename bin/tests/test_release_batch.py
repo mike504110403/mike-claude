@@ -99,6 +99,15 @@ class Batch(unittest.TestCase):
             self.assertIn("由 CI 打 tag", refused.stderr)
             self.assertEqual(before, self.fixture.snapshot())
 
+    def test_release_that_brings_in_the_ci_finish_takes_no_tag(self):
+        repo = self.fixture["alpha"]
+        branch = "release/%s-%s" % (STATION, TODAY)
+        repo.add_branch(branch, [("ci: 導入收尾", {".gitlab-ci/release_finish.sh": "x\n"})])
+        iid, head = self.fixture.add_mr(repo, branch, "release: ci", target=STATION), self.tip(repo, branch)
+        self.fixture.update_mr(repo, iid, sha=head, head_pipeline=self.pipeline(head))
+        before = self.fixture.snapshot()
+        self.assertUntouched(self.batch(self.item(repo, iid, head)), before, "由 CI 在合併後自動打")
+
     def test_dry_run_lists_without_changing_anything(self):
         alpha = self.release("alpha")
         before = self.fixture.snapshot()

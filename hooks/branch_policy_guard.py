@@ -2,19 +2,20 @@
 """PreToolUse hook（Bash、Monitor）：公司 repo 的分支鐵則提醒，違規的 git 指令 deny 並給兩行 reason（違反哪條、改用什麼指令）。
 只做政策提醒、不是安全邊界：壞 payload、解析失敗、git 失敗、判不出 repo、不在 branch_policy.json、逾時一律放行。
 對照表 branch_policy.json 只從本檔所在目錄讀；key 是 origin URL 的 host/path，forbidden_bases 是不准當起點、也不准合進別的分支的分支。
-分站的 repo 另有 sites（站名 → 該站的 test、prod；沒有測試線就不寫 test）與 shared（兩站共用、不部署的主線）；test、prod 是預設站。
+分站的 repo 另有 sites（站名 → 該站的 test、prod；沒有測試線的 test 寫 null）與 shared（兩站共用、不部署的主線）；test、prod 是預設站。
 需求給哪站寫在 ~/.claude/needs/<slug>.md（或 needs/done/）的一行「站別：M5／M6」「站別：M8」「站別：兩站」，slug 是分支名去掉 feature/、hotfix/ 與 -v2 這類尾碼。
+有兩站而沒有 shared 的 repo（split），兩站都要的需求每站各開一條，分支名加 -m5、-m8。
 
 判定（逐段，任一段違規即 deny）：
 - R1 從禁止起點開分支：switch -c/-C、checkout -b/-B、branch <new>、worktree add 的起點指到 forbidden_bases，或省略起點而當前分支在其中。
 - R2 把禁止分支合進別的分支：僅同名同步例外，merge／pull／rebase 的 ref 指到 forbidden_bases。
 - R3 合進測試站沒帶 --no-ff：當前分支是任一站的測試線，merge 的 ref 不是這條線自己、該站正式線或共用主線而缺 --no-ff。
-- R4 分站 repo 開 feature/、hotfix/ 的起點與站別不符，或起點是某條線而需求檔沒寫站別；起點不是任何一條線時不判。
+- R4 分站 repo 開 feature/、hotfix/ 的起點與站別不符、這個 repo 不給那一站，或需求檔沒寫站別；起點不是任何一條線時不判。
 - R5 站別正式線互相合併：別站的正式線合進這一站的線或共用主線；需求已寫站別的功能分支，合進不是自己起點的線。
 
 已知漏抓：upstream 為測試站的分支直接 `git pull`；在測試站上 `git pull origin feature/x`；ref 寫成 `T~0`、`T^`、`@{u}`、`-`、
 `FETCH_HEAD`；`reset --hard origin/T`、`cherry-pick` 一段測試站；同一條指令內 HEAD 變動後的段；`--git-dir=`、`--work-tree=`、
-`GIT_DIR=` 指定的 repo；`bash -c '…'` 內層字串；GitLab 網頁操作。
+`GIT_DIR=` 指定的 repo；`bash -c '…'` 內層字串；GitLab 網頁操作；功能分支合進別站的測試線或正式線（正式線由 CI 擋）。
 """
 import json
 import sys
@@ -78,7 +79,8 @@ PULL_VALUES = frozenset({"-s", "-X", "-j", "-o", "-m", "-F", "--strategy", "--st
                          "--upload-pack", "--message", "--file", "--into-name", "--cleanup"})
 REBASE_VALUES = frozenset({"--onto", "-s", "-X", "-x", "-C", "--exec", "--strategy", "--strategy-option", "--whitespace"})
 WORK_BRANCH = re.compile(r"(?:feature|hotfix)/([A-Za-z0-9][A-Za-z0-9._-]*)")
-SITE_FIELD = re.compile(r"^站別：[ \t]*([^\s；;（(]+)", re.MULTILINE)
+SITE_FIELD = re.compile(r"^站別[：:][ \t]*([^\s；;，,。（(]+)", re.MULTILINE)
+SITE_SUFFIX = re.compile(r"-(m5|m8)(?:-v\d+)?$")
 SITE_CHOICES = {"M5／M6": frozenset({"m5"}), "M8": frozenset({"m8"}), "兩站": frozenset({"m5", "m8"})}
 FAST_FORWARD_OPTIONS = frozenset({"--ff", "--no-ff", "--ff-only"})
 
@@ -108,11 +110,20 @@ class Policy(NamedTuple):
     def lines(self):
         return ({self.shared} if self.shared else set()) | {self.prod} | {site.prod for site in self.sites}
 
-    def start_line(self, names):
-        """需求給 names 這些站時，功能分支該從哪條線開。"""
-        if len(names) > 1:
-            return self.shared or self.prod
-        return next((site.prod for site in self.sites if site.name in names), self.prod)
+    @property
+    def split(self):
+        return self.shared is None and len(self.sites) > 1
+
+    def sites_of(self, branch, names):
+        """需求給 names 這些站時，這條功能分支負責這個 repo 的哪幾站。"""
+        mine = tuple(site for site in self.sites if site.name in names)
+        suffix = SITE_SUFFIX.search(branch) if self.split else None
+        return tuple(site for site in mine if suffix and site.name == suffix.group(1)) or mine
+
+    def start_line(self, branch, names):
+        """該從哪條線開；這個 repo 不給那一站、或沒有一條線能同時給兩站時回 None。"""
+        mine = self.sites_of(branch, names)
+        return mine[0].prod if len(mine) == 1 else self.shared if mine else None
 
 
 class GitCall(NamedTuple):
@@ -144,12 +155,20 @@ def parse_remote(url):
     return found.group("host").casefold(), repo_identity(found.group("path"))
 
 
-def declared_sites(branch):
-    """回 (需求檔名, 站名集合)；不是功能分支兩項都是 None，沒寫或寫錯站別時第二項是 None。"""
+def need_slugs(branch, split):
+    """功能分支可能對應的需求名，由最貼近分支名的排起；split 的 repo 分支名可帶站名尾碼。"""
     found = WORK_BRANCH.fullmatch(branch or "")
     if not found:
+        return []
+    slugs = [found.group(1), re.sub(r"-v\d+$", "", found.group(1))]
+    return list(dict.fromkeys(slugs + ([SITE_SUFFIX.sub("", found.group(1))] if split else [])))
+
+
+def declared_sites(branch, split=False):
+    """回 (需求檔名, 站名集合)；不是功能分支兩項都是 None，沒寫或寫錯站別時第二項是 None。"""
+    slugs = need_slugs(branch, split)
+    if not slugs:
         return None, None
-    slugs = list(dict.fromkeys((found.group(1), re.sub(r"-v\d+$", "", found.group(1)))))
     for slug in slugs:
         for folder in ("needs", "needs/done"):
             try:
@@ -166,7 +185,7 @@ def parse_sites(entry):
     sites, shared = entry.get("sites", {}), entry.get("shared")
     if not isinstance(sites, dict) or not isinstance(shared, (str, type(None))):
         raise ValueError("sites 或 shared 格式錯")
-    parsed = tuple(Site(name, site.get("test"), site["prod"]) for name, site in sites.items())
+    parsed = tuple(Site(name, site["test"], site["prod"]) for name, site in sites.items())
     if not all(isinstance(site.prod, str) and isinstance(site.test, (str, type(None))) for site in parsed):
         raise ValueError("sites 格式錯")
     return shared, parsed
@@ -306,19 +325,29 @@ def scan(args, value_options, refs_after_separator=False):
 def bad_start(repo, new, start, command):
     policy = repo.policy
     source = repo.current if start is None else repo.branch_of(start)
-    need, names = declared_sites(new) if policy.sites else (None, None)
-    line = policy.start_line(names) if names else policy.prod
+    need, names = declared_sites(new, policy.split) if policy.sites else (None, None)
+    line = policy.start_line(new, names) if names else policy.prod
+    if names and line is None and source in policy.lines | policy.forbidden:
+        return no_single_start(policy, new, need, names)
     if source != new and source in policy.forbidden:
         return f"分支鐵則：不得從測試站／禁用分支 {source} 開新分支。", f"請改用：{command} origin/{line}"
     if not need or source not in policy.lines:
         return None
     if not names:
         return (f"分支鐵則：這個 repo 分站，開 {new} 前要先寫明需求給哪站。",
-                f"請先在 ~/.claude/needs/{need} 寫一行「站別：M5／M6」「站別：M8」或「站別：兩站」（不確定就問 Mike），再重跑")
+                f"請先在 ~/.claude/needs/{need} 寫一行「站別：M5／M6」「站別：M8」或「站別：兩站」（行首開始、取值照抄，不確定就問 Mike），再重跑")
     if source == line:
         return None
-    return (f"分支鐵則：{need} 寫的站別要從 {line} 開，不是 {source}（開錯會被 GitLab 判夾帶別站內容）。",
+    return (f"分支鐵則：{need} 寫的站別要從 {line} 開，不是 {source}（開錯會夾帶別站內容或漏上一站）。",
             f"請改用：{command} origin/{line}")
+
+
+def no_single_start(policy, new, need, names):
+    if not policy.sites_of(new, names):
+        return (f"分支鐵則：{need} 寫的站別不含這個 repo 的站（它只給 {'、'.join(site.name for site in policy.sites)}）。",
+                "這個 repo 不用開分支；站別寫錯就先改需求檔（不確定就問 Mike）")
+    return (f"分支鐵則：這個 repo 沒有兩站共用的主線，{need} 要每站各開一條。",
+            "請改開：" + "、".join(f"{new}-{site.name} 從 origin/{site.prod}" for site in policy.sites))
 
 
 def create_rule(value_options, create_flags, command):
@@ -369,8 +398,8 @@ def crosses_sites(policy, current, merged):
 
 def merged_into_other(repo, current, refs):
     policy = repo.policy
-    names = declared_sites(current)[1] if policy.sites else None
-    line = policy.start_line(names) if names else policy.prod
+    names = declared_sites(current, policy.split)[1] if policy.sites else None
+    line = (policy.start_line(current, names) if names else None) or policy.prod
     hit = repo.forbidden_hit(refs, current)
     if hit is not None:
         return (f"分支鐵則：{hit} 不得合進其他分支（目前在 {current or 'detached HEAD'}）。",
@@ -397,6 +426,7 @@ def merge_rule(repo, args):
     exempt = {current, repo.policy.shared} | {site.prod for site in repo.policy.sites if site.test == current}
     if current == repo.policy.test:
         exempt.add(repo.policy.prod)
+    exempt.discard(None)
     fast_forward = [name for name, _ in found.options if name in FAST_FORWARD_OPTIONS]
     if all(repo.branch_of(ref) in exempt for ref in refs) or fast_forward[-1:] == ["--no-ff"]:
         return None

@@ -7,13 +7,14 @@
 
 need   依需求檔的「站別」列出該進的線與現況；不給 slug 就列遠端功能分支裡還沒走完、--days 天內動過的需求。
        有＝最新內容已在這條線；舊版＝進過，但分支之後又改（或以前有同名分支）；缺＝還沒進；夾帶＝進不了，GitLab 會判帶到別站或測試線的內容，
-       要從正確的線重開；空白＝這個需求不用進。站別沒寫時只列現況，不判缺漏。
+       要從正確的線重開；已退版＝進過，但線上有 revert 把它（或它的一部分）拿掉；沒有改動＝分支還沒有自己的 commit；
+       空白＝這個需求不用進。「有（內容相同）」＝commit 不同，但每一顆的改動都已在線上（重開成 -v2、cherry-pick、分支之後只合過別條線）。站別沒寫時只列現況，不判缺漏。
        --want test 要求每一站的測試線都有最新內容，--want prod 再加共用主線與每一站的正式線。
-lines  每個 repo 每一站：正式線目前的 commit 有沒有上線 tag、有沒有合回測試線、共用主線還有幾顆沒上這一站。
+lines  每個 repo 每一站：正式線目前的 commit 有沒有上線 tag、有沒有合回測試線、共用主線還有幾顆沒上這一站；共用主線自己要合回每一條測試線。
        沒有自動收尾（.gitlab-ci/release_finish.sh）的 repo 只列出、不算缺漏。能看到的只有 git：tag 打了不代表伺服器已更新。
 
 repo 是 ROOT 底下、origin 列在 hooks/branch_policy.json 的主 checkout。分支已被 CI 刪掉的，從合併訊息找它的內容。
-認不出來的情況：用 squash 或 cherry-pick 上去的內容會顯示「缺」。
+認不出來的情況：好幾顆 squash 成一顆、或 cherry-pick 時解過衝突的會顯示「缺」；沒有用 git revert（訊息沒有 This reverts commit）的退版看不出來。
 exit code：0 沒有缺漏、1 有缺漏或找不到需求、2 判不出（抓不到遠端、git 失敗、用法錯）。
 環境變數 SITE_LINES_ROOT 供測試。
 """
@@ -25,6 +26,7 @@ import sys
 import time
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
+from typing import NamedTuple, Optional
 
 HERE = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 sys.dont_write_bytecode = True
@@ -36,6 +38,8 @@ REMOTE = "refs/remotes/origin/"
 GIT_ENV = {"GIT_SSH_COMMAND": "ssh -o BatchMode=yes", **os.environ, "GIT_TERMINAL_PROMPT": "0"}
 FETCHES_AT_ONCE = 6
 BLANK = ""
+MERGED_BRANCH = re.compile(r"Merge (?:remote-tracking )?branch '(?:origin/)?((?:feature|hotfix)/[^']+)'")
+REVERTED = re.compile(r"This reverts commit ([0-9a-f]{40})(?:, reversing\s+changes made to ([0-9a-f]{40}))?")
 
 
 class LineError(Exception):
@@ -44,8 +48,8 @@ class LineError(Exception):
 
 def git(repo, *args, ok=(0,)):
     try:
-        done = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True, env=GIT_ENV, timeout=90,
-                              stdin=subprocess.DEVNULL)
+        done = subprocess.run(["git", "-C", repo, *args], capture_output=True, encoding="utf-8", errors="replace", env=GIT_ENV,
+                              timeout=90, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         raise LineError(f"{repo}：git {args[0]} 逾時")
     if done.returncode not in ok:
@@ -53,30 +57,44 @@ def git(repo, *args, ok=(0,)):
     return done.stdout.strip() if done.returncode == 0 else None
 
 
-def base_slug(slug):
-    return re.sub(r"-v\d+$", "", slug)
+def base_slug(branch, split=False):
+    return guard.need_slugs(branch, split)[-1]
+
+
+class Merge(NamedTuple):
+    source: str
+    before: str
+    date: int
+    branch: Optional[str]
+
+
+def merge_of(line):
+    parents, date, subject = line.split("\0", 2)
+    before, *sources = parents.split()
+    named = MERGED_BRANCH.match(subject)
+    return Merge(sources[0], before, int(date), named.group(1) if named and len(sources) == 1 else None)
 
 
 class Repo:
     def __init__(self, name, policy):
         self.name, self.policy = name, policy
         self.path = os.path.join(ROOT, name)
-        self.refs, self.merges, self.pools = {}, {}, {}
+        self.refs, self.merges, self.pools, self.taken_back = {}, {}, {}, {}
         self.sites = policy.sites or (guard.Site("m5", policy.test, policy.prod),)
 
     def load(self, fetch):
         if fetch:
             git(self.path, "fetch", "--quiet", "--prune", "origin")
         listed = git(self.path, "for-each-ref", "--format=%(refname)%00%(objectname)%00%(committerdate:unix)", REMOTE)
-        for line in listed.splitlines():
+        for line in filter(None, listed.split("\n")):
             ref, commit, date = line.split("\0")
             self.refs[ref[len(REMOTE):]] = (commit, int(date))
         missing = [name for name in self.lines() if name not in self.refs]
         if missing:
             raise LineError(f"{self.name}：origin 沒有 {'、'.join(missing)}")
         for name in self.lines():
-            log = git(self.path, "log", "--merges", "--max-count=600", "--format=%H%x00%P%x00%ct%x00%s", self.tip(name))
-            self.merges[name] = [line.split("\0", 3) for line in log.splitlines()]
+            log = git(self.path, "log", "--merges", "--max-count=600", "--format=%P%x00%ct%x00%s", self.tip(name))
+            self.merges[name] = [merge_of(line) for line in log.split("\n") if line]
         return self
 
     def lines(self):
@@ -93,16 +111,14 @@ class Repo:
         """遠端的功能分支與已合併後被刪掉的：分支名 → (commit, 時間)。"""
         found = {name: value for name, value in self.refs.items() if guard.WORK_BRANCH.fullmatch(name)}
         for merges in self.merges.values():
-            for _, parents, date, subject in merges:
-                named = re.match(r"Merge branch '((?:feature|hotfix)/[^']+)'", subject)
-                sources = parents.split()[1:]
-                if named and len(sources) == 1 and named.group(1) not in self.refs:
-                    if int(date) > found.get(named.group(1), ("", 0))[1]:
-                        found[named.group(1)] = (sources[0], int(date))
+            for merge in merges:
+                if merge.branch and guard.WORK_BRANCH.fullmatch(merge.branch) and merge.branch not in self.refs:
+                    if merge.date > found.get(merge.branch, ("", 0))[1]:
+                        found[merge.branch] = (merge.source, merge.date)
         return found
 
     def merged_before(self, name, branch):
-        return any(subject.startswith(f"Merge branch '{branch}'") for _, _, _, subject in self.merges[name])
+        return any(merge.branch == branch for merge in self.merges[name])
 
     def commits(self, spec):
         if spec not in self.pools:
@@ -115,12 +131,66 @@ class Repo:
         known = ["^" + self.tip(line) for line in dict.fromkeys([name] + ([shared] if shared else []))]
         mine = self.commits((commit, *known))
         others = [(site.prod, ()) for site in self.sites if site.prod != name]
-        others += [(test, ("--first-parent",)) for test in sorted(self.policy.tests)]
+        others += [(test, ("--first-parent",)) for test in sorted(self.policy.tests | {"dev"} & self.policy.forbidden)]
         return [other for other, flags in others if other in self.refs and mine & self.commits((*flags, self.tip(other), *known))]
 
+    def own_between(self, source, before):
+        return self.commits(("--first-parent", "--no-merges", source, "^" + before))
+
+    def own_commits(self, commit):
+        """這條分支自己的 commit：從它被合併的地方、或還沒收到它的正式線與共用主線往回算，取最小的一份。"""
+        befores = [merge.before for merges in self.merges.values() for merge in merges if merge.source == commit]
+        befores += [self.tip(name) for name in self.lines() if name not in self.policy.tests]
+        return min(filter(None, (self.own_between(commit, before) for before in befores)), key=len, default=set())
+
+    def reverted(self, name):
+        """被這條線上的 revert 拿掉、之後沒有再加回來的 commit → 拿掉它的那顆 revert。"""
+        if name not in self.taken_back:
+            log = git(self.path, "log", "--grep=This reverts commit", "--format=%H%x00%b%x01", self.tip(name))
+            undone = {}
+            for entry in filter(None, (part.strip("\n") for part in log.split("\x01"))):
+                revert, _, body = entry.partition("\0")
+                for target, before in REVERTED.findall(body):
+                    undone.setdefault(target, []).append((revert, before))
+
+            def standing(target):
+                return [(revert, before) for revert, before in undone.get(target, []) if not standing(revert)]
+
+            self.taken_back[name] = found = {}
+            for target in undone:
+                for revert, before in standing(target):
+                    if before and git(self.path, "cat-file", "-e", before + "^{commit}", ok=(0, 1, 128)) is not None:
+                        found.update(dict.fromkeys(self.commits((target, "^" + before)), revert))
+                    found[target] = revert
+        return self.taken_back[name]
+
+    def withdrawn(self, name, branch, commit):
+        own = {commit}
+        for merge in self.merges[name]:
+            if merge.source == commit or merge.branch == branch:
+                own |= self.own_between(merge.source, merge.before)
+        reverted = self.reverted(name)
+        return any(one in reverted and reverted[one] not in own for one in own)
+
+    def same_content(self, name, branch, commit):
+        every = self.own_commits(commit)
+        own = every & self.commits((commit, "^" + self.tip(name)))
+        if not every or (own != every and self.withdrawn(name, branch, commit)):
+            return False
+        marked = git(self.path, "rev-list", "--cherry-mark", "--no-merges", f"{self.tip(name)}...{commit}").split()
+        same = {one[1:] for one in marked if one.startswith("=")}
+        return own <= same and not (same - own) & self.reverted(name).keys()
+
+    def untouched(self, branch, commit):
+        return not any(self.merged_before(name, branch) for name in self.lines()) and any(commit in self.commits(("--first-parent", self.tip(name))) for name in self.lines())
+
     def state(self, name, branch, commit):
+        if self.untouched(branch, commit):
+            return "沒有改動"
         if self.contains(name, commit):
-            return "有"
+            return "已退版" if self.withdrawn(name, branch, commit) else "有"
+        if self.same_content(name, branch, commit):
+            return "有（內容相同）"
         if name not in self.policy.tests:
             carried = self.carried(name, commit)
             if carried:
@@ -166,41 +236,56 @@ def needs_of(repos):
     needs = {}
     for repo in repos:
         for branch, (commit, date) in repo.branches().items():
-            slug = guard.WORK_BRANCH.fullmatch(branch)
-            if slug:
-                needs.setdefault(base_slug(slug.group(1)), []).append((repo, branch, commit, date))
+            needs.setdefault(base_slug(branch, repo.policy.split), []).append((repo, branch, commit, date))
     return needs
 
 
+def site_suffix(repo, branch):
+    found = guard.SITE_SUFFIX.search(branch) if repo.policy.split else None
+    return found.group(1) if found else ""
+
+
 def newest_only(branches):
-    """同一個 repo 重開成 -v2 的，只看版次最高的那條。"""
+    """同一個 repo 重開成 -v2 的，只看版次最高的那條；每站各開一條的 repo 每站各看一條，不看還沒分站的舊分支。"""
     chosen = {}
     for entry in branches:
         version = re.search(r"-v(\d+)$", entry[1])
-        rank = (int(version.group(1)) if version else 1, entry[3])
-        if entry[0].name not in chosen or rank > chosen[entry[0].name][0]:
-            chosen[entry[0].name] = (rank, entry)
-    return [entry for _, entry in sorted(chosen.values(), key=lambda pair: pair[1][0].name)]
+        rank, key = (int(version.group(1)) if version else 1, entry[3]), (entry[0].name, site_suffix(entry[0], entry[1]))
+        if key not in chosen or rank > chosen[key][0]:
+            chosen[key] = (rank, entry)
+    divided = {name for name, suffix in chosen if suffix}
+    return [chosen[key][1] for key in sorted(chosen) if key[1] or key[0] not in divided]
 
 
-def wanted_lines(repo, names):
-    """(測試線, 共用主線與正式線)；沒有分站的 repo 不管給哪站都走自己那一組。"""
-    sites = [site for site in repo.sites if site.name in names] if repo.policy.sites else list(repo.sites)
+def wanted_lines(repo, sites):
+    """(測試線, 共用主線與正式線)。"""
     shared = [repo.policy.shared] if repo.policy.shared and len(sites) > 1 else []
     return [site.test for site in sites if site.test], shared + [site.prod for site in sites]
 
 
-def inspect(slug, branches):
-    names = guard.declared_sites("feature/" + slug)[1]
-    rows, gaps = [], {"test": [], "prod": []}
+def inspect(branches):
+    """回 (每條分支對應到的站別, 列, 缺漏)；沒有分站的 repo 不管給哪站都走自己那一組。"""
+    declared, rows, gaps = [], [], {"test": [], "prod": []}
+    covered = {}
     for repo, branch, commit, _ in newest_only(branches):
-        tests, prods = wanted_lines(repo, names or {site.name for site in repo.sites})
+        names = guard.declared_sites(branch, repo.policy.split)[1]
+        declared.append(names)
+        assumed = names or {site.name for site in repo.sites}
+        sites = repo.policy.sites_of(branch, assumed) if repo.policy.sites else repo.sites
+        covered.setdefault(repo.name, (repo, assumed, set()))[2].update(site.name for site in sites)
+        tests, prods = wanted_lines(repo, sites)
         cells = {line: repo.state(line, branch, commit) for line in tests + prods}
         for kind, lines in (("test", tests), ("prod", prods)):
             gaps[kind] += [f"{repo.name} {line}" + (f"（{cells[line]}）" if cells[line] != "缺" else "")
-                           for line in lines if cells[line] != "有"]
-        rows.append((repo.name, branch, cells, repo.releases(commit) if any(cells[line] != "有" for line in prods) else []))
-    return names, rows, gaps
+                           for line in lines if not cells[line].startswith("有")]
+        waiting = any(not cells[line].startswith("有") for line in prods)
+        rows.append((repo.name, branch, cells, repo.releases(commit) if waiting else []))
+    for repo, assumed, seen in covered.values():
+        for site in repo.policy.sites if repo.policy.split else ():
+            if site.name in assumed - seen:
+                for kind, line in (("test", site.test), ("prod", site.prod)):
+                    gaps[kind] += [f"{repo.name} {line}（還沒開 {site.name} 的分支）"] if line else []
+    return declared, rows, gaps
 
 
 def width(text):
@@ -217,8 +302,10 @@ SITE_NAMES = {frozenset({"m5"}): "M5／M6", frozenset({"m8"}): "M8", frozenset({
 COLUMNS = ["online", "m8-online", "main", "m5-prod", "prod", "m8-prod"]
 
 
-def show(slug, names, rows, gaps):
-    print(f"== {slug}｜站別：{SITE_NAMES[names] if names else '沒寫，只列現況'} ==")
+def show(slug, declared, rows, gaps):
+    names = all(declared)
+    label = "、".join(dict.fromkeys(SITE_NAMES[one] for one in declared)) if names else "沒寫，只列現況"
+    print(f"== {slug}｜站別：{label} ==")
     used = [line for line in COLUMNS if any(line in cells for _, _, cells, _ in rows)]
     used += sorted({line for _, _, cells, _ in rows for line in cells} - set(used))
     table([["repo", *used]] + [[name, *(cells.get(line, BLANK) for line in used)] for name, _, cells, _ in rows])
@@ -234,7 +321,8 @@ def show(slug, names, rows, gaps):
 
 def cmd_need(args):
     needs = needs_of(load_repos(not args.no_fetch))
-    slugs = [base_slug(slug) for slug in args.slug]
+    slugs = [slug if slug in needs else base_slug("feature/" + slug, base_slug("feature/" + slug) not in needs)
+             if guard.WORK_BRANCH.fullmatch("feature/" + slug) else slug for slug in args.slug]
     absent = [slug for slug in slugs if slug not in needs]
     if absent:
         print(f"找不到分支：{'、'.join(absent)}（遠端沒有 feature/ 或 hotfix/，合併紀錄裡也沒有）")
@@ -243,27 +331,39 @@ def cmd_need(args):
         slug for slug, branches in needs.items() if any(date >= recent and branch in repo.refs for repo, branch, _, date in branches)))
     bad, finished = bool(absent), 0
     for slug in dict.fromkeys(picked):
-        names, rows, gaps = inspect(slug, needs[slug])
+        declared, rows, gaps = inspect(needs[slug])
         open_gaps = gaps["test"] + gaps["prod"]
         if not slugs and not open_gaps:
             finished += 1
             continue
-        show(slug, names, rows, gaps)
+        show(slug, declared, rows, gaps)
         judged = gaps["test"] + (gaps["prod"] if args.want != "test" else [])
-        bad = bad or not names or bool(judged)
+        bad = bad or not all(declared) or bool(judged)
     if finished:
         print(f"另有 {finished} 個需求的分支還在，但該進的線都有了")
     return 1 if bad else 0
 
 
+def release_tags(repo, prod):
+    """跟 release_finish.sh 同一套認法：最新一顆是自動改版號時，看它前一顆。"""
+    prefix = re.escape(prod if prod.endswith("-prod") else "prod")
+    commits = [repo.tip(prod)]
+    if git(repo.path, "log", "-1", "--format=%s", commits[0]).startswith("chore: bump APP_VERSION"):
+        commits.append(commits[0] + "^1")
+    return [tag for commit in commits for tag in git(repo.path, "tag", "--points-at", commit).split()
+            if re.fullmatch(prefix + r"-\d{4}-\d\d-\d\d\.\d+", tag)]
+
+
 def cmd_lines(args):
     rows, bad = [["repo", "正式線", "commit", "上線 tag", "合回測試線", "main 還沒上的"]], False
     for repo in load_repos(not args.no_fetch):
+        shared = repo.policy.shared
+        if shared:
+            missing = [site.test for site in repo.sites if site.test and not repo.contains(site.test, repo.tip(shared))]
+            bad = bad or bool(missing) and repo.finished_by_ci(shared)
+            rows.append([repo.name, shared, repo.tip(shared)[:8], "不部署", "缺 " + "、".join(missing) if missing else "有", BLANK])
         for site in repo.sites:
-            tip = repo.tip(site.prod)
-            prefix = site.prod if site.prod.endswith("-prod") else "prod"
-            tags = [tag for tag in git(repo.path, "tag", "--points-at", tip).split()
-                    if re.fullmatch(re.escape(prefix) + r"-\d{4}-\d\d-\d\d\.\d+", tag)]
+            tip, tags = repo.tip(site.prod), release_tags(repo, site.prod)
             back = "沒有測試線" if not site.test else "有" if repo.contains(site.test, tip) else "缺"
             waiting = BLANK
             if repo.policy.shared:
@@ -294,4 +394,7 @@ if __name__ == "__main__":
         sys.exit(main())
     except LineError as error:
         print(f"判不出：{error}", file=sys.stderr)
+        sys.exit(2)
+    except Exception as error:
+        print(f"判不出：{type(error).__name__} {error}", file=sys.stderr)
         sys.exit(2)

@@ -13,7 +13,7 @@ description: 整理「待上線／待更新清單」的固定輸出格式（更�
 2. **定基準 tag**：待上線＝「最後一個已部署的 tag」之後的全部內容，**已合進正式分支、已打 tag 但還沒部署的批次也算**。正式分支的 CI 不論部不部署都顯示 `manual`，判不出來；已部署到哪個 tag 問 Mike（本 session 已問過就沿用）。
 3. 每個 repo `git fetch --tags` 後取待上線內容：
    - 已打未部署的 tag：`git log --oneline --no-merges <已部署tag>..<最新tag>`。
-   - 還沒進正式分支的：彩票群先跑 `~/.claude/bin/site-lines need`（每個需求缺哪站、排進哪個 release），其他公司 repo（`~/.claude/hooks/branch_policy.json` 內或單站）以功能分支為單位：GitLab 開著、目標是 P 的 MR（`glab mr list --target-branch <P>`，唯讀）就是待上線清單；MR 對應的分支逐支取內容 `git log --oneline --no-merges origin/<P>..origin/<分支>`（`feature/*`、`hotfix/*`、`release/*`），清單外但 `origin/<P>..` 有內容的功能分支（例：MR 沒開成）一併列出。單功能一律維持 Draft，依驗收證據及負責人選單核對 release/* 內容，僅已選且驗收通過的項目進三段；排除重複，未選或未確認另列。單功能非 Draft 是異常，不能據此判定可發。
+   - 還沒進正式分支的：彩票群先跑 `~/.claude/bin/site-lines need` 看每個需求缺哪站、排進哪個 release；公司 repo（`~/.claude/hooks/branch_policy.json` 內或單站）以功能分支為單位：GitLab 開著、目標是 P 的 MR（`glab mr list --target-branch <P>`，唯讀）就是待上線清單；MR 對應的分支逐支取內容 `git log --oneline --no-merges origin/<P>..origin/<分支>`（`feature/*`、`hotfix/*`、`release/*`），清單外但 `origin/<P>..` 有內容的功能分支（例：MR 沒開成）一併列出。單功能一律維持 Draft，依驗收證據及負責人選單核對 release/* 內容，僅已選且驗收通過的項目進三段；排除重複，未選或未確認另列。單功能非 Draft 是異常，不能據此判定可發。
    - 其他 repo：`git log --oneline --no-merges origin/<正式分支>..origin/<來源分支>`。
 4. 檢查正式分支上刻意擋下的 revert（`--grep='^Revert'`，扣掉已有 `Reapply` 的）；這些功能不會跟著合併上去，要在回覆末尾補一句。
 5. 取 tag：每個要更新的 repo 查正式分支 tip 有沒有上線 tag（`git -C <repo> tag --points-at origin/<P> '*prod-*'`）。已打寫 tag 名；還沒打就寫預定名稱（當天日期，`.N` 接在當天已有的流水號後面）並標「未打」。整理已上線的歷史時，以 tag 切分各段，每段標它的 tag 和打 tag 的人。

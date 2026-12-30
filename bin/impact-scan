@@ -33,17 +33,22 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "hooks"))
+import branch_policy_guard as guard
+
 HOME = os.path.expanduser("~")
 NEEDS = os.environ.get("IMPACT_SCAN_NEEDS", os.path.join(HOME, ".claude", "needs"))
 REPOS_FILE = os.environ.get("IMPACT_SCAN_REPOS")
 GROUP = os.path.join(HOME, "Documents", "kabo", "lottery")
-SITES = {"test": "online", "prod": ["m5-prod", "m8-prod"], "also": ["main", "m8-online"]}
-SINGLE = {"test": "online", "prod": ["main"]}
+HOST = "git.dnspod8.com/"
 REPOS = {
-    "lottery-platform": SITES, "game-core": SITES, "game-hub-v2": SITES, "forever": SITES, "auto-bet": SITES,
-    "frontend": SITES, "backend": SITES, "m6_web": {**SITES, "prod": ["prod", "m8-prod"]},
-    "draw-center": SINGLE, "draw-center-backend": SINGLE, "m6-member-scraper": SINGLE,
-    "line-entry": {"test": "dev", "prod": ["main"]},
+    "lottery-platform": "kabo/lottory/backend/lottery-platform", "game-core": "kabo/lottory/backend/game-core",
+    "game-hub-v2": "kabo/lottory/backend/game-hub-v2", "forever": "kabo/lottory/backend/forever",
+    "auto-bet": "kabo/lottory/backend/auto-bet", "frontend": "kabo/lottory/frontend/frontend",
+    "backend": "kabo/lottory/frontend/backend", "m6_web": "apollo/m6_web",
+    "draw-center": "kabo/lottory/drawing-center/api", "draw-center-backend": "kabo/lottory/drawing-center/backend",
+    "m6-member-scraper": "kabo/lottory/backend/m6-member-scraper", "line-entry": "kabo/lottory/line-entry",
 }
 EXCLUDE = [":(exclude,glob)**/" + name for name in ("*.md", "*.min.js", "package-lock.json", "pnpm-lock.yaml", "go.sum")]
 EXCLUDE += [":(exclude,top)docs", ":(exclude,top)dist"]
@@ -62,9 +67,19 @@ class ScanError(Exception):
     pass
 
 
+def lines_of(policy, path):
+    prods = list(dict.fromkeys([policy.prod] + [site.prod for site in policy.sites]))
+    also = ([policy.shared] if policy.shared else []) + sorted(policy.tests - {policy.test})
+    return {"path": path, "test": policy.test, "prod": prods, "also": also}
+
+
 def repos():
     if not REPOS_FILE:
-        return {name: dict(spec, path=os.path.join(GROUP, name)) for name, spec in REPOS.items()}
+        policies = guard.load_policies()
+        missing = [name for name, key in REPOS.items() if HOST + key not in policies]
+        if missing:
+            raise ScanError(f"branch_policy.json 沒有 {'、'.join(missing)}")
+        return {name: lines_of(policies[HOST + key], os.path.join(GROUP, name)) for name, key in REPOS.items()}
     with open(REPOS_FILE, encoding="utf-8") as handle:
         return json.load(handle)
 
@@ -335,7 +350,7 @@ def merged_needs(repo, spec, branch):
     base = next((ref for ref in origins if exists(repo, ref)), None)
     if base is None:
         raise ScanError(f"{repo}：找不到 origin/{spec['test']}")
-    known = [base] + [REMOTE + "origin/" + name for name in spec["prod"]] + also_refs(spec)
+    known = [base] + [REMOTE + "origin/" + name for name in spec["prod"]]
     groups, unknown, pending, seen = {}, [], ["HEAD"], set()
     while pending:
         outside = ["^" + ref for ref in known]
@@ -345,7 +360,10 @@ def merged_needs(repo, spec, branch):
                 if source in seen or any(is_ancestor(repo, source, ref) for ref in known):
                     continue
                 seen.add(source)
-                names, named = branches_at(repo, source), SOURCE.search(subject)
+                named = SOURCE.search(subject)
+                if not named and any(is_ancestor(repo, source, ref) for ref in also_refs(spec)):
+                    continue
+                names = branches_at(repo, source)
                 slugs = slugs_of(names) or ([named.group(1)] if named else [])
                 if slugs:
                     groups.setdefault(tuple(slugs), source)

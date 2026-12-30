@@ -164,11 +164,10 @@ class ImpactScan(unittest.TestCase):
         self.assertEqual(lines["m6_web"], ("online", ["prod", "m8-prod"], ["main", "m8-online"]))
         self.assertEqual(lines["frontend"], ("online", ["m5-prod"], []))
         self.assertEqual(lines["auto-bet"], ("online", ["m5-prod", "m8-prod"], []))
-        with open(os.path.join(os.path.dirname(SCRIPT), "release-flow.json"), encoding="utf-8") as handle:
-            batch = json.load(handle)["lottery"]["batch"]
-        self.assertLessEqual({os.path.basename(path) for path in batch}, set(lines))
-        for path, stations in batch.items():
-            self.assertEqual(stations, lines[os.path.basename(path)][1], path)
+        for name in ("lottery-platform", "backend", "game-hub-v2", "forever"):
+            self.assertEqual(["m5-prod", "m8-prod"], lines[name][1], name)
+        for name in ("draw-center", "draw-center-backend", "m6-member-scraper", "line-entry"):
+            self.assertEqual(["main"], lines[name][1], name)
 
     def run_tool(self, *args):
         env = dict(os.environ, IMPACT_SCAN_NEEDS=self.needs, IMPACT_SCAN_REPOS=self.repos_file)

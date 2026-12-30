@@ -72,7 +72,7 @@
 ### 上正式站（負責人統一發版）
 
 - 測試站驗收通過後，交發版負責人依站別挑單（彩票 M5、M8 分開核對，獨立服務依其 P），即使單功能或緊急修補也只由負責人組 `release/*` 總發版 MR，完整測試與必要流水線成功後合進 P。不得用 `[skip ci]`、`[ci skip]` 或 `ci.skip`。取消需求通知負責人，待定期重置 T，不自行退版。
-- 依公告，合併後由 GitLab CI 打 Tag、同步 P 回對應 T（若有）、刪已上線的遠端 feature/hotfix 分支並收掉 Draft MR。彩票群用 `~/.claude/bin/site-lines need <slug>` 查需求缺哪站、`site-lines lines` 查 tag 與合回，其他逐項查證；異常回報負責人，不手動補做、不用 `release-flow` 變更 MR、合併或打標。後續修改從最新 P 另開。
+- 依公告，合併後由 GitLab CI 打 Tag、同步 P 回對應 T（若有）、刪已上線的遠端 feature/hotfix 分支並收掉 Draft MR。彩票群用 `~/.claude/bin/site-lines need <slug>` 查需求缺哪站、`site-lines lines` 查 tag 與合回，其他逐項查證；異常回報負責人，不手動補做（`release-flow` 只剩 `status` 與 `draft`）。後續修改從最新 P 另開。
 - Mike 通知已上線：`git -C <主checkout> fetch origin` → `git -C <主checkout> merge-base --is-ancestor <功能分支> origin/<P>` exit 0 才算落地（彩票群改看 `~/.claude/bin/site-lines need <slug>` exit 0：進了 `main` 不等於上線） → 三清照階段四第 8 步（本地分支留著，負責人處理遠端）；不是 exit 0（例：負責人用 squash 合）→ 回報 Mike 確認，不卡流程。
 
 ### 禁止（公司 repo）

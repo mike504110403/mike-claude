@@ -23,7 +23,7 @@
 
 ## 執行與驗收
 
-主 checkout 保持 repo 已核實主幹；先 /sync-dev fetch/ff-only，保留 dirty/ahead 工作。改動在 worktree，多實作者分開，整合主控串行；App managed worktree 與 detached HEAD 保存按 /feature-flow，不 self handoff。派工自足 brief及唯讀影子與工人並行，BLOCKER 才停依賴工作，runtime 額度不足明示 fallback。
+主 checkout 保持 repo 已核實主幹；先 /sync-dev fetch/ff-only，保留 dirty/ahead 工作。公司專案（含彩票）開工及整合先讀 /feature-flow 公司規則，只從核實的正式分支開 feature/* 或 hotfix/*，單功能僅開 Draft，勿合回正式分支。改動在 worktree，多實作者分開，整合主控串行；App managed worktree 與 detached HEAD 保存按 /feature-flow，不 self handoff。派工自足 brief及唯讀影子與工人並行，BLOCKER 才停依賴工作，runtime 額度不足明示 fallback。
 
 證據與驗收住 /verify，review 觸發與複審住 /review-chain。後端適用 tests+build；前端 typecheck+地端 API+Mike 手測與 review 並行且皆過。自動瀏覽器驗證需明確授權，不能在預設正式 API 送測試資料；依賴/工具不足記驗證債。金流/付款/認證/secrets 加 security review，schema/migration 加 DB review。
 

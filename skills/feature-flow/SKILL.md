@@ -59,7 +59,7 @@ git worktree add ../<repo名>-wt-<task-slug> -b wt/<需求slug>/<task-slug> feat
 
 ## 公司 repo（雙站）與公司 repo（單站）
 
-全文在 `~/.claude/skills/feature-flow/company.md`。repo 判定為這兩類 → 先讀完它再做任何步驟，續作、commit 前驗收、每週合 P、標 ready／draft、上線後收尾也一樣；其他文件引用的「公司 repo（雙站）」「公司 repo（單站）」「上測試站」「盯 CI」「上正式站」都在那份。
+全文在 `~/.claude/skills/feature-flow/company.md`。repo 判定為這兩類 → 先讀完它再做任何步驟，續作、commit 前驗收、每週合 P、核對 Draft 與保護鎖、上線後收尾也一樣；其他文件引用的「公司 repo（雙站）」「公司 repo（單站）」「上測試站」「盯 CI」「上正式站」都在那份。
 
 ## 共處與異常
 

@@ -133,7 +133,7 @@ def main():
 
     ctx = Ctx()
     lot_url = f"git@{HOST}:kabo/lottory/backend/forever.git"
-    lot = make_repo(root, "lot", lot_url, "online", "m5-prod", extra=("dev",))
+    lot = make_repo(root, "lot", lot_url, "online", "m5-prod", extra=("dev", "m8-online"))
     gold = make_repo(root, "gold", f"git@{HOST}:gold-price/gold-price.git", "dev", "prod")
     draw = make_repo(root, "draw", f"ssh://git@{HOST}:2222/kabo/lottory/drawing-center/api.git", "online", "main",
                      extra=("dev",))
@@ -146,11 +146,11 @@ def main():
     git(nourl, "commit", "-q", "--allow-empty", "-m", "x")
 
     r1_cases(ctx, lot, "lottery", "online", "m5-prod",
-             ["online", "origin/online", "refs/remotes/origin/online", "refs/heads/online", "remotes/origin/online",
+             ["online", "origin/online", "origin/m8-online", "refs/remotes/origin/online", "refs/heads/online", "remotes/origin/online",
               "upstream/online", "dev", "origin/dev"], ["dev"])
     r1_cases(ctx, gold, "gold", "dev", "prod", ["dev", "origin/dev", "refs/remotes/origin/dev", "refs/heads/dev"], [])
     r1_cases(ctx, draw, "drawing", "online", "main", ["online", "origin/online", "dev"], ["dev"])
-    expect("R1 gold: online is an ordinary branch", "allow", "git switch -c feat/new online", gold, "feature/x")
+    expect("R1 gold: online is forbidden", "deny", "git switch -c feat/new online", gold, "feature/x")
     expect("R1 local branch named feature/dev is not a remote ref", "allow", "git switch -c n feature/dev", lot,
            "feature/x")
     expect("R1 unknown remote prefix is not a remote ref", "allow", "git switch -c n nosuch/online", lot, "feature/x")
@@ -159,6 +159,7 @@ def main():
         ("merge", "git merge online"), ("merge origin", "git merge origin/online"),
         ("merge options", "git merge --no-edit -m 'sync' origin/online"), ("merge refs/heads", "git merge refs/heads/online"),
         ("merge upstream remote", "git merge upstream/online"), ("merge dev", "git merge dev"),
+        ("merge M8 test", "git merge origin/m8-online"),
         ("merge origin/dev", "git merge origin/dev"), ("merge second ref", "git merge feature/y origin/online"),
         ("pull", "git pull origin online"), ("pull refs", "git pull origin refs/heads/online"),
         ("pull rebase flag", "git pull --rebase origin online"), ("pull dev", "git pull origin dev"),
@@ -180,8 +181,13 @@ def main():
         ("grep", "grep online file.txt"), ("fetch", "git fetch origin online"), ("branch -D", "git branch -D feature/y"),
     ]:
         expect(f"R2 allow {label}", "allow", command, lot, "feature/x")
+    expect("R1 no cross-site base", "deny", "git branch m8-online origin/online", lot, "online")
+    expect("R2 no cross-site merge", "deny", "git merge origin/online", lot, "m8-online")
+    expect("R2 check every ref", "deny", "git merge origin/m8-online origin/online", lot, "m8-online")
+    expect("R2 no reverse cross-site merge", "deny", "git merge --no-ff origin/m8-online", lot, "online")
+    expect("R2 M8 sync", "allow", "git merge origin/m8-online", lot, "m8-online")
     expect("R2 gold dev", "deny", "git merge origin/dev", gold, "feature/x")
-    expect("R2 gold online is ordinary", "allow", "git merge origin/online", gold, "feature/x")
+    expect("R2 gold online is forbidden", "deny", "git merge origin/online", gold, "feature/x")
     expect("R2 on test: pull", "allow", "git pull", lot, "online")
     expect("R2 on test: pull origin", "allow", "git pull origin online", lot, "online")
     expect("R2 on test: merge origin same name", "allow", "git merge origin/online", lot, "online")
@@ -397,7 +403,7 @@ def policy_cases():
         (["tg-hook/auto-transfer", "tg-hook/tgbot-backend"], "dev", "prod", {"dev"}),
         (["kabo/lottory/line-entry", "secretcard/backend/secret-card-system"], "dev", "main", {"dev"}),
     ]
-    expected = {f"{HOST}/{path}": (test, prod, forbidden) for paths, test, prod, forbidden in groups for path in paths}
+    expected = {f"{HOST}/{path}": (test, prod, forbidden | {"dev", "online", "m8-online"}) for paths, test, prod, forbidden in groups for path in paths}
     check(len(expected) == 25, "policy table lists 25 repos")
     check(set(repos) == set(expected), "policy keys equal the 25 repos")
     for key, entry in repos.items():

@@ -9,7 +9,7 @@ description: 把本地累積成果推上 remote 的收尾流程：盤點 → 授
 
 ## 公司 repo（`~/.claude/hooks/branch_policy.json` 內為雙站；單站見 /feature-flow「公司 repo（單站）」）
 
-對應 /feature-flow「公司 repo（雙站）」各段的 push 形狀。推 T 只在 Mike 說「推上」或符合「低風險自動上測試站」後，/feature-flow 上測試站第 7 步的回報即本 skill 的盤點；不推 P、不推 tag、不刪遠端分支（發版由負責人統一做；彩票由大腦代做，合併與 tag 一批核准一次，見 /feature-flow「上正式站」）；Mike 明確要大腦推上線 tag 或刪遠端分支時，大腦跑 `git -C <主checkout> push <remote> refs/tags/<名>:refs/tags/<名>` 或 `… push <remote> --delete <名>`，hook deny 後問卷核准或 Mike `!`（刪正式分支或判不出時只能 Mike `!`）。
+對應 /feature-flow「公司 repo（雙站）」各段的 push 形狀。推 T 只在 Mike 說「推上」或符合「低風險自動上測試站」後，/feature-flow 上測試站第 7 步的回報即本 skill 的盤點。功能 MR 維持 Draft，不操作保護鎖，不跳過 CI。正式站只交負責人走 release/*，不推 P、不打 tag、不回合、不刪遠端分支（含彩票）。
 
 - **上測試站**：
   - 功能分支：`git -C <主checkout> push origin <功能分支>:<功能分支>`（佔位符定義見 /feature-flow「公司 repo（雙站）」；`<hash>:` 推新分支 git 要完整 refname，`refs/heads/` 形狀又會被閘門判成正式路徑），推完照 /feature-flow 上測試站第 3 步開 MR 並確認。

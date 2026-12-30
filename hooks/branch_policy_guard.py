@@ -5,7 +5,7 @@
 
 判定（逐段，任一段違規即 deny）：
 - R1 從禁止起點開分支：switch -c/-C、checkout -b/-B、branch <new>、worktree add 的起點指到 forbidden_bases，或省略起點而當前分支在其中。
-- R2 把禁止分支合進別的分支：當前分支不在 forbidden_bases 時，merge／pull／rebase 的 ref 指到 forbidden_bases。
+- R2 把禁止分支合進別的分支：僅同名同步例外，merge／pull／rebase 的 ref 指到 forbidden_bases。
 - R3 合進測試站沒帶 --no-ff：當前分支是測試站，merge 的 ref 不指到測試站也不指到正式站而缺 --no-ff。
 
 已知漏抓：upstream 為測試站的分支直接 `git pull`；在測試站上 `git pull origin feature/x`；ref 寫成 `T~0`、`T^`、`@{u}`、`-`、
@@ -187,8 +187,8 @@ class Repo:
         remote, _, name = ref.partition("/")
         return name if name and remote in self.remotes else ref
 
-    def forbidden_hit(self, refs):
-        return next((name for name in map(self.branch_of, refs) if name in self.policy.forbidden), None)
+    def forbidden_hit(self, refs, current):
+        return next((name for name in map(self.branch_of, refs) if name != current and name in self.policy.forbidden), None)
 
 
 class Registry:
@@ -241,10 +241,8 @@ def scan(args, value_options, refs_after_separator=False):
 
 
 def from_forbidden(repo, new, start, fix):
-    if new in repo.policy.forbidden:
-        return None
     source = repo.current if start is None else repo.branch_of(start)
-    if source not in repo.policy.forbidden:
+    if source == new or source not in repo.policy.forbidden:
         return None
     return f"分支鐵則：不得從測試站／禁用分支 {source} 開新分支。", f"請改用：{fix}"
 
@@ -287,8 +285,8 @@ def worktree_rule(repo, args):
 
 
 def merged_into_other(repo, current, refs):
-    hit = repo.forbidden_hit(refs)
-    if current in repo.policy.forbidden or hit is None:
+    hit = repo.forbidden_hit(refs, current)
+    if hit is None:
         return None
     return (f"分支鐵則：{hit} 不得合進其他分支（目前在 {current or 'detached HEAD'}）。",
             f"請改用：git fetch origin && git merge origin/{repo.policy.prod}")
@@ -300,8 +298,9 @@ def merge_rule(repo, args):
     if not refs:
         return None
     current = repo.current
-    if current != repo.policy.test:
-        return merged_into_other(repo, current, refs)
+    violation = merged_into_other(repo, current, refs)
+    if violation or current != repo.policy.test:
+        return violation
     exempt = {repo.policy.test, repo.policy.prod}
     fast_forward = [name for name, _ in found.options if name in FAST_FORWARD_OPTIONS]
     if all(repo.branch_of(ref) in exempt for ref in refs) or fast_forward[-1:] == ["--no-ff"]:
